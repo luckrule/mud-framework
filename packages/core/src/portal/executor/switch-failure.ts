@@ -39,9 +39,9 @@ export interface SwitchFailureDetails {
 }
 
 /**
- * A `switchTo` rejection. The message keeps the switch's own text so callers
- * that match on it keep working; the structured fields are additive, which is
- * what lets a caller decide whether a retry is safe without parsing that text.
+ * A `switchTo` rejection. The `details` fields are the contract for deciding
+ * whether a retry is safe; `message` is diagnostic text, not a stable contract
+ * (SPEC 6.2).
  */
 export class ServerSwitchError extends Error {
   readonly details: SwitchFailureDetails;

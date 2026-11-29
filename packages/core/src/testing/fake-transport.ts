@@ -42,9 +42,9 @@ type Status = 'idle' | 'started' | 'stopped';
 export interface HeldSends {
   /** Resolves once the held write was attempted. */
   readonly entered: Promise<void>;
-  /** Records the frame and settles the pending write successfully. */
+  /** Settles the pending write successfully; the frame was recorded on entry. */
   release(): void;
-  /** Fails the pending write, as a broken socket would, without recording it. */
+  /** Fails the pending write without undoing its entry-time frame record. */
   fail(error: Error): void;
 }
 

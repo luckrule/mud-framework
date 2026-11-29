@@ -14,7 +14,7 @@ Bun 版本以 `.bun-version` 为准，`package.json` 的 `engines` 给出最低�
 
 ## Issue 与分诊
 
-提交 issue 前先看 `docs/TRIAGE.md`：`bug`/`enhancement` 是入口标签，维护者补类型与优先级；开放问题走 Discussions。缺类型或优先级即视为待分诊；被依赖或决策卡住时加 `blocked`；其余状态用 GitHub 原生信号（assignee、PR、closed），见该文件。
+提交 issue 前先看 `docs/TRIAGE.md`：`bug`/`enhancement` 是入口标签；Decision 模板预置 `decision` 类型但不带优先级，其余由维护者补齐。开放问题走 Discussions。缺类型或优先级即视为待分诊；被依赖或决策卡住时加 `blocked`；其余状态用 GitHub 原生信号（assignee、PR、closed），见该文件。
 
 ## 提交规范
 
