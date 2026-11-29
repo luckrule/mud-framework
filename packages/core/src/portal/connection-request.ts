@@ -306,6 +306,9 @@ async function handle(
       connection,
       { id: clientRequestId, ok: true, result: outcome.result },
       logger,
+      // The reply write runs inside this writer's drain turn, so it shares the
+      // one lazy bound timer with the connection's event frames.
+      state.writer.sendBound,
     );
     return;
   }
@@ -348,6 +351,7 @@ async function handle(
       error: { code: outcome.error.code, message: outcome.error.message },
     },
     logger,
+    state.writer.sendBound,
   );
 }
 

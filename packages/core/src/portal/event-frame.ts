@@ -3,7 +3,6 @@ import { Buffer } from 'node:buffer';
 import type { Logger } from '../logging/types.ts';
 import type { Codec } from '../shared/codec.ts';
 import type { ServerEvent } from '../shared/events.ts';
-import { settleWithin } from '../shared/timeout.ts';
 import { messageOf } from '../shared/validation.ts';
 import { TRANSPORT_SEND_FAILED } from '../shared/wire-codes.ts';
 import type { ConnectionState } from './connection-state.ts';
@@ -56,17 +55,14 @@ export interface EventDeliveryHost {
   /**
    * Queues one encoded frame on the target connection's event queue. The queue
    * belongs to the connection's single writer, so the frame is written after
-   * any request work already waiting (SPEC 3.8).
+   * any request work already waiting (SPEC 3.8). Closing the connection
+   * cancels the frames still waiting in that queue, which is the writer's own
+   * abort path — delivery only watches the outcome.
    */
   readonly queueEvent: (
     state: ConnectionState,
     write: EventWrite,
   ) => QueueEventResult;
-  /**
-   * Cancels a frame that has not started writing. A no-op once it did: the
-   * write's own bound decides when the serial slot is released.
-   */
-  readonly cancelEvent: (state: ConnectionState, write: EventWrite) => void;
   /**
    * Closes the connection owning an overflowing event buffer with `1013`
    * (SPEC 3.8). Passed in rather than implemented here because the close has to
@@ -205,8 +201,8 @@ export async function writeEventFrame(
   // is handed to the transport an abort says nothing about whether it reached
   // the wire, so the bound is `host.sendTimeoutMs` — the explicit option, the
   // transport's declaration plus slack, or the undeclared default, resolved by
-  // the layer. `settleWithin` also consumes a rejection, so a late failure
-  // cannot escape.
+  // the layer. The shared bound consumes a rejection, so a late failure cannot
+  // escape either.
   let pending: Promise<void>;
   try {
     // Called inside `try` because a transport that throws instead of rejecting
@@ -216,7 +212,13 @@ export async function writeEventFrame(
     logSendFailure(host, event, connectionId, messageOf(error));
     return;
   }
-  const written = await settleWithin(pending, host.sendTimeoutMs);
+  // The connection's writer is awaiting this turn, so its shared bound — one
+  // lazy timer for the whole busy stretch — is the per-write race settleWithin
+  // would arm. The bound value is unchanged.
+  const written = await state.writer.sendBound.wait(
+    pending,
+    host.sendTimeoutMs,
+  );
   if (written.status === 'timeout') {
     logSendFailure(
       host,
@@ -263,17 +265,18 @@ export function closedReason(state: ConnectionState): string {
 }
 
 /**
- * Cancels a queued frame when its connection closes, and reports how the write
- * ended. Both target kinds share this, so a connection-addressed event and a
- * Session-addressed one obey the same queued/writing rule (SPEC 3.8): a frame
- * that has not started writing is dropped with `EVENT_DROPPED`, while one
- * already handed to the transport waits for its own result and a failure there
- * stays a `TRANSPORT_SEND_FAILED`.
+ * Reports how a queued write ended. Both target kinds share this, so a
+ * connection-addressed event and a Session-addressed one obey the same
+ * queued/writing rule (SPEC 3.8): a frame that has not started writing is
+ * dropped with `EVENT_DROPPED`, while one already handed to the transport waits
+ * for its own result and a failure there stays a `TRANSPORT_SEND_FAILED`.
  *
- * The abort has two causes and they get different reasons (see `closedReason`).
- * Both are drops, but an operator sorting through a flood of `EVENT_DROPPED` has
- * to be able to tell "the player went away" from "we disconnected the player",
- * and the frames still queued behind an overflow are the second case.
+ * The cancellation itself is the connection writer's abort path, registered
+ * once per connection; this only watches the outcome. The abort has two causes
+ * and they get different reasons (see `closedReason`). Both are drops, but an
+ * operator sorting through a flood of `EVENT_DROPPED` has to be able to tell
+ * "the player went away" from "we disconnected the player", and the frames
+ * still queued behind an overflow are the second case.
  */
 export async function watchQueuedWrite(
   host: EventDeliveryHost,
@@ -282,29 +285,16 @@ export async function watchQueuedWrite(
   event: ServerEvent,
   target: DropTarget,
 ): Promise<EventOutcome> {
-  const signal = queuedFor.closed.signal;
-  const onAbort = (): void => {
-    // False once the write started: its bound, not the abort, ends it.
-    host.cancelEvent(queuedFor, write);
-  };
-  signal.addEventListener('abort', onAbort, { once: true });
-  if (signal.aborted) {
-    onAbort();
+  const outcome = await write.outcome;
+  if (outcome === 'aborted') {
+    // The connection closed while the frame waited behind earlier work, so
+    // nothing was written: the target is gone, which SPEC 3.8 says is a drop.
+    warnDropped(
+      host,
+      event,
+      { ...target, connectionId: queuedFor.connection.id },
+      closedReason(queuedFor),
+    );
   }
-  try {
-    const outcome = await write.outcome;
-    if (outcome === 'aborted') {
-      // The connection closed while the frame waited behind earlier work, so
-      // nothing was written: the target is gone, which SPEC 3.8 says is a drop.
-      warnDropped(
-        host,
-        event,
-        { ...target, connectionId: queuedFor.connection.id },
-        closedReason(queuedFor),
-      );
-    }
-    return outcome;
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
+  return outcome;
 }

@@ -147,7 +147,6 @@ export class ConnectionLayer implements TransportHandlers {
       executor: this.executor,
       enqueue: (state, work, queued) => state.writer.submit(work, queued),
       queueEvent: (state, write) => state.writer.enqueue(write),
-      cancelEvent: (state, write) => state.writer.cancel(write),
       closeForBacklog: (state, overflow) =>
         closeForBacklog(host, state, overflow),
       acceptingEvents: () => this.eventsOpen,

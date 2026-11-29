@@ -58,7 +58,6 @@ describe('Session event queue', () => {
       dropLog: new EventDropLog({ logger }),
       router: new SessionRouter({ logger }),
       queueEvent: () => ({ accepted: true }),
-      cancelEvent: () => undefined,
       closeForBacklog: () => false,
       acceptingEvents: () => {
         acceptingCalls += 1;
