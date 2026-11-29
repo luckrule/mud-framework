@@ -140,8 +140,12 @@ export async function startServer(deps: StartupDeps): Promise<StartupResult> {
     // otherwise claim readiness before the wire did.
     return { runtime, skippedExtensions };
   } catch (error) {
-    const failure = reportStartupFailure(error, logger);
-    await closeQuietly(dispatcher, backend, logger);
+    let failure: ServerStartupError;
+    try {
+      failure = reportStartupFailure(error, logger);
+    } finally {
+      await closeQuietly(dispatcher, backend, logger);
+    }
     throw failure;
   }
 }
@@ -219,14 +223,23 @@ function reportStartupFailure(
   error: unknown,
   logger: Logger,
 ): ServerStartupError {
-  const failure =
-    error instanceof ServerStartupError
-      ? error
-      : new ServerStartupError(messageOf(error));
-  logger.error(
-    { code: failure.code, reason: failure.reason },
-    'server process failed to start',
-  );
+  let failure: ServerStartupError;
+  try {
+    failure =
+      error instanceof ServerStartupError
+        ? error
+        : new ServerStartupError(messageOf(error));
+  } catch {
+    failure = new ServerStartupError(messageOf(error));
+  }
+  try {
+    logger.error(
+      { code: failure.code, reason: failure.reason },
+      'server process failed to start',
+    );
+  } catch {
+    // Diagnostic getters must not replace the startup failure.
+  }
   return failure;
 }
 
