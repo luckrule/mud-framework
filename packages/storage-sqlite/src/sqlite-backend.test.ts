@@ -74,6 +74,161 @@ describe('SqliteBackend', () => {
     ]);
   });
 
+  test('reuses one SQL with varying bindings across transactions', async () => {
+    const backend = SqliteBackend.open();
+    await backend.transaction(async (tx) => {
+      await tx.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)');
+      for (let i = 0; i < 8; i++) {
+        await tx.execute('INSERT INTO t (id, v) VALUES (?, ?)', [
+          i,
+          `row-${i}`,
+        ]);
+      }
+    });
+
+    // The same statements run once per transaction: a reused statement must
+    // rebind and re-execute cleanly instead of returning stale rows.
+    for (let round = 0; round < 8; round++) {
+      const rows = await backend.transaction((tx) =>
+        tx.query<{ id: number; v: string }>(
+          'SELECT id, v FROM t WHERE id = ?',
+          [round],
+        ),
+      );
+      expect(rows).toEqual([{ id: round, v: `row-${round}` }]);
+    }
+
+    const inserted = await backend.transaction((tx) =>
+      tx.query<{ id: number }>('SELECT id FROM t ORDER BY id'),
+    );
+    expect(inserted).toHaveLength(8);
+    await backend.close();
+  });
+
+  test('stays correct when many distinct SQL statements are used', async () => {
+    const backend = SqliteBackend.open();
+    await backend.transaction(async (tx) => {
+      await tx.execute('CREATE TABLE t (v INTEGER)');
+      await tx.execute('INSERT INTO t (v) VALUES (7)');
+
+      const sums: number[] = [];
+      for (let i = 0; i < 400; i++) {
+        const rows = await tx.query<{ sum: number }>(
+          `SELECT v + ${i} AS sum FROM t`,
+        );
+        sums.push(rows[0].sum);
+      }
+      const expected: number[] = [];
+      for (let i = 0; i < 400; i++) {
+        expected.push(7 + i);
+      }
+      expect(sums).toEqual(expected);
+
+      // The earliest SQL has long left the working set; repeating it must
+      // still return the right rows.
+      const again = await tx.query<{ sum: number }>(
+        'SELECT v + 0 AS sum FROM t',
+      );
+      expect(again).toEqual([{ sum: 7 }]);
+    });
+    await backend.close();
+  });
+
+  test('a parameterized query with params omitted rejects instead of returning stale rows', async () => {
+    const backend = SqliteBackend.open();
+    await backend.transaction(async (tx) => {
+      await tx.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)');
+      await tx.execute('INSERT INTO t (id, v) VALUES (?, ?)', [1, 'a']);
+      await tx.execute('INSERT INTO t (id, v) VALUES (?, ?)', [2, 'b']);
+    });
+
+    // The first call binds the cached statement with a real parameter.
+    const bound = await backend.transaction((tx) =>
+      tx.query<{ id: number; v: string }>(
+        'SELECT id, v FROM t WHERE id = ?',
+        [1],
+      ),
+    );
+    expect(bound).toEqual([{ id: 1, v: 'a' }]);
+
+    // The same SQL without params: Bun reuses the cached statement's
+    // previous bindings and would silently return row 1 again, so the guard
+    // must reject the call instead.
+    const error = await rejectionOf(
+      backend.transaction((tx) =>
+        tx.query<{ id: number; v: string }>('SELECT id, v FROM t WHERE id = ?'),
+      ),
+    );
+    expect(error).toBeInstanceOf(TypeError);
+    expect(error.message).toMatch(/binding/);
+
+    await backend.close();
+  });
+
+  test('a failed query leaves the statement cache usable for the same SQL', async () => {
+    const backend = SqliteBackend.open();
+
+    // Pure SQLite offers no constructible mid-step error for a SELECT —
+    // constraint failures belong to the write path, which does not use the
+    // cache — so the constructible error is a prepare-time one ("no such
+    // table"), which throws before any statement enters the cache.
+    const error = await rejectionOf(
+      backend.transaction((tx) => tx.query('SELECT v FROM t')),
+    );
+    expect(error.message).toMatch(/no such table/i);
+
+    await backend.transaction(async (tx) => {
+      await tx.execute('CREATE TABLE t (v TEXT)');
+      await tx.execute("INSERT INTO t (v) VALUES ('kept')");
+    });
+
+    // The same SQL now resolves: the failed prepare left nothing behind.
+    const rows = await backend.transaction((tx) =>
+      tx.query<{ v: string }>('SELECT v FROM t'),
+    );
+    expect(rows).toEqual([{ v: 'kept' }]);
+
+    await backend.close();
+  });
+
+  test('a statement cached by a successful query stays correct for later reuse', async () => {
+    const backend = SqliteBackend.open();
+    await backend.transaction(async (tx) => {
+      await tx.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)');
+      await tx.execute("INSERT INTO t (id, v) VALUES (1, 'first')");
+    });
+
+    // The query succeeds, so its statement stays in the cache.
+    const first = await backend.transaction((tx) =>
+      tx.query<{ v: string }>('SELECT v FROM t'),
+    );
+    expect(first).toEqual([{ v: 'first' }]);
+
+    // A later transaction reuses the cached statement against changed data.
+    await backend.transaction(async (tx) => {
+      await tx.execute("UPDATE t SET v = 'second'");
+    });
+    const second = await backend.transaction((tx) =>
+      tx.query<{ v: string }>('SELECT v FROM t'),
+    );
+    expect(second).toEqual([{ v: 'second' }]);
+
+    await backend.close();
+  });
+
+  test('close drains cleanly with a warm statement cache', async () => {
+    const backend = SqliteBackend.open();
+    await backend.transaction(async (tx) => {
+      await tx.execute('CREATE TABLE t (v TEXT)');
+      await tx.execute("INSERT INTO t (v) VALUES ('x')");
+    });
+    await backend.transaction((tx) => tx.query('SELECT v FROM t'));
+
+    await backend.close();
+
+    expect(() => backend.capabilities()).toThrow(/closed/);
+  });
+
   test('commits when the handler returns', async () => {
     const backend = SqliteBackend.open();
     await backend.transaction(async (tx) => {
