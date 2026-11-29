@@ -30,6 +30,19 @@ export interface AbortContext {
   portal(): RunningPortal | undefined;
 }
 
+async function waitForServerExits(
+  pids: ReadonlySet<number>,
+  deadline: number,
+): Promise<number[]> {
+  const survivors = [...pids].filter(isProcessAlive);
+  const remaining = deadline - Date.now();
+  if (survivors.length === 0 || remaining <= 0) {
+    return survivors;
+  }
+  await sleep(Math.min(POLL_INTERVAL_MS, remaining));
+  return waitForServerExits(pids, deadline);
+}
+
 /**
  * Forced end for a watchdog or signal. It kills the child (and any Server pid
  * already reported), waits for them within a bound, and only then removes the
@@ -41,36 +54,43 @@ export async function abortNow(
   reason: string,
   exitCode: number,
 ): Promise<never> {
+  let exitsConfirmed = false;
   try {
     writeError(`FAIL ${reason}; aborting the drill`);
     const portal = context.portal();
     const spawned = context.process();
-    portal?.killNow();
-    spawned?.killNow();
+    exitsConfirmed = portal === undefined && spawned === undefined;
+    if (spawned === undefined) {
+      portal?.killNow();
+    } else {
+      spawned.killNow();
+    }
     if (spawned !== undefined) {
       const exited = await spawned.waitExited(FORCE_EXIT_TIMEOUT_MS);
       if (!exited) {
         writeError('abort: the Portal did not exit within its bound');
       }
-      const deadline = Date.now() + SERVER_EXIT_TIMEOUT_MS;
-      while (
-        [...spawned.logPids].some(isProcessAlive) &&
-        Date.now() < deadline
-      ) {
-        // oxlint-disable-next-line eslint/no-await-in-loop -- bounded wait for the Server exits
-        await sleep(POLL_INTERVAL_MS);
-      }
-      const survivors = [...spawned.logPids].filter(isProcessAlive);
+      const survivors = await waitForServerExits(
+        spawned.logPids,
+        Date.now() + SERVER_EXIT_TIMEOUT_MS,
+      );
       if (survivors.length > 0) {
         writeError(`abort: Server pid(s) still alive: ${survivors.join(', ')}`);
       }
+      exitsConfirmed = exited && survivors.length === 0;
     }
-    try {
+    if (exitsConfirmed) {
       rmSync(context.dataDirectory, { recursive: true, force: true });
-    } catch {
-      // Best effort: the abort must not stall on a directory it cannot remove.
     }
+  } catch (error) {
+    writeError(`abort: cleanup failed: ${messageOf(error)}`);
+    exitsConfirmed = false;
   } finally {
+    if (!exitsConfirmed) {
+      writeError(
+        `abort: exits unconfirmed; preserved ${context.dataDirectory}`,
+      );
+    }
     // oxlint-disable-next-line unicorn/no-process-exit -- an abort must end a stuck run even if a child holds the event loop
     process.exit(exitCode);
   }
@@ -105,6 +125,7 @@ export function createRun(
 export interface CleanupOptions {
   readonly run: Run | undefined;
   readonly portal: RunningPortal | undefined;
+  readonly process?: PortalProcessHandle;
   readonly dataDirectory: string;
 }
 
@@ -115,6 +136,24 @@ export interface CleanupOptions {
  */
 export async function cleanUp(options: CleanupOptions): Promise<string[]> {
   const problems: string[] = [];
+  let exitsConfirmed =
+    options.portal === undefined && options.process === undefined;
+  if (options.portal === undefined && options.process !== undefined) {
+    try {
+      const spawned = options.process;
+      spawned.killNow();
+      const exited = await spawned.waitExited(FORCE_EXIT_TIMEOUT_MS);
+      const survivors = await waitForServerExits(
+        spawned.logPids,
+        Date.now() + SERVER_EXIT_TIMEOUT_MS,
+      );
+      exitsConfirmed = exited && survivors.length === 0;
+    } catch (error) {
+      problems.push(
+        `cleanup: could not stop the starting Portal: ${messageOf(error)}`,
+      );
+    }
+  }
   if (options.run !== undefined) {
     problems.push(...(await closeClients(options.run.clients)));
   }
@@ -122,6 +161,8 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
     const { portal } = options;
     try {
       const result = await portal.stop();
+      exitsConfirmed =
+        result.exitCode !== undefined && result.survivors.length === 0;
       const exit =
         result.exitCode === undefined || result.exitCode === null
           ? 'no exit code'
@@ -133,7 +174,7 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
           ? 'all gone'
           : `still alive: ${result.survivors.join(', ')}`;
       write(
-        `cleanup: portal exited (${exit}${result.forced ? ', forced' : ''}); Server pid(s) ${pids}: ${state}`,
+        `cleanup: portal ${result.exitCode === undefined ? 'exit unconfirmed' : 'exited'} (${exit}${result.forced ? ', forced' : ''}); Server pid(s) ${pids}: ${state}`,
       );
       if (result.exitCode !== 0) {
         problems.push(`cleanup: portal exit was not clean (${exit})`);
@@ -157,6 +198,12 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
       );
     }
   }
+  if (!exitsConfirmed) {
+    problems.push(
+      `cleanup: exits unconfirmed; preserved ${options.dataDirectory}`,
+    );
+    return problems;
+  }
   try {
     rmSync(options.dataDirectory, { recursive: true, force: true });
   } catch (error) {
@@ -177,6 +224,7 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
 export interface FinishOptions {
   readonly run: Run | undefined;
   readonly portal: RunningPortal | undefined;
+  readonly process?: PortalProcessHandle;
   readonly dataDirectory: string;
   readonly elapsedMs: number;
   readonly preRunFailure: string | undefined;
@@ -203,6 +251,7 @@ export async function finish(options: FinishOptions): Promise<void> {
     problems = await cleanUp({
       run,
       portal: options.portal,
+      process: options.process,
       dataDirectory: options.dataDirectory,
     });
   } catch (error) {

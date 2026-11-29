@@ -1,11 +1,15 @@
 import { describe, expect, test } from 'bun:test';
+import { existsSync } from 'node:fs';
 
 import {
   isProcessAlive,
+  rejectionOf,
   sleep,
   tempDatabase,
 } from 'mud-framework-test-support';
 
+import type { ServerExitInfo } from '../../packages/core/src/index.ts';
+import { createInMemoryChannelPair } from '../../packages/core/src/ipc/channel.ts';
 import { SqliteBackend } from '../../packages/storage-sqlite/src/index.ts';
 
 import {
@@ -18,12 +22,196 @@ import {
 } from './support/two-process-harness.ts';
 
 describe('two-process startup and stop', () => {
+  test.each(['throw', 'pending'] as const)(
+    'cleanup reports a %s stop without replacing the test failure',
+    async (outcome) => {
+      const database = tempDatabase({ prefix: 'mud-cleanup-' });
+      const portal = createPortal({
+        databasePath: database.path,
+        behavior: 'echo',
+      });
+      const realStop = portal.layer.stop.bind(portal.layer);
+      const original = new Error('original assertion failure');
+      const stopFailure = new Error('stop failed');
+      let removals = 0;
+      try {
+        await portal.layer.start();
+        const pids = serverPids(portal.logs);
+        expect(pids.length).toBeGreaterThan(0);
+        portal.layer.stop = () =>
+          outcome === 'throw'
+            ? Promise.reject(stopFailure)
+            : new Promise<void>(() => undefined);
+        const error = await rejectionOf(
+          stopQuietly(portal, {
+            stopTimeoutMs: 20,
+            failure: original,
+            remove: () => {
+              removals += 1;
+              database.remove();
+            },
+          }),
+        );
+        expect(error).toBeInstanceOf(AggregateError);
+        if (!(error instanceof AggregateError)) {
+          throw error;
+        }
+        expect(error.errors).toContain(original);
+        expect(
+          error.errors.some(
+            (problem: unknown) =>
+              problem instanceof Error &&
+              (problem.message.includes('stop failed') ||
+                problem.message.includes('layer stop')),
+          ),
+        ).toBe(true);
+        expect(pids.every((pid) => !isProcessAlive(pid))).toBe(true);
+        expect(removals).toBe(0);
+        expect(existsSync(database.directory)).toBe(true);
+      } finally {
+        portal.layer.stop = realStop;
+        await realStop();
+        await stopQuietly(portal);
+        database.remove();
+      }
+    },
+  );
+
+  test.each(['late', 'pending', 'unobserved'] as const)(
+    'cleanup needs observed exit after kill (%s)',
+    async (outcome) => {
+      const database = tempDatabase({ prefix: 'mud-cleanup-exit-' });
+      const portal = createPortal({
+        databasePath: database.path,
+        behavior: 'echo',
+      });
+      const [channel] = createInMemoryChannelPair();
+      const exited = Promise.withResolvers<ServerExitInfo>();
+      const killed = Promise.withResolvers<void>();
+      const target = {
+        ...portal,
+        servers: [
+          {
+            channel,
+            exited: exited.promise,
+            lastExit: () => undefined,
+            kill: () => killed.resolve(),
+          },
+        ],
+      };
+      let readers = 0;
+      let removals = 0;
+      const stopping = stopQuietly(target, { exitTimeoutMs: 100 }).then(
+        async () => {
+          readers += 1;
+          const reader = SqliteBackend.open({ filename: database.path });
+          await reader.close();
+          database.remove();
+          removals += 1;
+          return undefined;
+        },
+      );
+      void stopping.catch(() => undefined);
+      try {
+        const first = await Promise.race([
+          killed.promise.then(() => 'kill requested'),
+          stopping.then(
+            () => 'returned',
+            () => 'rejected',
+          ),
+        ]);
+        expect(first).toBe('kill requested');
+        if (outcome === 'late') {
+          exited.resolve({ code: 0, signal: null, observed: true });
+          await stopping;
+          expect(readers).toBe(1);
+          expect(removals).toBe(1);
+        } else {
+          if (outcome === 'unobserved') {
+            exited.resolve({ code: null, signal: null, observed: false });
+          }
+          const error = await rejectionOf(stopping);
+          expect(error.message).toContain(`preserved ${database.directory}`);
+          expect(readers).toBe(0);
+          expect(removals).toBe(0);
+          expect(existsSync(database.directory)).toBe(true);
+        }
+      } finally {
+        exited.resolve({ code: 0, signal: null, observed: true });
+        await stopping.catch(() => undefined);
+        await portal.layer.stop();
+        database.remove();
+      }
+    },
+  );
+
+  test.each(['success', 'failure'] as const)(
+    'cleanup runs removal after observed exit and preserves removal errors (%s)',
+    async (outcome) => {
+      const database = tempDatabase({ prefix: 'mud-cleanup-remove-' });
+      const portal = createPortal({
+        databasePath: database.path,
+        behavior: 'echo',
+      });
+      const [channel] = createInMemoryChannelPair();
+      const exit: ServerExitInfo = { code: 0, signal: null, observed: true };
+      const original = new Error('original assertion failure');
+      const removeFailure = new Error('remove failed');
+      let kills = 0;
+      let removals = 0;
+      const target = {
+        ...portal,
+        servers: [
+          {
+            channel,
+            exited: Promise.resolve(exit),
+            lastExit: () => exit,
+            kill: () => {
+              kills += 1;
+            },
+          },
+        ],
+      };
+      try {
+        const cleaning = stopQuietly(target, {
+          failure: original,
+          remove: () => {
+            removals += 1;
+            if (outcome === 'failure') {
+              throw removeFailure;
+            }
+            database.remove();
+          },
+        });
+        if (outcome === 'failure') {
+          const error = await rejectionOf(cleaning);
+          expect(error).toBeInstanceOf(AggregateError);
+          if (!(error instanceof AggregateError)) {
+            throw error;
+          }
+          expect(error.errors).toContain(original);
+          expect(error.errors).toContain(removeFailure);
+          expect(existsSync(database.directory)).toBe(true);
+        } else {
+          await cleaning;
+          expect(existsSync(database.directory)).toBe(false);
+        }
+        expect(removals).toBe(1);
+        expect(kills).toBe(0);
+      } finally {
+        await portal.layer.stop();
+        database.remove();
+      }
+    },
+  );
+
   test('a WebSocket request is executed by the Server process and its write lands in SQLite', async () => {
     const database = tempDatabase({ prefix: 'mud-two-process-' });
     const portal = createPortal({
       databasePath: database.path,
       behavior: 'echo',
     });
+    let failure: unknown;
     try {
       await portal.layer.start();
       const url = urlOf(portal);
@@ -50,9 +238,7 @@ describe('two-process startup and stop', () => {
         result: { stored: 'note-1' },
       });
 
-      // `stopQuietly` is `stop()` plus a SIGKILL for every pid that reported
-      // ready: `stop()` alone can time out and return while the Server is still
-      // alive, and the reader below must not race a writer.
+      // A failed stop or unobserved exit must not let this reader race a writer.
       await stopQuietly(portal);
 
       // The Portal never opened the file: this handle is a separate reader, so
@@ -66,9 +252,11 @@ describe('two-process startup and stop', () => {
       } finally {
         await reader.close();
       }
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 
@@ -78,6 +266,7 @@ describe('two-process startup and stop', () => {
       databasePath: database.path,
       behavior: 'echo',
     });
+    let failure: unknown;
     try {
       await portal.layer.start();
       const url = urlOf(portal);
@@ -94,9 +283,11 @@ describe('two-process startup and stop', () => {
       // A Server still running here would keep writing to the storage it no
       // longer exclusively owns (INV-002).
       expect(isProcessAlive(pid)).toBe(false);
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 
@@ -113,6 +304,7 @@ describe('two-process startup and stop', () => {
       restartBackoffMs: 25,
     });
     const started = portal.layer.start();
+    let failure: unknown;
     try {
       const outcome = await settleWithin(started, 2000);
       // A readiness barrier that never lifts must fail the start, not leave the
@@ -127,12 +319,14 @@ describe('two-process startup and stop', () => {
       // survived the failure would still be seen here.
       await sleep(300);
       expect(portal.spawns()).toBe(attemptsAtFailure);
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
       // `close()` rejects a start still waiting for `ready`, so the race above
       // must not leave an unhandled rejection behind.
       started.catch(() => undefined);
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 });

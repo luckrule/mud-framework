@@ -57,6 +57,7 @@ describe('session access over a real WebSocket and IPC', () => {
   test('an unbound request to a session method gets AUTH_REQUIRED before the handler runs', async () => {
     const database = tempDatabase({ prefix: 'mud-session-access-' });
     const portal = portalFor(database.path);
+    let failure: unknown;
     try {
       await portal.layer.start();
       const socket = await openClient(urlOf(portal), {
@@ -99,15 +100,18 @@ describe('session access over a real WebSocket and IPC', () => {
       // `player.probe` writes when it runs. No table means the gate refused
       // both requests before their transactions and handlers existed.
       expect(await probeExecutions(database.path)).toBe(0);
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 
   test('a successful public login binds the Session for later requests on the same connection', async () => {
     const database = tempDatabase({ prefix: 'mud-session-access-' });
     const portal = portalFor(database.path);
+    let failure: unknown;
     try {
       await portal.layer.start();
       const socket = await openClient(urlOf(portal), {
@@ -164,15 +168,18 @@ describe('session access over a real WebSocket and IPC', () => {
 
       await stopQuietly(portal);
       expect(await probeExecutions(database.path)).toBe(1);
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 
   test('a login that throws after bindSession leaves the connection unbound', async () => {
     const database = tempDatabase({ prefix: 'mud-session-access-' });
     const portal = portalFor(database.path);
+    let failure: unknown;
     try {
       await portal.layer.start();
       const socket = await openClient(urlOf(portal), {
@@ -221,15 +228,18 @@ describe('session access over a real WebSocket and IPC', () => {
       } finally {
         socket.close();
       }
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 
   test('logout unbinds the Session so later session methods are refused again', async () => {
     const database = tempDatabase({ prefix: 'mud-session-access-' });
     const portal = portalFor(database.path);
+    let failure: unknown;
     try {
       await portal.layer.start();
       const socket = await openClient(urlOf(portal), {
@@ -291,15 +301,18 @@ describe('session access over a real WebSocket and IPC', () => {
       } finally {
         socket.close();
       }
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 
   test('an access policy refusal returns FORBIDDEN before the session handler runs', async () => {
     const database = tempDatabase({ prefix: 'mud-session-access-' });
     const portal = portalFor(database.path);
+    let failure: unknown;
     try {
       await portal.layer.start();
       const socket = await openClient(urlOf(portal), {
@@ -338,9 +351,11 @@ describe('session access over a real WebSocket and IPC', () => {
       // The handler writes a probe when it runs. The policy runs before the
       // transaction, so a FORBIDDEN answer leaves no row and no table.
       expect(await probeExecutions(database.path)).toBe(0);
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 });

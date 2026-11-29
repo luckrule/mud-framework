@@ -30,23 +30,31 @@ import type { Run } from './hot-switch/types.ts';
 async function main(): Promise<void> {
   const startedAtNs = nowNs();
   const runTag = `${process.pid.toString(36)}${Date.now().toString(36).slice(-6)}`;
-  const dataDirectory = mkdtempSync(join(tmpdir(), 'game-slice-hot-switch-'));
   let spawned: PortalProcessHandle | undefined;
   let portal: RunningPortal | undefined;
   let run: Run | undefined;
   let preRunFailure: string | undefined;
+  let dataDirectory: string | undefined;
   // Set once an abort owns the teardown: the normal finally must then not
   // clean up concurrently or print a result the abort already decided.
   let aborted = false;
 
-  const abortContext = {
-    dataDirectory,
-    process: () => spawned,
-    portal: () => portal,
-  };
   const abort = (reason: string, exitCode: number): void => {
     aborted = true;
-    void abortNow(abortContext, reason, exitCode);
+    if (dataDirectory === undefined) {
+      writeError(`FAIL ${reason}; aborting before directory creation`);
+      process.exitCode = exitCode;
+      return;
+    }
+    void abortNow(
+      {
+        dataDirectory,
+        process: () => spawned,
+        portal: () => portal,
+      },
+      reason,
+      exitCode,
+    );
   };
   const watchdog = setTimeout(() => {
     abort(`script exceeded its ${SCRIPT_BUDGET_MS} ms budget`, 1);
@@ -56,8 +64,11 @@ async function main(): Promise<void> {
   };
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
-
   try {
+    dataDirectory = mkdtempSync(join(tmpdir(), 'game-slice-hot-switch-'));
+    if (aborted) {
+      return;
+    }
     // Spawn synchronously, then publish the handle: a signal after this
     // point can kill the child even before it is ready.
     spawned = spawnPortal(dataDirectory);
@@ -79,6 +90,7 @@ async function main(): Promise<void> {
     judge(active, stats, elapsedMs);
     reportMetrics(active, stats, sayAccounting(active), elapsedMs);
   } catch (error) {
+    process.exitCode = 1;
     if (run === undefined) {
       preRunFailure = messageOf(error);
       writeError(`FAIL ${preRunFailure}`);
@@ -91,10 +103,11 @@ async function main(): Promise<void> {
     clearTimeout(watchdog);
     // The abort path kills the child, waits for it, removes the directory and
     // owns the exit code; running the normal cleanup beside it would race.
-    if (!aborted) {
+    if (!aborted && dataDirectory !== undefined) {
       await finish({
         run,
         portal,
+        process: spawned,
         dataDirectory,
         elapsedMs: asMs(nowNs() - startedAtNs),
         preRunFailure,

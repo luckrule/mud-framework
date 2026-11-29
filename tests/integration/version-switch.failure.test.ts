@@ -19,7 +19,6 @@ import {
   call,
   callOnSocket,
   createPortal,
-  killPids,
   pidsInLogs,
   serverPids,
   spawnFor,
@@ -190,6 +189,7 @@ describe('version switch failure paths with real processes', () => {
       const database = tempDatabase({ prefix: 'mud-switch-failure-' });
       const portal = portalFor(database.path);
       let socket: WebSocket | undefined;
+      let failure: unknown;
       try {
         await portal.layer.start();
         socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
@@ -231,11 +231,12 @@ describe('version switch failure paths with real processes', () => {
             REQUEST_TIMEOUT_MS,
           ),
         ).toEqual({ id: 'after', ok: true, result: 'after' });
+      } catch (error) {
+        failure = error;
+        throw error;
       } finally {
         socket?.close();
-        await stopQuietly(portal, { stopTimeoutMs: STOP_TIMEOUT_MS });
-        killPids(pidsInLogs(portal.logs));
-        database.remove();
+        await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
     TEST_TIMEOUT_MS,
@@ -247,6 +248,7 @@ describe('version switch failure paths with real processes', () => {
       const database = tempDatabase({ prefix: 'mud-switch-failure-' });
       const portal = portalFor(database.path);
       let socket: WebSocket | undefined;
+      let failure: unknown;
       try {
         await portal.layer.start();
         socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
@@ -272,11 +274,12 @@ describe('version switch failure paths with real processes', () => {
             REQUEST_TIMEOUT_MS,
           ),
         ).toEqual({ id: 'after', ok: true, result: 'after' });
+      } catch (error) {
+        failure = error;
+        throw error;
       } finally {
         socket?.close();
-        await stopQuietly(portal, { stopTimeoutMs: STOP_TIMEOUT_MS });
-        killPids(pidsInLogs(portal.logs));
-        database.remove();
+        await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
     TEST_TIMEOUT_MS,
@@ -288,6 +291,7 @@ describe('version switch failure paths with real processes', () => {
       const database = tempDatabase({ prefix: 'mud-switch-failure-' });
       const portal = portalFor(database.path);
       let socket: WebSocket | undefined;
+      let failure: unknown;
       try {
         await portal.layer.start();
         socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
@@ -362,11 +366,12 @@ describe('version switch failure paths with real processes', () => {
         expect(pidsOf(portal.logs, 'server ready')).toEqual([oldPid]);
         expect(pidsOf(portal.logs, 'replacement server ready')).toEqual([]);
         expect(elapsedMs).toBeLessThan(3000);
+      } catch (error) {
+        failure = error;
+        throw error;
       } finally {
         socket?.close();
-        await stopQuietly(portal, { stopTimeoutMs: STOP_TIMEOUT_MS });
-        killPids(pidsInLogs(portal.logs));
-        database.remove();
+        await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
     TEST_TIMEOUT_MS,
@@ -377,6 +382,7 @@ describe('version switch failure paths with real processes', () => {
     async () => {
       const database = tempDatabase({ prefix: 'mud-switch-failure-' });
       const portal = portalFor(database.path);
+      let failure: unknown;
       try {
         const idle = await rejectionOf(
           portal.executor.switchTo({ spawn: spawnFor(database.path) }),
@@ -396,10 +402,11 @@ describe('version switch failure paths with real processes', () => {
         expect(closed.message).toBe('ipc executor cannot switch while closed');
         expect(isServerSwitchError(closed)).toBe(false);
         expect(portal.spawns()).toBe(1);
+      } catch (error) {
+        failure = error;
+        throw error;
       } finally {
-        await stopQuietly(portal, { stopTimeoutMs: STOP_TIMEOUT_MS });
-        killPids(pidsInLogs(portal.logs));
-        database.remove();
+        await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
     TEST_TIMEOUT_MS,
@@ -410,6 +417,7 @@ describe('version switch failure paths with real processes', () => {
     async () => {
       const database = tempDatabase({ prefix: 'mud-switch-failure-' });
       const portal = portalFor(database.path);
+      let failure: unknown;
       try {
         await portal.layer.start();
         const spawnsAfterStart = portal.spawns();
@@ -441,10 +449,11 @@ describe('version switch failure paths with real processes', () => {
         expect(portal.spawns()).toBe(spawnsAfterStart);
 
         await withDeadline(first, SWITCH_TIMEOUT_MS, 'first switchTo');
+      } catch (error) {
+        failure = error;
+        throw error;
       } finally {
-        await stopQuietly(portal, { stopTimeoutMs: STOP_TIMEOUT_MS });
-        killPids(pidsInLogs(portal.logs));
-        database.remove();
+        await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
     TEST_TIMEOUT_MS,
@@ -456,6 +465,7 @@ describe('version switch failure paths with real processes', () => {
       const database = tempDatabase({ prefix: 'mud-switch-failure-' });
       const portal = portalFor(database.path);
       let socket: WebSocket | undefined;
+      let failure: unknown;
       try {
         await portal.layer.start();
         socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
@@ -486,11 +496,12 @@ describe('version switch failure paths with real processes', () => {
             REQUEST_TIMEOUT_MS,
           ),
         ).toEqual({ id: 'after', ok: true, result: 'after' });
+      } catch (error) {
+        failure = error;
+        throw error;
       } finally {
         socket?.close();
-        await stopQuietly(portal, { stopTimeoutMs: STOP_TIMEOUT_MS });
-        killPids(pidsInLogs(portal.logs));
-        database.remove();
+        await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
     TEST_TIMEOUT_MS,
@@ -502,6 +513,7 @@ describe('version switch failure paths with real processes', () => {
       const database = tempDatabase({ prefix: 'mud-switch-failure-' });
       const portal = portalFor(database.path, { restartBackoffMs: 25 });
       let socket: WebSocket | undefined;
+      let failure: unknown;
       try {
         await portal.layer.start();
         socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
@@ -591,32 +603,24 @@ describe('version switch failure paths with real processes', () => {
           portal.logs.lines.filter((line) => line.msg === 'request timed out'),
         ).toEqual([]);
         expect(lineOf(portal.logs, SWITCH_ROLLBACK).phase).toBe('activating');
-      } finally {
-        socket?.close();
-        // P7: the same test proves the rollback leaves nothing behind. The
-        // stop is bounded because an unconfirmed exit must be reported as a
-        // failure here, not hang the suite.
+        socket.close();
         const spawnsBeforeStop = portal.spawns();
         const auditedPids = pidsInLogs(portal.logs);
-        try {
-          await withDeadline(
-            portal.layer.stop(),
-            STOP_TIMEOUT_MS,
-            'layer stop',
-          );
-          await until(
-            () => auditedPids.every((pid) => !isProcessAlive(pid)),
-            WAIT_MS,
-            'every logged pid to exit',
-          );
-          expect(portal.executor.health().state).toBe('closed');
-          await sleep(250);
-          expect(portal.spawns()).toBe(spawnsBeforeStop);
-        } finally {
-          killPids(pidsInLogs(portal.logs));
-          killPids(auditedPids);
-          database.remove();
-        }
+        await withDeadline(portal.layer.stop(), STOP_TIMEOUT_MS, 'layer stop');
+        await until(
+          () => auditedPids.every((pid) => !isProcessAlive(pid)),
+          WAIT_MS,
+          'every logged pid to exit',
+        );
+        expect(portal.executor.health().state).toBe('closed');
+        await sleep(250);
+        expect(portal.spawns()).toBe(spawnsBeforeStop);
+      } catch (error) {
+        failure = error;
+        throw error;
+      } finally {
+        socket?.close();
+        await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
     TEST_TIMEOUT_MS,
@@ -631,6 +635,7 @@ describe('version switch failure paths with real processes', () => {
         restartBackoffMs: 25,
       });
       const evidencePids: number[] = [];
+      let failure: unknown;
       try {
         await portal.layer.start();
         const oldPid = lastPid(portal.logs, 'server ready');
@@ -701,14 +706,15 @@ describe('version switch failure paths with real processes', () => {
         // waiting for something else.
         expect(elapsedMs).toBeGreaterThanOrEqual(2000);
         expect(elapsedMs).toBeLessThan(2000 + 5000);
+      } catch (error) {
+        failure = error;
+        throw error;
       } finally {
         await stopQuietly(portal, {
-          stopTimeoutMs: STOP_TIMEOUT_MS,
           extraPids: evidencePids,
+          failure,
+          remove: () => database.remove(),
         });
-        killPids(pidsInLogs(portal.logs));
-        killPids(evidencePids);
-        database.remove();
       }
     },
     TEST_TIMEOUT_MS,
@@ -722,6 +728,7 @@ describe('version switch failure paths with real processes', () => {
       const evidencePath = `${database.path}.switch-stub`;
       const evidencePids: number[] = [];
       let socket: WebSocket | undefined;
+      let failure: unknown;
       try {
         await portal.layer.start();
         socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
@@ -730,7 +737,7 @@ describe('version switch failure paths with real processes', () => {
         const switching = portal.executor.switchTo({
           spawn: spawnInline(PREPARE_THEN_MARK, { args: [evidencePath] }),
         });
-        const failure = switchFailureOf(switching);
+        const switchFailure = switchFailureOf(switching);
 
         // The evidence file is written by the stub when `activate` arrives, so
         // waiting for it proves the switch is past the old process's
@@ -753,7 +760,7 @@ describe('version switch failure paths with real processes', () => {
 
         await withDeadline(portal.layer.stop(), STOP_TIMEOUT_MS, 'layer stop');
 
-        const error = await failure;
+        const error = await switchFailure;
         const details = error.details;
         expect(details.stage).toBe('activating');
         expect(details.closeAborted).toBe(true);
@@ -775,15 +782,16 @@ describe('version switch failure paths with real processes', () => {
           'ipc executor cannot switch while closed',
         );
         expect(isServerSwitchError(afterClose)).toBe(false);
+      } catch (error) {
+        failure = error;
+        throw error;
       } finally {
         socket?.close();
         await stopQuietly(portal, {
-          stopTimeoutMs: STOP_TIMEOUT_MS,
           extraPids: evidencePids,
+          failure,
+          remove: () => database.remove(),
         });
-        killPids(pidsInLogs(portal.logs));
-        killPids(evidencePids);
-        database.remove();
       }
     },
     TEST_TIMEOUT_MS,

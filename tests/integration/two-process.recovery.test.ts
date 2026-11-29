@@ -22,6 +22,7 @@ describe('two-process crash recovery', () => {
       databasePath: database.path,
       behavior: 'crash',
     });
+    let failure: unknown;
     try {
       await portal.layer.start();
       const url = urlOf(portal);
@@ -50,9 +51,11 @@ describe('two-process crash recovery', () => {
         payload: 'still here',
       });
       expect(after).toEqual({ id: 'after', ok: true, result: 'still here' });
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 
@@ -63,6 +66,7 @@ describe('two-process crash recovery', () => {
       behavior: 'crash-once',
       timeoutMs: 5000,
     });
+    let failure: unknown;
     try {
       await portal.layer.start();
       const url = urlOf(portal);
@@ -135,9 +139,11 @@ describe('two-process crash recovery', () => {
       } finally {
         await reader.close();
       }
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 });
