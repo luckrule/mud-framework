@@ -213,6 +213,25 @@ const extensions: Extension[] = [
         access: 'public',
       });
       dispatcher.register(
+        'execution.probe',
+        (ctx, payload) => {
+          const execution = {
+            pid: process.pid,
+            requestId: ctx.requestId,
+            clientRequestId: ctx.clientRequestId,
+            payload,
+          };
+          // Outside the transaction so an incorrect old-generation execution
+          // cannot be hidden by a rollback followed by a successful replay.
+          appendFileSync(
+            `${databasePath}.executions`,
+            `${JSON.stringify(execution)}\n`,
+          );
+          return Promise.resolve(execution);
+        },
+        { access: 'public' },
+      );
+      dispatcher.register(
         'store',
         async (ctx, payload) => {
           await ctx.storage.execute(
