@@ -4,7 +4,8 @@ import { createJsonLogger } from '../logging/json-logger.ts';
 import { DispatcherExecutor } from '../server/dispatcher-executor.ts';
 import { Dispatcher } from '../server/dispatcher.ts';
 import type { RequestExecutor } from '../shared/executor.ts';
-import { rejectionOf } from '../testing/common.ts';
+import { settleWithin } from '../shared/timeout.ts';
+import { parseFrame, rejectionOf } from '../testing/common.ts';
 import { harness, scriptedExecutor } from '../testing/connection-layer.ts';
 import { FakeTransport } from '../testing/fake-transport.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
@@ -133,6 +134,49 @@ describe('ConnectionLayer lifecycle', () => {
     }
   });
 
+  test('a late transport start cannot make interrupted startup wait forever on transport stop', async () => {
+    const entered = Promise.withResolvers<void>();
+    const startRelease = Promise.withResolvers<void>();
+    const stopping = Promise.withResolvers<void>();
+    const { executor, closeCalls } = scriptedExecutor([]);
+    let stops = 0;
+    const layer = new ConnectionLayer({
+      executor,
+      transport: {
+        start: async () => {
+          entered.resolve();
+          await startRelease.promise;
+        },
+        stop: () => {
+          stops += 1;
+          return stopping.promise;
+        },
+      },
+      shutdownTimeoutMs: 10,
+      logger: createJsonLogger({ sink: () => undefined }),
+    });
+    const rejected = rejectionOf(layer.start());
+    await entered.promise;
+
+    try {
+      const stopFailure = await rejectionOf(layer.stop());
+      expect(stopFailure.message).toMatch(/transport stop.*shutdown timeout/);
+      startRelease.resolve();
+      expect((await settleWithin(rejected, 200)).status).toBe('settled');
+      expect((await rejected).message).toMatch(
+        /startup interrupted by shutdown/,
+      );
+      expect(await rejectionOf(layer.stop())).toBe(stopFailure);
+      expect(stops).toBe(1);
+      expect(closeCalls()).toBe(1);
+    } finally {
+      startRelease.resolve();
+      stopping.resolve();
+      await rejected;
+      await layer.stop().catch(() => undefined);
+    }
+  });
+
   test('late transport start rejection remains observable without repeating cleanup or allowing a concurrent start', async () => {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -253,6 +297,150 @@ describe('ConnectionLayer lifecycle', () => {
     // A listener that accepted input for a backend that never started would be
     // exactly what SPEC 6.2 step 3 forbids.
     expect(transportStarted).toBe(false);
+  });
+
+  test('failed start returns its original error after the executor close budget and still stops the transport', async () => {
+    const closing = Promise.withResolvers<void>();
+    const failure = new Error('listener startup failed');
+    const lines: string[] = [];
+    let closes = 0;
+    let stops = 0;
+    const layer = new ConnectionLayer({
+      executor: {
+        ...scriptedExecutor([]).executor,
+        close: () => {
+          closes += 1;
+          return closing.promise;
+        },
+      },
+      transport: {
+        start: () => Promise.reject(failure),
+        stop: () => {
+          stops += 1;
+          return Promise.resolve();
+        },
+      },
+      shutdownTimeoutMs: 10,
+      logger: createJsonLogger({ sink: (line) => lines.push(line) }),
+    });
+    const rejected = rejectionOf(layer.start());
+
+    try {
+      expect((await settleWithin(rejected, 200)).status).toBe('settled');
+      expect(await rejected).toBe(failure);
+      expect(stops).toBe(1);
+      expect(closes).toBe(1);
+      expect(
+        lines
+          .map(parseFrame)
+          .find(
+            (entry) =>
+              entry.msg ===
+              'executor close did not settle before the shutdown timeout',
+          ),
+      ).toMatchObject({ level: 'error', timeoutMs: 10 });
+      closing.resolve();
+      await layer.stop();
+      expect(stops).toBe(1);
+      expect(closes).toBe(1);
+    } finally {
+      closing.resolve();
+      await rejected;
+      await layer.stop().catch(() => undefined);
+    }
+  });
+
+  test('failed start bounds transport cleanup and retains one stop across a late rejection', async () => {
+    const stopping = Promise.withResolvers<void>();
+    const failure = new Error('listener startup failed');
+    const lines: string[] = [];
+    const { executor, closeCalls } = scriptedExecutor([]);
+    let stops = 0;
+    const layer = new ConnectionLayer({
+      executor,
+      transport: {
+        start: () => Promise.reject(failure),
+        stop: () => {
+          stops += 1;
+          return stopping.promise;
+        },
+      },
+      shutdownTimeoutMs: 10,
+      logger: createJsonLogger({ sink: (line) => lines.push(line) }),
+    });
+    const rejected = rejectionOf(layer.start());
+
+    try {
+      expect((await settleWithin(rejected, 200)).status).toBe('settled');
+      expect(await rejected).toBe(failure);
+      expect(
+        lines
+          .map(parseFrame)
+          .find(
+            (entry) =>
+              entry.msg ===
+              'transport stop did not settle before the shutdown timeout',
+          ),
+      ).toMatchObject({ level: 'error', timeoutMs: 10 });
+      const stopFailure = await rejectionOf(layer.stop());
+      expect(stopFailure.message).toMatch(/transport stop.*shutdown timeout/);
+      stopping.reject(new Error('late transport cleanup failed'));
+      expect(await rejectionOf(layer.stop())).toBe(stopFailure);
+      expect(stops).toBe(1);
+      expect(closeCalls()).toBe(1);
+    } finally {
+      stopping.resolve();
+      await rejected;
+      await layer.stop().catch(() => undefined);
+    }
+  });
+
+  test('failed start keeps the startup error primary while both cleanup failures remain observable', async () => {
+    const failure = new Error('listener startup failed');
+    const executorFailure = new Error('executor cleanup failed');
+    const transportFailure = new Error('transport cleanup failed');
+    const lines: string[] = [];
+    let closes = 0;
+    let stops = 0;
+    const layer = new ConnectionLayer({
+      executor: {
+        ...scriptedExecutor([]).executor,
+        close: () => {
+          closes += 1;
+          return Promise.reject(executorFailure);
+        },
+      },
+      transport: {
+        start: () => Promise.reject(failure),
+        stop: () => {
+          stops += 1;
+          return Promise.reject(transportFailure);
+        },
+      },
+      logger: createJsonLogger({ sink: (line) => lines.push(line) }),
+    });
+
+    expect(await rejectionOf(layer.start())).toBe(failure);
+    expect(lines.map(parseFrame)).toMatchObject([
+      {
+        level: 'error',
+        msg: 'executor close failed',
+        reason: 'executor cleanup failed',
+      },
+      {
+        level: 'error',
+        msg: 'transport stop failed',
+        reason: 'transport cleanup failed',
+      },
+    ]);
+    const stopFailure = await rejectionOf(layer.stop());
+    expect(stopFailure).toBeInstanceOf(AggregateError);
+    expect(stopFailure).toMatchObject({
+      errors: [executorFailure, transportFailure],
+    });
+    expect(await rejectionOf(layer.stop())).toBe(stopFailure);
+    expect(closes).toBe(1);
+    expect(stops).toBe(1);
   });
 
   test('closes the executor once when the transport fails to start', async () => {
