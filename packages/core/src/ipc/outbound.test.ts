@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
 import type { ExecutorRequest } from '../shared/executor.ts';
-import { requestMessage } from './outbound.ts';
+import { eventMessage, requestMessage } from './outbound.ts';
 
 const request: ExecutorRequest = {
   requestId: 'req-1',
@@ -33,5 +33,41 @@ describe('requestMessage', () => {
     const bound = requestMessage({ ...request, sessionId: 'sess-1' }, 900, 0);
     expect(bound.sessionId).toBe('sess-1');
     expect('sessionId' in requestMessage(request, 900, 0)).toBe(false);
+  });
+});
+
+describe('eventMessage', () => {
+  test('carries every target of one emission on one message', () => {
+    const message = eventMessage('req-1:0', {
+      targets: [
+        { kind: 'session', sessionId: 's2' },
+        { kind: 'session', sessionId: 's3' },
+      ],
+      event: 'room.say',
+      payload: { text: 'hi' },
+    });
+
+    expect(message).toEqual({
+      type: 'event',
+      eventId: 'req-1:0',
+      targets: [
+        { kind: 'session', sessionId: 's2' },
+        { kind: 'session', sessionId: 's3' },
+      ],
+      event: 'room.say',
+      payload: { text: 'hi' },
+    });
+  });
+
+  test('a single-target emission is a one-element target list', () => {
+    const message = eventMessage('req-1:1', {
+      targets: [{ kind: 'connection', connectionId: 'c1' }],
+      event: 'room.description',
+      payload: null,
+    });
+
+    expect(message.targets).toEqual([
+      { kind: 'connection', connectionId: 'c1' },
+    ]);
   });
 });

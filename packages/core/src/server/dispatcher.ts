@@ -36,6 +36,7 @@ import {
   guard,
   logLostCommit,
   recordEvent,
+  recordMultiEvent,
   recordSessionChange,
   resolveMaxEventsPerRequest,
 } from './dispatcher-scope.ts';
@@ -72,11 +73,12 @@ export interface DispatcherOptions {
     payload: unknown,
   ) => boolean | Promise<boolean>;
   /**
-   * How many events one request may buffer across `emit` and `emitToSession`
-   * (SPEC 3.8). Defaults to 1024. Must be a safe integer of at least 1,
-   * validated here at construction rather than per request; the cap is copied
-   * into each request's buffer, so it cannot change while a request is in
-   * flight.
+   * How many events one request may buffer across `emit`, `emitToSession` and
+   * `emitToSessions` (SPEC 3.8). Defaults to 1024. Must be a safe integer of
+   * at least 1, validated here at construction rather than per request; the
+   * cap is copied into each request's buffer, so it cannot change while a
+   * request is in flight. A broadcast is one buffered event however wide its
+   * target list is (ADR-0009).
    */
   maxEventsPerRequest?: number;
   /** Defaults to `randomUUID`; injectable so tests get deterministic ids. */
@@ -364,6 +366,15 @@ export class Dispatcher {
               eventBuffer,
               storageScope,
               { kind: 'session', sessionId: targetSessionId },
+              eventName,
+              eventPayload,
+            );
+          },
+          emitToSessions: (targetSessionIds, eventName, eventPayload) => {
+            recordMultiEvent(
+              eventBuffer,
+              storageScope,
+              targetSessionIds,
               eventName,
               eventPayload,
             );

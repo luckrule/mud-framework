@@ -311,7 +311,7 @@ describe('Dispatcher.timeout', () => {
       sessionChange: { type: 'bind', sessionId: 'session-1' },
       events: [
         {
-          target: { kind: 'connection', connectionId: 'conn-1' },
+          targets: [{ kind: 'connection', connectionId: 'conn-1' }],
           event: 'committed',
           payload: { ok: true },
         },
@@ -347,7 +347,7 @@ describe('Dispatcher.timeout', () => {
         sessionChange: { type: 'bind', sessionId: 'session-1' },
         events: [
           {
-            target: { kind: 'connection', connectionId: '' },
+            targets: [{ kind: 'connection', connectionId: '' }],
             event: 'committed',
             payload: { ok: true },
           },

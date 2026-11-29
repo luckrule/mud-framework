@@ -14,15 +14,24 @@ export type ServerEventTarget =
 
 /** What a handler buffers: no id yet, because only the sender names it. */
 export interface BufferedServerEvent {
-  readonly target: ServerEventTarget;
+  /**
+   * Every address this one emission goes to, in the order the caller named
+   * them. A single-target emission is a one-element list; a broadcast shares
+   * one entry, one IPC message and one `eventId` across all of its targets
+   * (ADR-0009), so duplicate ids deliver twice — exactly like repeating the
+   * single-target call.
+   */
+  readonly targets: readonly ServerEventTarget[];
   readonly event: string;
   readonly payload: unknown;
 }
 
 /**
- * One event on its way out. `eventId` is `${requestId}:${index}`: stable for a
- * replay with the same emission order, so a client can dedupe an event it
- * received twice without the framework keeping delivery state.
+ * One emission on its way out. `eventId` is `${requestId}:${index}`: stable
+ * for a replay with the same emission order, so a client can dedupe an event
+ * it received twice without the framework keeping delivery state. Every
+ * delivery of this emission carries the same id; dedupe is judged within one
+ * connection's stream only.
  */
 export interface ServerEvent extends BufferedServerEvent {
   readonly eventId: string;

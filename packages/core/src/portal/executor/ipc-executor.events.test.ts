@@ -6,16 +6,35 @@ import { harness, started } from '../../testing/ipc-executor.ts';
 function connectionEvent(eventId = 'req-1:0'): {
   type: 'event';
   eventId: string;
-  target: { kind: 'connection'; connectionId: string };
+  targets: { kind: 'connection'; connectionId: string }[];
   event: string;
   payload: unknown;
 } {
   return {
     type: 'event',
     eventId,
-    target: { kind: 'connection', connectionId: 'c1' },
+    targets: [{ kind: 'connection', connectionId: 'c1' }],
     event: 'room.description',
     payload: { text: 'a cave' },
+  };
+}
+
+function sessionBroadcast(
+  eventId: string,
+  sessionIds: string[],
+): {
+  type: 'event';
+  eventId: string;
+  targets: { kind: 'session'; sessionId: string }[];
+  event: string;
+  payload: unknown;
+} {
+  return {
+    type: 'event',
+    eventId,
+    targets: sessionIds.map((sessionId) => ({ kind: 'session', sessionId })),
+    event: 'room.say',
+    payload: { text: 'hi' },
   };
 }
 
@@ -32,12 +51,34 @@ describe('IpcExecutor server events', () => {
 
     const expected: ServerEvent = {
       eventId: 'req-1:0',
-      target: { kind: 'connection', connectionId: 'c1' },
+      targets: [{ kind: 'connection', connectionId: 'c1' }],
       event: 'room.description',
       payload: { text: 'a cave' },
     };
     expect(first).toEqual([expected]);
     expect(second).toEqual([expected]);
+  });
+
+  test('delivers a broadcast as one listener call sharing one id', async () => {
+    const h = harness();
+    const server = await started(h);
+    const received: ServerEvent[] = [];
+
+    h.executor.onEvent((event) => received.push(event));
+    server.send(sessionBroadcast('req-2:0', ['s2', 's3', 's4']));
+
+    expect(received).toEqual([
+      {
+        eventId: 'req-2:0',
+        targets: [
+          { kind: 'session', sessionId: 's2' },
+          { kind: 'session', sessionId: 's3' },
+          { kind: 'session', sessionId: 's4' },
+        ],
+        event: 'room.say',
+        payload: { text: 'hi' },
+      },
+    ]);
   });
 
   test('drops an event with no listener and logs it', async () => {
@@ -53,6 +94,24 @@ describe('IpcExecutor server events', () => {
       event: 'room.description',
       targetKind: 'connection',
       connectionId: 'c1',
+      reason: 'no event listener',
+    });
+  });
+
+  test('drops an undispatched broadcast naming the first target and the count', async () => {
+    const h = harness();
+    const server = await started(h);
+
+    server.send(sessionBroadcast('req-3:0', ['s2', 's3', 's4']));
+
+    const dropped = h.logs().filter((line) => line.code === 'EVENT_DROPPED');
+    expect(dropped).toHaveLength(1);
+    expect(dropped[0]).toMatchObject({
+      eventId: 'req-3:0',
+      event: 'room.say',
+      targetKind: 'sessions',
+      targetCount: 3,
+      sessionId: 's2',
       reason: 'no event listener',
     });
   });

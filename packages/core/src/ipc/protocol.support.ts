@@ -62,7 +62,7 @@ export const validMessages: IpcMessage[] = [
   {
     type: 'event',
     eventId: 'req-1:0',
-    target: { kind: 'connection', connectionId: 'conn-1' },
+    targets: [{ kind: 'connection', connectionId: 'conn-1' }],
     event: 'room.description',
     payload: { text: 'a cave' },
   },

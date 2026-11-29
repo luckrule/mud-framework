@@ -128,11 +128,17 @@ export interface ClosedMessage {
  * best-effort and may be dropped at either process without affecting the
  * request. `eventId` is `${requestId}:${index}`; a replay that emits in the
  * same order produces the same ids, so clients can dedupe.
+ *
+ * One emission is one message regardless of its width (ADR-0009): `targets`
+ * lists every address it goes to, so a broadcast crosses once and the Portal
+ * expands it. A single-target emission is a one-element list. Every delivery
+ * of the emission shares the one `eventId`; dedupe is judged within one
+ * connection's stream only.
  */
 export interface EventMessage {
   readonly type: 'event';
   readonly eventId: string;
-  readonly target: ServerEventTarget;
+  readonly targets: readonly ServerEventTarget[];
   readonly event: string;
   readonly payload: unknown;
 }

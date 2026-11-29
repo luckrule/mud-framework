@@ -18,7 +18,7 @@ import { ConnectionLayer } from './connection-layer.ts';
 function event(overrides: Partial<ServerEvent> = {}): ServerEvent {
   return {
     eventId: 'req-1:0',
-    target: { kind: 'connection', connectionId: 'c1' },
+    targets: [{ kind: 'connection', connectionId: 'c1' }],
     event: 'room.description',
     payload: { text: 'a cave' },
     ...overrides,
@@ -30,7 +30,11 @@ function sessionEvent(
   payload: unknown,
   sessionId = 's1',
 ): ServerEvent {
-  return event({ eventId, target: { kind: 'session', sessionId }, payload });
+  return event({
+    eventId,
+    targets: [{ kind: 'session', sessionId }],
+    payload,
+  });
 }
 
 /** Anything a test can read written frames from. */
@@ -140,7 +144,7 @@ describe('ConnectionLayer server events', () => {
     await h.transport.receive('c1', '{"id":"bind-1","method":"bind"}');
 
     h.controlled.emit(
-      event({ target: { kind: 'session', sessionId: 's1' }, payload: 'hi' }),
+      event({ targets: [{ kind: 'session', sessionId: 's1' }], payload: 'hi' }),
     );
     await tick();
 
@@ -167,14 +171,14 @@ describe('ConnectionLayer server events', () => {
     h.controlled.emit(
       event({
         eventId: 'req-1:0',
-        target: { kind: 'session', sessionId: 's1' },
+        targets: [{ kind: 'session', sessionId: 's1' }],
         payload: 'follow',
       }),
     );
     h.controlled.emit(
       event({
         eventId: 'req-1:1',
-        target: { kind: 'connection', connectionId: 'c1' },
+        targets: [{ kind: 'connection', connectionId: 'c1' }],
         payload: 'pinned',
       }),
     );
@@ -230,7 +234,7 @@ describe('ConnectionLayer server events', () => {
     h.controlled.emit(
       event({
         eventId: 'req-1:0',
-        target: { kind: 'session', sessionId: 's1' },
+        targets: [{ kind: 'session', sessionId: 's1' }],
         payload: 'first',
       }),
     );
@@ -241,7 +245,7 @@ describe('ConnectionLayer server events', () => {
     h.controlled.emit(
       event({
         eventId: 'req-2:0',
-        target: { kind: 'session', sessionId: 's1' },
+        targets: [{ kind: 'session', sessionId: 's1' }],
         payload: 'second',
       }),
     );
@@ -274,7 +278,7 @@ describe('ConnectionLayer server events', () => {
     h.controlled.emit(
       event({
         eventId: 'req-1:0',
-        target: { kind: 'session', sessionId: 's1' },
+        targets: [{ kind: 'session', sessionId: 's1' }],
         payload: 'lost',
       }),
     );
@@ -300,7 +304,7 @@ describe('ConnectionLayer server events', () => {
     h.controlled.emit(
       event({
         eventId: 'req-2:0',
-        target: { kind: 'session', sessionId: 's1' },
+        targets: [{ kind: 'session', sessionId: 's1' }],
         payload: 'next',
       }),
     );
@@ -330,7 +334,7 @@ describe('ConnectionLayer server events', () => {
     h.controlled.emit(
       event({
         eventId: 'req-1:0',
-        target: { kind: 'session', sessionId: 's1' },
+        targets: [{ kind: 'session', sessionId: 's1' }],
         payload: 'blocked',
       }),
     );
@@ -341,14 +345,14 @@ describe('ConnectionLayer server events', () => {
     h.controlled.emit(
       event({
         eventId: 'req-2:0',
-        target: { kind: 'session', sessionId: 's2' },
+        targets: [{ kind: 'session', sessionId: 's2' }],
         payload: 'other session',
       }),
     );
     h.controlled.emit(
       event({
         eventId: 'req-3:0',
-        target: { kind: 'connection', connectionId: 'c2' },
+        targets: [{ kind: 'connection', connectionId: 'c2' }],
         payload: 'pinned',
       }),
     );
@@ -377,7 +381,7 @@ describe('ConnectionLayer server events', () => {
     h.controlled.emit(
       event({
         eventId: 'req-1:0',
-        target: { kind: 'session', sessionId: 's1' },
+        targets: [{ kind: 'session', sessionId: 's1' }],
       }),
     );
     await tick();
@@ -627,7 +631,7 @@ describe('ConnectionLayer server events', () => {
     h.transport.connect('c1');
 
     h.controlled.emit(
-      event({ target: { kind: 'session', sessionId: 'nobody' } }),
+      event({ targets: [{ kind: 'session', sessionId: 'nobody' }] }),
     );
     await tick();
 
@@ -678,7 +682,7 @@ describe('ConnectionLayer server events', () => {
     await h.transport.disconnect('c1');
 
     h.controlled.emit(
-      event({ target: { kind: 'connection', connectionId: 'c1' } }),
+      event({ targets: [{ kind: 'connection', connectionId: 'c1' }] }),
     );
     await tick();
 

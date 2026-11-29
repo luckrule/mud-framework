@@ -19,7 +19,7 @@ import { ConnectionLayer } from './connection-layer.ts';
 function connectionEvent(eventId: string, connectionId = 'c1'): ServerEvent {
   return {
     eventId,
-    target: { kind: 'connection', connectionId },
+    targets: [{ kind: 'connection', connectionId }],
     event: 'note',
     payload: 'x',
   };

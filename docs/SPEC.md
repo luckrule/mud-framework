@@ -164,7 +164,7 @@ Handler 的访问检查在业务进程内、Dispatcher 上执行，顺序是契�
 
 ### 3.8 Server 主动事件
 
-Handler 可以为一个请求声明要发送的事件（ADR-0008）。`ctx.emit(event, payload)` 发给当前请求的 Connection；`ctx.emitToSession(sessionId, event, payload)` 发给该 Session 在实际写出时的当前 holder。事件名与 payload 对框架不透明；事件名 MUST 非空，`emitToSession` 的 Session id MUST 非空。
+Handler 可以为一个请求声明要发送的事件（ADR-0008）。`ctx.emit(event, payload)` 发给当前请求的 Connection；`ctx.emitToSession(sessionId, event, payload)` 发给该 Session 在实际写出时的当前 holder；`ctx.emitToSessions(sessionIds, event, payload)`（ADR-0009）把同一条事件投递给列表中的每个 Session，投递语义与 `emitToSession` 逐 Session 相同。事件名与 payload 对框架不透明；事件名 MUST 非空，`emitToSession` 的 Session id MUST 非空，`emitToSessions` 的 `sessionIds` MUST 是非空 id 的数组（空数组是有意的 no-op，不缓冲任何事件；重复 id 按调用原样投递两次）。
 
 事务边界：
 
@@ -172,8 +172,8 @@ Handler 可以为一个请求声明要发送的事件（ADR-0008）。`ctx.emit(
 - Handler 抛错、请求超时、被取消或事务回滚时，缓冲的事件 MUST 丢弃，MUST NOT 发送。
 - 请求到达终态后再声明事件 MUST 被拒绝，与事务句柄的失效边界一致。
 - 事件发出后不回滚。投递是 best-effort：可能因目标缺失、连接关闭、编码或写失败而丢失；请求重放可能让同一事件以相同 `eventId` 重复发送。框架不提供投递确认或去重，需要去重的业务可用 `eventId` 自行判断。
-- 每个请求可缓冲的事件数量 MUST 有界，上限由 `ServerProcessOptions.maxEventsPerRequest` 定义，默认 1024；`ctx.emit` 与 `ctx.emitToSession` 计入同一个上限，计数按请求重置。该选项 MUST 是大于等于 1 的安全整数，在启动期校验；不合法时 Server MUST 拒绝启动。
-- 超出上限时声明事件的调用抛出普通错误，错误信息 MUST 带实际配置的上限值；Handler 可以捕获。该错误未逃逸时请求仍可成功，逃逸时按 Handler 失败处理（wire 上为 `INTERNAL_ERROR`）。一次广播可声明的事件数同样受该上限约束：目标 Session/收件人数超过上限时，超出部分由 Handler 自行取舍或分批发送。
+- 每个请求可缓冲的事件数量 MUST 有界，上限由 `ServerProcessOptions.maxEventsPerRequest` 定义，默认 1024；`ctx.emit`、`ctx.emitToSession` 与 `ctx.emitToSessions` 计入同一个上限，计数按请求重置。该选项 MUST 是大于等于 1 的安全整数，在启动期校验；不合法时 Server MUST 拒绝启动。
+- 超出上限时声明事件的调用抛出普通错误，错误信息 MUST 带实际配置的上限值；Handler 可以捕获。该错误未逃逸时请求仍可成功，逃逸时按 Handler 失败处理（wire 上为 `INTERNAL_ERROR`）。上限计量的是缓冲条目数：一条广播（`ctx.emitToSessions`）无论目标多少都只占 1 条——缓冲的真实成本是一次发射、一条 IPC 消息，不随收件人数增长；投递放大由各事件缓冲自身的上界与溢出断开语义承担（见本节「写出调度与有界缓冲」，INV-020）。
 
 投递语义（best-effort）：
 
@@ -294,7 +294,7 @@ TLS 是传输/部署边界，不是认证机制，也不属于 core 的职责：
 
 响应帧的写出 MUST 有界，上界与事件帧同源（§3.8、§5.2）：超过上界时记录 `TRANSPORT_SEND_FAILED` 并继续，不改变请求终态，也不承诺该响应送达。这个界覆盖所有响应帧，包括不经过连接调度器的准入拒绝（`FRAMEWORK_QUEUE_FULL`）与关闭拒绝（`FRAMEWORK_SHUTDOWN`）帧：它们直接在输入处理路径上写出，阻塞会卡住该连接的后续输入。
 
-下行帧有两类，响应帧的线格式保持不变：响应是 `{id, ok, ...}`，不带 `kind`；事件帧是 `{kind:'event', eventId, event, payload}`，`kind` 是事件帧的判别字段。事件帧的 `eventId` 为 `${requestId}:${index}`，同一请求、同一发射顺序的重放得到相同值，客户端可用它去重；框架不保证事件不重复。客户端 MUST 忽略不认识的帧，MUST NOT 因一个事件帧终止连接。事件投递失败不影响任何响应帧。
+下行帧有两类，响应帧的线格式保持不变：响应是 `{id, ok, ...}`，不带 `kind`；事件帧是 `{kind:'event', eventId, event, payload}`，`kind` 是事件帧的判别字段。事件帧的 `eventId` 为 `${requestId}:${index}`，同一请求、同一发射顺序的重放得到相同值，客户端可用它去重；同一发射投递给多个 Connection 的帧携带同一 `eventId`，去重只在单个 Connection 的事件流内判断。客户端 MUST 忽略不认识的帧，MUST NOT 因一个事件帧终止连接。事件投递失败不影响任何响应帧。
 
 ## 6. 生命周期
 
@@ -386,7 +386,7 @@ TLS 是传输/部署边界，不是认证机制，也不属于 core 的职责：
 
 结果/完成类日志（`request completed`、`result received`、失败日志）的 `sessionId` 表示请求入口 Session（与 `RequestIdentity` 同义），不会因 Handler 绑定而被改写；入口无 Session 时不写。成功请求声明了 Session 变更时写 `sessionChange`，值为 `SessionChange` 对象（`{type:'bind',sessionId}` 或 `{type:'unbind'}`）；没有变更不写。字段名与语义都是契约。路由事件行（`session bound`、`session rebound to a new connection`）的 `sessionId` 表示本次被建立或接管的路由 id，与请求入口 Session 无关。
 
-Server 事件的诊断日志（ADR-0008）分逐事件与批量两类。逐事件日志（`EVENT_SEND_FAILED`）带 `eventId`、`event`、`reason` 与目标字段。Server 侧的 `EVENT_SEND_FAILED` 与请求入口身份写在同一行，目标字段用 `target` 前缀与入口身份区分：`targetKind` 取 `'connection'` 或 `'session'`，并相应带 `targetConnectionId` 或 `targetSessionId`；入口身份字段（`requestId`、`connectionId`、`clientRequestId`、`sessionId`）语义不变，`sessionId` 始终是请求入口 Session，不是投递目标。批量日志 `EVENTS_DROPPED` 是该请求的全部事件随未发出的结果一起被跳过时的单行记录，只有 `count`、`reason` 与请求入口身份，没有单一的 `eventId` 或目标字段。Portal 侧的 `EVENT_DROPPED`、`EVENT_LISTENER_FAILED` 带目标字段，沿用目标自身的 `connectionId` 或 `sessionId`，并同样带 `targetKind`；`EVENT_DROPPED` 可以代表一批同类丢弃，见下段。`code` 取值：`EVENT_DROPPED`（目标缺失、连接已关闭，或没有事件监听者）、`EVENT_BACKLOG_DISCONNECTED`（事件缓冲达到上界，断开该连接，§3.8）、`EVENT_SEND_FAILED`（Server 侧单条事件 IPC 发送失败）、`EVENTS_DROPPED`（结果未发出，该请求的全部事件被跳过）、`EVENT_LISTENER_FAILED`（事件监听者抛错）、`EVENT_BACKLOG_DISCARDED`（关闭时丢弃未写出的事件，单行汇总）；Portal 侧结果无法编码时记录 `INTERNAL_ERROR`（`stage: 'encode'`），并用同一 `Codec` 编码一条兜底失败响应；兜底仍无法编码时记录 `TRANSPORT_SEND_FAILED`（`stage: 'encode'`）。写出超时或被拒时记录 `TRANSPORT_SEND_FAILED`（`stage: 'send'`）。这些是仅在日志中出现的诊断字段，不发往客户端；事件投递失败 MUST NOT 改变请求的日志结论或终态。
+Server 事件的诊断日志（ADR-0008）分逐事件与批量两类。逐事件日志（`EVENT_SEND_FAILED`）带 `eventId`、`event`、`reason` 与目标字段。Server 侧的 `EVENT_SEND_FAILED` 与请求入口身份写在同一行，目标字段用 `target` 前缀与入口身份区分：`targetKind` 取 `'connection'` 或 `'session'`，并相应带 `targetConnectionId` 或 `targetSessionId`；一次发射投递给多个目标时（ADR-0009），整条发射一起失败的日志取 `targetKind: 'sessions'`，带 `targetCount` 与首个目标的 id 字段。入口身份字段（`requestId`、`connectionId`、`clientRequestId`、`sessionId`）语义不变，`sessionId` 始终是请求入口 Session，不是投递目标。批量日志 `EVENTS_DROPPED` 是该请求的全部事件随未发出的结果一起被跳过时的单行记录，只有 `count`、`reason` 与请求入口身份，没有单一的 `eventId` 或目标字段。Portal 侧的 `EVENT_DROPPED`、`EVENT_LISTENER_FAILED` 带目标字段，沿用目标自身的 `connectionId` 或 `sessionId`，并同样带 `targetKind`（整条发射一起丢失时取 `'sessions'` 带 `targetCount` 与首个目标 id，同上）；`EVENT_DROPPED` 可以代表一批同类丢弃，见下段。`code` 取值：`EVENT_DROPPED`（目标缺失、连接已关闭，或没有事件监听者）、`EVENT_BACKLOG_DISCONNECTED`（事件缓冲达到上界，断开该连接，§3.8）、`EVENT_SEND_FAILED`（Server 侧单条事件 IPC 发送失败）、`EVENTS_DROPPED`（结果未发出，该请求的全部事件被跳过）、`EVENT_LISTENER_FAILED`（事件监听者抛错）、`EVENT_BACKLOG_DISCARDED`（关闭时丢弃未写出的事件，单行汇总）；Portal 侧结果无法编码时记录 `INTERNAL_ERROR`（`stage: 'encode'`），并用同一 `Codec` 编码一条兜底失败响应；兜底仍无法编码时记录 `TRANSPORT_SEND_FAILED`（`stage: 'encode'`）。写出超时或被拒时记录 `TRANSPORT_SEND_FAILED`（`stage: 'send'`）。这些是仅在日志中出现的诊断字段，不发往客户端；事件投递失败 MUST NOT 改变请求的日志结论或终态。
 
 `EVENT_LISTENER_FAILED` 的“事件监听者”指通过公开 API `RequestExecutor.onEvent` 注册的 sink：注册返回退订函数；一次事件按注册顺序同步调用所有 sink；单个 sink 抛错只记 `EVENT_LISTENER_FAILED`，不影响其他 sink，也不改变任何请求的终态；执行器关闭后注册为 no-op；没有可用 sink 时事件丢弃并记 `EVENT_DROPPED`。`ConnectionLayer` 在启动时注册一个 sink，`onEvent` 保持为公开 API。
 

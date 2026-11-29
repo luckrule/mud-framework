@@ -383,7 +383,7 @@ describe('ConnectionLayer bounded input queue (SPEC 3.5)', () => {
       eventId: 'e:0',
       event: 'note',
       payload: 'x',
-      target: { kind: 'connection', connectionId: 'c1' },
+      targets: [{ kind: 'connection', connectionId: 'c1' }],
     });
     await held.entered;
     const bad = h.transport.receive('c1', 'not json');

@@ -14,7 +14,7 @@ import { ConnectionLayer } from './connection-layer.ts';
 function event(overrides: Partial<ServerEvent> = {}): ServerEvent {
   return {
     eventId: 'e:0',
-    target: { kind: 'connection', connectionId: 'c1' },
+    targets: [{ kind: 'connection', connectionId: 'c1' }],
     event: 'room.description',
     payload: { text: 'a cave' },
     ...overrides,
@@ -26,7 +26,11 @@ function sessionEvent(
   payload: unknown,
   sessionId = 's1',
 ): ServerEvent {
-  return event({ eventId, target: { kind: 'session', sessionId }, payload });
+  return event({
+    eventId,
+    targets: [{ kind: 'session', sessionId }],
+    payload,
+  });
 }
 
 interface FrameSource {
@@ -115,7 +119,7 @@ describe('ConnectionLayer event dispatch under load', () => {
     h.controlled.emit(
       event({
         eventId: 'e:9',
-        target: { kind: 'connection', connectionId: 'c2' },
+        targets: [{ kind: 'connection', connectionId: 'c2' }],
       }),
     );
     await tick();

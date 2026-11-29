@@ -39,9 +39,11 @@ export function failure(code: string, message: string): ExecutorOutcome {
 }
 
 /**
- * Builds one Server->Portal event message (ADR-0008). `eventId` is assigned by
- * the caller and stays `${requestId}:${index}`; this function only adds the
- * message discriminator, so the id format has one owner.
+ * Builds one Server->Portal event message (ADR-0008). Every target the
+ * emission addresses rides this one message — a broadcast costs one send and
+ * one payload crossing, and the Portal expands it (ADR-0009). `eventId` is
+ * assigned by the caller and stays `${requestId}:${index}`; this function
+ * only adds the message discriminator, so the id format has one owner.
  */
 export function eventMessage(
   eventId: string,
@@ -50,7 +52,7 @@ export function eventMessage(
   return {
     type: 'event',
     eventId,
-    target: buffered.target,
+    targets: buffered.targets,
     event: buffered.event,
     payload: buffered.payload,
   };

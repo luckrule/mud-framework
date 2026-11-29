@@ -56,7 +56,9 @@ export function report(
 }
 
 /**
- * Sends one request's events, in order, after its result (ADR-0008).
+ * Sends one request's events, in order, after its result (ADR-0008). Each
+ * buffered emission crosses as one message no matter how many targets it
+ * carries (ADR-0009): a broadcast costs one `send`, and the Portal expands it.
  *
  * Best effort: a failed result drops every event because the caller that
  * would interpret them never saw the request succeed; a single failed event
@@ -98,7 +100,7 @@ export function sendEvents(
           code: 'EVENT_SEND_FAILED',
           eventId,
           event: event.event,
-          ...eventTargetFields(event.target),
+          ...eventTargetFields(event.targets),
           reason: 'event could not be sent',
         },
         'event could not be sent',
@@ -108,12 +110,25 @@ export function sendEvents(
 }
 
 /**
- * The delivery target of one event as log fields (SPEC 7.1). `EVENT_SEND_FAILED`
- * lines also carry the request's entry identity, whose `sessionId` is the
- * Session the request entered with; the `target` prefix keeps that field from
- * being read as the delivery target.
+ * The delivery targets of one event as log fields (SPEC 7.1). A single-target
+ * emission names that target; a broadcast names the first target plus
+ * `targetCount`, because the whole message — every target on it — was lost
+ * together. `EVENT_SEND_FAILED` lines also carry the request's entry
+ * identity, whose `sessionId` is the Session the request entered with; the
+ * `target` prefix keeps that field from being read as the delivery target.
  */
-function eventTargetFields(target: ServerEventTarget): LogFields {
+function eventTargetFields(targets: readonly ServerEventTarget[]): LogFields {
+  if (targets.length > 1) {
+    const [first] = targets;
+    return {
+      targetKind: 'sessions',
+      targetCount: targets.length,
+      ...(first.kind === 'connection'
+        ? { targetConnectionId: first.connectionId }
+        : { targetSessionId: first.sessionId }),
+    };
+  }
+  const [target] = targets;
   return target.kind === 'connection'
     ? { targetKind: 'connection', targetConnectionId: target.connectionId }
     : { targetKind: 'session', targetSessionId: target.sessionId };

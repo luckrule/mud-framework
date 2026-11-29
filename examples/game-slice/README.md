@@ -2,7 +2,7 @@
 
 一个可运行、可演示的真实 MUD 形状切片：房间、移动、拾取/丢弃、同房间广播、登录/登出与同名重连接管。装配是双进程的：Portal 持有 WebSocket 连接并 spawn Server，Server 是唯一的 SQLite 写者。
 
-它验证的是框架在真实形状下够不够用，不是玩具 echo：所有状态在 SQLite，所有广播走 `ctx.emitToSession`，客户端不轮询。
+它验证的是框架在真实形状下够不够用，不是玩具 echo：所有状态在 SQLite，房间广播（say）走 `ctx.emitToSessions`，逐目标投递（move/item 等）仍用 `ctx.emitToSession`，客户端不轮询。
 
 ## 这不是认证方案
 
@@ -118,7 +118,7 @@ Handler 契约以 `src/game.ts` 的注册元数据为准：
 
 ## 事件语义
 
-服务端主动事件只走 `ctx.emitToSession`，没有轮询接口；事件名与 payload 以 `src/game.ts` 为准：
+房间广播（say）走 `ctx.emitToSessions`，逐目标投递（move/item 等）仍用 `ctx.emitToSession`，没有轮询接口；事件名与 payload 以 `src/game.ts` 为准：
 
 | 事件           | 接收者                       | payload                                      |
 | -------------- | ---------------------------- | -------------------------------------------- |
