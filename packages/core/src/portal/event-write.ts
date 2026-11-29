@@ -89,9 +89,14 @@ export class EventWrite {
   ) {
     this.bytes = bytes;
     this.write = write;
-    const { promise, resolve } = Promise.withResolvers<EventOutcome>();
-    this.outcome = promise;
-    this.settleOutcome = resolve;
+    // Hand-rolled instead of `Promise.withResolvers`: the outcome only ever
+    // resolves, so the reject capability would be one allocation per frame
+    // that nothing can ever call.
+    let resolveOutcome!: (outcome: EventOutcome) => void;
+    this.outcome = new Promise<EventOutcome>((resolve) => {
+      resolveOutcome = resolve;
+    });
+    this.settleOutcome = resolveOutcome;
   }
 
   settle(outcome: EventOutcome): void {

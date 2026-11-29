@@ -102,6 +102,7 @@ export function onConnect(
     );
     return closeRefused(host, connection);
   }
+  const closed = new AbortController();
   const state: ConnectionState = {
     connection,
     writer: new ConnectionWriter({
@@ -109,10 +110,11 @@ export function onConnect(
       maxQueuedEventBytes: host.maxQueuedEventBytes,
       backlog: host.backlog,
       logger: host.logger,
+      closed: closed.signal,
     }),
     queued: 0,
     inFlight: new Set(),
-    closed: new AbortController(),
+    closed,
     backlogClosed: false,
   };
   host.connections.set(connection.id, state);

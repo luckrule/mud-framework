@@ -1,6 +1,6 @@
 import type { Logger } from '../logging/types.ts';
 import type { ResponseEnvelope } from '../shared/codec.ts';
-import { settleWithin } from '../shared/timeout.ts';
+import { settleWithin, type WriteBound } from '../shared/timeout.ts';
 import { messageOf } from '../shared/validation.ts';
 import {
   INTERNAL_ERROR,
@@ -36,6 +36,13 @@ export function rawLengthOf(payload: string | Uint8Array): number {
  * SPEC 3.8 keeps the request's success unchanged, so a failure here must not
  * become an error the request does not have.
  *
+ * `bound` is the connection writer's shared write bound, passed by callers
+ * inside the writer's drain turn — at most one bounded write runs there at a
+ * time, which is what sharing one lazy timer requires. Refusal frames (queue
+ * full, shutdown) run outside that turn and pass none, falling back to a
+ * standalone race. Both shapes use the same bound value, so the verdict is
+ * the same either way.
+ *
  * Failures are warn, not error, for that same reason: an unwritable frame is a
  * degraded channel, not a failed request, and SPEC 7.1 reserves error for
  * request failures. `stage: 'encode'` covers both the frame and the fallback
@@ -49,6 +56,7 @@ export async function reply(
   connection: TransportConnection,
   response: ResponseEnvelope,
   logger: Logger = host.logger,
+  bound?: WriteBound,
 ): Promise<void> {
   try {
     let frame: string | Uint8Array;
@@ -88,12 +96,13 @@ export async function reply(
         return;
       }
     }
-    // `settleWithin` consumes a rejection, so a late failure cannot escape as
+    // Both wait shapes consume a rejection, so a late failure cannot escape as
     // an unhandled rejection; a synchronous throw still reaches the catch below.
-    const written = await settleWithin(
-      connection.send(frame),
-      host.sendTimeoutMs,
-    );
+    const pending = connection.send(frame);
+    const written =
+      bound === undefined
+        ? await settleWithin(pending, host.sendTimeoutMs)
+        : await bound.wait(pending, host.sendTimeoutMs);
     if (written.status === 'timeout') {
       logger.warn(
         {
