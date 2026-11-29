@@ -37,6 +37,7 @@ function serverState(overrides: Partial<ServerState> = {}): ServerState {
     kill: () => {},
     exitPromise: Promise.resolve(OBSERVED_EXIT),
     lastExit: () => OBSERVED_EXIT,
+    handshakePhase: 'ready',
     ready: true,
     closed: false,
     exited: false,

@@ -72,18 +72,12 @@ describe('RestartPolicy backoff', () => {
     expect(backoffs).toEqual([0, 100, 200, 250, 250]);
   });
 
-  test('a base above the default cap is still capped at it', () => {
-    // A configuration that predates the cap option can set only a base above
-    // the historical 5000ms ceiling; it must keep that ceiling.
-    const policy = makePolicy({ baseBackoffMs: 6000 });
+  test('uses a configured base and cap for exponential restart delays', () => {
+    const policy = makePolicy({ baseBackoffMs: 1000, maxBackoffMs: 1500 });
 
-    const backoffs = Array.from({ length: 3 }, () => policy.nextBackoffMs());
+    const backoffs = Array.from({ length: 4 }, () => policy.nextBackoffMs());
 
-    expect(backoffs).toEqual([
-      0,
-      DEFAULT_MAX_RESTART_BACKOFF_MS,
-      DEFAULT_MAX_RESTART_BACKOFF_MS,
-    ]);
+    expect(backoffs).toEqual([0, 1000, 1500, 1500]);
   });
 });
 

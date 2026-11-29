@@ -49,6 +49,7 @@ export function buildServer(
     exitPromise: spawned.exited,
     lastExit: () => spawned.lastExit(),
     stderrTail: () => spawned.stderrTail?.(),
+    handshakePhase: 'awaiting-prepared',
     ready: false,
     closed: false,
     exited: false,
