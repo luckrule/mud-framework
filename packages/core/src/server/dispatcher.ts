@@ -7,6 +7,7 @@ import { elapsedMs, tightenTimeout } from '../shared/timeout.ts';
 import {
   assertClientRequestId,
   describeValue,
+  MAX_TIMER_DELAY_MS,
   messageOf,
 } from '../shared/validation.ts';
 import {
@@ -112,6 +113,13 @@ export class Dispatcher {
     if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
       throw new Error(
         `timeoutMs must be a positive finite number, got ${options.timeoutMs}`,
+      );
+    }
+    if (options.timeoutMs > MAX_TIMER_DELAY_MS) {
+      // Bun clamps a timer delay above 2^31-1 to 1ms (SPEC 3.8): the longest
+      // request deadline would become the shortest.
+      throw new Error(
+        `timeoutMs must not exceed ${MAX_TIMER_DELAY_MS}ms (the largest setTimeout delay), got ${options.timeoutMs}`,
       );
     }
     this.backend = options.backend;
