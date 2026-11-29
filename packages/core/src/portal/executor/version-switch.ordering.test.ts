@@ -232,6 +232,40 @@ describe('IpcExecutor switchTo', () => {
     await h.executor.close();
   });
 
+  test('does not let a pre-activation ready message satisfy the switch barrier', async () => {
+    const h = switchable({ startTimeoutMs: 5000 });
+    await started(h);
+
+    const switching = h.executor.switchTo({
+      spawn: () =>
+        h.makeServer({
+          label: 'new',
+          pid: NEW_PID,
+          autoPrepare: false,
+          readyOnActivate: false,
+        }),
+    });
+    const replacement = serverAt(h, 1);
+
+    replacement.send(readyMessage());
+    await flushTicks();
+    expect(h.executor.health()).toEqual({ state: 'recovering', ready: false });
+
+    replacement.send(preparedMessage());
+    replacement.send(readyMessage());
+    await waitFor(() =>
+      messagesOf(replacement).some((message) => message.type === 'activate'),
+    );
+    await flushTicks();
+
+    expect(h.executor.health()).toEqual({ state: 'recovering', ready: false });
+
+    replacement.send(readyMessage());
+    await switching;
+    expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
+    await h.executor.close();
+  });
+
   test('never delivers a request to the replacement before it is ready', async () => {
     const h = switchable({ startTimeoutMs: 5000 });
     await started(h);
