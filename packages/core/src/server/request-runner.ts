@@ -23,14 +23,8 @@ interface PendingRequest {
    * handler keeps running, but its outcome is neither committed nor answered.
    */
   cancelledCode: string | undefined;
+  duplicateLogged: boolean;
 }
-
-/**
- * How many duplicate request ids are remembered for log suppression. Bounded
- * because the set outlives individual requests: an unbounded one would grow for
- * the life of the process on a Portal that keeps replaying.
- */
-const DUPLICATE_LOG_MEMORY = 100;
 
 export interface RequestRunnerDeps {
   readonly runtime: Runtime;
@@ -67,12 +61,6 @@ export class RequestRunner {
   private readonly inFlight = new Map<string, PendingRequest>();
   /** Promises of accepted requests, so shutdown has a fixed set to wait for. */
   private readonly executing = new Set<Promise<void>>();
-  /**
-   * Request ids whose duplicate delivery has already been logged, most recent
-   * last. Bounded by `DUPLICATE_LOG_MEMORY` and pruned on terminal state, so a
-   * long-lived process cannot accumulate ids it will never see again.
-   */
-  private readonly duplicateLogged = new Set<string>();
 
   constructor(deps: RequestRunnerDeps) {
     this.deps = deps;
@@ -98,7 +86,8 @@ export class RequestRunner {
     // The duplicate check comes first: an id already in flight is owed its
     // real result even during shutdown, so answering it with a refusal would
     // report a failure for a request that may still succeed.
-    if (this.inFlight.has(message.requestId)) {
+    const existing = this.inFlight.get(message.requestId);
+    if (existing !== undefined) {
       // Running the same id twice at once would split one input across two
       // transactions and two log trails (SPEC 7.3). The execution already in
       // flight still owes Portal a result for this id, so the duplicate is
@@ -106,8 +95,8 @@ export class RequestRunner {
       // until that result arrives. If that result cannot be sent, the channel
       // is closed and this process receives no further deliveries, so there is
       // no path where Portal waits for an answer that was never attempted.
-      if (!this.duplicateLogged.has(message.requestId)) {
-        this.rememberDuplicate(message.requestId);
+      if (!existing.duplicateLogged) {
+        existing.duplicateLogged = true;
         this.deps.logger.warn(
           {
             ...this.requestFields(message),
@@ -151,6 +140,7 @@ export class RequestRunner {
       started: false,
       preStartCancel: undefined,
       cancelledCode: undefined,
+      duplicateLogged: false,
     };
     this.inFlight.set(message.requestId, entry);
     // Added synchronously so a `shutdown` in the same batch has a fixed set of
@@ -257,20 +247,6 @@ export class RequestRunner {
   }
 
   /**
-   * Records that a duplicate of `requestId` has been reported. Insertion order
-   * is the age order, so the oldest entry is the first one evicted.
-   */
-  private rememberDuplicate(requestId: string): void {
-    this.duplicateLogged.add(requestId);
-    if (this.duplicateLogged.size > DUPLICATE_LOG_MEMORY) {
-      const oldest = this.duplicateLogged.values().next();
-      if (!oldest.done) {
-        this.duplicateLogged.delete(oldest.value);
-      }
-    }
-  }
-
-  /**
    * Log fields for one request: its ids, plus the Extension that registered the
    * handler when one did (SPEC 7.1). The registration metadata lives in the
    * dispatcher, so the lookup goes through it; a method no Extension owns gets
@@ -354,9 +330,6 @@ export class RequestRunner {
       }
     } finally {
       this.inFlight.delete(message.requestId);
-      // The id is terminal, so a later delivery of it is a fresh request rather
-      // than a duplicate of this one and deserves its own log line.
-      this.duplicateLogged.delete(message.requestId);
     }
   }
 
