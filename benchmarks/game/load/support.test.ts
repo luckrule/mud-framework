@@ -114,13 +114,14 @@ interface LoadResultFixture extends Record<string, unknown> {
   readonly events: Record<string, unknown>;
 }
 
-function oldResultWithoutSenders(): LoadResultFixture {
+function loadResultFixture(): LoadResultFixture {
   const histogram = emptyResultHistogram();
   const command = (): unknown => ({ count: 0, errors: 0, histogram });
   return {
     version: 1,
     generator: 0,
     clients: 2,
+    senders: 1,
     setupMs: 5,
     measuredFromMs: 10,
     measuredUntilMs: 20,
@@ -141,6 +142,7 @@ function oldResultWithoutSenders(): LoadResultFixture {
       lateEpoch: 0,
       unparsed: 0,
       histogram,
+      windows: [],
     },
     errors: {},
     rooms: { square: 2 },
@@ -148,32 +150,151 @@ function oldResultWithoutSenders(): LoadResultFixture {
 }
 
 describe('load result parsing', () => {
-  test('a result without senders is read as an all-sender run', () => {
-    const parsed = parseLoadResultJson(oldResultWithoutSenders());
+  test('a result without senders is rejected', () => {
+    const result = loadResultFixture();
+    delete result.senders;
 
-    expect(parsed.senders).toBe(2);
+    expect(() => parseLoadResultJson(result)).toThrow('result.senders');
+  });
+
+  test('a listener-only generator preserves zero senders', () => {
+    const result = { ...loadResultFixture(), senders: 0 };
+
+    expect(parseLoadResultJson(result).senders).toBe(0);
   });
 
   test('an explicit sender count is preserved', () => {
-    const result = { ...oldResultWithoutSenders(), senders: 1 };
+    const result = { ...loadResultFixture(), senders: 1 };
     expect(parseLoadResultJson(result).senders).toBe(1);
   });
 
   test('a sender count above clients is rejected', () => {
-    const result = { ...oldResultWithoutSenders(), senders: 3 };
+    const result = { ...loadResultFixture(), senders: 3 };
     expect(() => parseLoadResultJson(result)).toThrow(
       'senders (3) exceeds clients (2)',
     );
   });
 
-  test('a result without windows stays compatible', () => {
-    const parsed = parseLoadResultJson(oldResultWithoutSenders());
+  test('a result without windows is rejected', () => {
+    const result = loadResultFixture();
+    delete result.events.windows;
 
-    expect(parsed.events.windows).toBeUndefined();
+    expect(() => parseLoadResultJson(result)).toThrow('events.windows');
+  });
+
+  test('an explicit empty window array is accepted', () => {
+    const parsed = parseLoadResultJson(loadResultFixture());
+
+    expect(parsed.events.windows).toEqual([]);
+  });
+
+  test.each([null, -1, 0.5, '1'])(
+    'invalid sender count %j is rejected',
+    (senders) => {
+      expect(() =>
+        parseLoadResultJson({ ...loadResultFixture(), senders }),
+      ).toThrow('result.senders');
+    },
+  );
+
+  test.each([null, {}, 'windows'])(
+    'invalid windows %j is rejected',
+    (windows) => {
+      const result = loadResultFixture();
+      expect(() =>
+        parseLoadResultJson({
+          ...result,
+          events: { ...result.events, windows },
+        }),
+      ).toThrow('events.windows is not an array');
+    },
+  );
+
+  test('zero-duration results retain an explicit empty window array', () => {
+    const result = loadResultFixture();
+    const parsed = parseLoadResultJson({ ...result, measuredUntilMs: 10 });
+
+    expect(parsed.measuredFromMs).toBe(10);
+    expect(parsed.measuredUntilMs).toBe(10);
+    expect(parsed.events.windows).toEqual([]);
+    expect(() =>
+      parseLoadResultJson({ ...result, measuredUntilMs: 9 }),
+    ).toThrow('ends before it starts');
+  });
+
+  test('zero-duration results still accept an aligned window zero', () => {
+    const result = loadResultFixture();
+    const histogram = new Histogram();
+    histogram.record(1_000_000);
+    const json = histogram.toJson();
+    const window = {
+      index: 0,
+      fromMs: 10,
+      untilMs: 10 + EVENT_WINDOW_MS,
+      histogram: json,
+    };
+    const parsed = parseLoadResultJson({
+      ...result,
+      measuredUntilMs: 10,
+      events: {
+        ...result.events,
+        received: 1,
+        histogram: json,
+        windows: [window],
+      },
+    });
+
+    expect(parsed.events.windows).toEqual([window]);
+    expect(() =>
+      parseLoadResultJson({
+        ...result,
+        measuredUntilMs: 10,
+        events: {
+          ...result.events,
+          windows: [{ ...window, index: 1, fromMs: 300_010, untilMs: 600_010 }],
+        },
+      }),
+    ).toThrow('exceeds');
+  });
+
+  test('duplicate window indices are rejected', () => {
+    const result = loadResultFixture();
+    const window = {
+      index: 0,
+      fromMs: 10,
+      untilMs: 10 + EVENT_WINDOW_MS,
+      histogram: emptyResultHistogram(),
+    };
+    expect(() =>
+      parseLoadResultJson({
+        ...result,
+        events: { ...result.events, windows: [window, window] },
+      }),
+    ).toThrow('repeats index 0');
+  });
+
+  test('a window histogram count must match its buckets', () => {
+    const result = loadResultFixture();
+    expect(() =>
+      parseLoadResultJson({
+        ...result,
+        events: {
+          ...result.events,
+          windows: [
+            {
+              index: 0,
+              fromMs: 10,
+              untilMs: 10 + EVENT_WINDOW_MS,
+              histogram: { ...new Histogram().toJson(), count: 1 },
+            },
+          ],
+        },
+      }),
+    ).toThrow('does not match its buckets');
   });
 
   test('a window inside the measurement window is accepted', () => {
-    const result = oldResultWithoutSenders();
+    const result = loadResultFixture();
     const fromMs = 10;
     const parsed = parseLoadResultJson({
       ...result,
@@ -190,33 +311,45 @@ describe('load result parsing', () => {
       },
     });
 
-    expect(parsed.events.windows?.[0]?.index).toBe(0);
+    expect(parsed.events.windows[0]?.index).toBe(0);
   });
 
-  test('the endpoint bucket is allowed but a larger index is rejected', () => {
-    const result = oldResultWithoutSenders();
-    const at = (index: number): unknown => ({
-      ...result,
-      events: {
-        ...result.events,
-        windows: [
-          {
-            index,
-            fromMs: 10 + index * EVENT_WINDOW_MS,
-            untilMs: 10 + (index + 1) * EVENT_WINDOW_MS,
-            histogram: emptyResultHistogram(),
-          },
-        ],
-      },
-    });
+  test.each([
+    [1, 0],
+    [10, 0],
+    [299_999, 0],
+    [300_000, 0],
+    [300_001, 1],
+    [450_000, 1],
+    [600_000, 1],
+  ])(
+    'a %i ms run accepts window %i but rejects windows beyond its half-open range',
+    (durationMs, lastIndex) => {
+      const result = loadResultFixture();
+      const at = (index: number): unknown => ({
+        ...result,
+        measuredUntilMs: 10 + durationMs,
+        events: {
+          ...result.events,
+          windows: [
+            {
+              index,
+              fromMs: 10 + index * EVENT_WINDOW_MS,
+              untilMs: 10 + (index + 1) * EVENT_WINDOW_MS,
+              histogram: emptyResultHistogram(),
+            },
+          ],
+        },
+      });
 
-    expect(() => parseLoadResultJson(at(1))).not.toThrow();
-    expect(() => parseLoadResultJson(at(2))).toThrow('exceeds');
-    expect(() => parseLoadResultJson(at(100_000))).toThrow('exceeds');
-  });
+      expect(() => parseLoadResultJson(at(lastIndex))).not.toThrow();
+      expect(() => parseLoadResultJson(at(lastIndex + 1))).toThrow('exceeds');
+      expect(() => parseLoadResultJson(at(100_000))).toThrow('exceeds');
+    },
+  );
 
   test('a window with misaligned bounds is rejected', () => {
-    const result = oldResultWithoutSenders();
+    const result = loadResultFixture();
     expect(() =>
       parseLoadResultJson({
         ...result,
@@ -372,13 +505,13 @@ describe('event latency windows', () => {
     expect(eventWindowIndex(base - 1, base)).toBe(0);
   });
 
-  test('the allowed index covers the endpoint bucket only', () => {
+  test('the allowed index ends at the last bucket starting inside a positive run', () => {
     const fromMs = 0;
     expect(maxEventWindowIndex(fromMs, 0)).toBe(0);
-    expect(maxEventWindowIndex(fromMs, 1)).toBe(1);
-    expect(maxEventWindowIndex(fromMs, 300_000)).toBe(1);
-    expect(maxEventWindowIndex(fromMs, 300_001)).toBe(2);
-    expect(maxEventWindowIndex(fromMs, 600_000)).toBe(2);
+    expect(maxEventWindowIndex(fromMs, 1)).toBe(0);
+    expect(maxEventWindowIndex(fromMs, 300_000)).toBe(0);
+    expect(maxEventWindowIndex(fromMs, 300_001)).toBe(1);
+    expect(maxEventWindowIndex(fromMs, 600_000)).toBe(1);
   });
 });
 

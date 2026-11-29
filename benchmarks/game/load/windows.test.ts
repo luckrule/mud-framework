@@ -51,13 +51,14 @@ function eventWindow(
 function loadResult(options: {
   readonly generator: number;
   readonly measuredFromMs?: number;
-  readonly windows?: readonly EventWindowJson[];
+  readonly windows: readonly EventWindowJson[];
 }): LoadResultJson {
   const measuredFromMs = options.measuredFromMs ?? BASE_MS;
   const empty = histogramJson([]);
-  const windowSamples =
-    options.windows?.reduce((sum, window) => sum + window.histogram.count, 0) ??
-    0;
+  const windowSamples = options.windows.reduce(
+    (sum, window) => sum + window.histogram.count,
+    0,
+  );
   const command = (): {
     count: number;
     errors: number;
@@ -91,8 +92,8 @@ function loadResult(options: {
       staleRoom: 0,
       lateEpoch: 0,
       unparsed: 0,
-      histogram: mergedHistogramJson(options.windows ?? []),
-      ...(options.windows === undefined ? {} : { windows: options.windows }),
+      histogram: mergedHistogramJson(options.windows),
+      windows: options.windows,
     },
     errors: {},
     rooms: { square: 2 },
@@ -100,11 +101,10 @@ function loadResult(options: {
 }
 
 function expectWindowCoverage(aggregate: Aggregate): void {
-  const total =
-    aggregate.events.eventWindows?.windows.reduce(
-      (sum, window) => sum + window.histogram.count,
-      0,
-    ) ?? 0;
+  const total = aggregate.events.eventWindows.reduce(
+    (sum, window) => sum + window.histogram.count,
+    0,
+  );
   expect(total).toBe(aggregate.events.received);
 }
 
@@ -118,18 +118,26 @@ describe('client event windows', () => {
     expect(withinMeasuredWindow(BASE_MS + 300_000, window)).toBe(false);
   });
 
-  test('records samples into send-time windows and serializes them', () => {
+  test('a zero-duration measurement admits no send-time samples', () => {
+    const emptyWindow = { fromMs: BASE_MS, untilMs: BASE_MS };
+
+    expect(withinMeasuredWindow(BASE_MS - 1, emptyWindow)).toBe(false);
+    expect(withinMeasuredWindow(BASE_MS, emptyWindow)).toBe(false);
+    expect(withinMeasuredWindow(BASE_MS + 1, emptyWindow)).toBe(false);
+  });
+
+  test('serializes only sampled send-time windows without filling gaps', () => {
     const windows = new Map<number, Histogram>();
     recordWindowedEvent(windows, BASE_MS, BASE_MS, 1_000_000);
     recordWindowedEvent(windows, BASE_MS + 299_999, BASE_MS, 2_000_000);
-    recordWindowedEvent(windows, BASE_MS + 300_000, BASE_MS, 3_000_000);
+    recordWindowedEvent(windows, BASE_MS + 600_000, BASE_MS, 3_000_000);
 
     const serialized = serializeEventWindows(windows, BASE_MS);
-    expect(serialized.map((entry) => entry.index)).toEqual([0, 1]);
+    expect(serialized.map((entry) => entry.index)).toEqual([0, 2]);
     expect(serialized.map((entry) => entry.histogram.count)).toEqual([2, 1]);
     expect(serialized[0]?.fromMs).toBe(BASE_MS);
     expect(serialized[0]?.untilMs).toBe(BASE_MS + EVENT_WINDOW_MS);
-    expect(serialized[1]?.fromMs).toBe(BASE_MS + EVENT_WINDOW_MS);
+    expect(serialized[1]?.fromMs).toBe(BASE_MS + 2 * EVENT_WINDOW_MS);
     expect(
       serialized.reduce((sum, entry) => sum + entry.histogram.count, 0),
     ).toBe(3);
@@ -144,9 +152,8 @@ describe('windowed event aggregation', () => {
     ]);
 
     const eventWindows = aggregate.events.eventWindows;
-    expect(eventWindows?.resultsWithWindows).toBe(2);
-    expect(eventWindows?.windows).toHaveLength(1);
-    const first = eventWindows?.windows[0];
+    expect(eventWindows).toHaveLength(1);
+    const first = eventWindows[0];
     expect(first?.index).toBe(0);
     expect(first?.histogram.count).toBe(2);
     expect(first?.histogram.summary().maxNs).toBe(3_000_000);
@@ -162,7 +169,7 @@ describe('windowed event aggregation', () => {
       loadResult({ generator: 1, windows: [eventWindow(2, [4_000_000])] }),
     ]);
 
-    const windows = aggregate.events.eventWindows?.windows ?? [];
+    const windows = aggregate.events.eventWindows;
     expect(windows.map((window) => window.index)).toEqual([0, 1, 2]);
     expect(windows.map((window) => window.fromMs)).toEqual([
       BASE_MS,
@@ -174,36 +181,54 @@ describe('windowed event aggregation', () => {
     expectWindowCoverage(aggregate);
   });
 
+  test('a partial final bucket keeps its full five-minute boundaries', () => {
+    const result = loadResult({
+      generator: 0,
+      windows: [eventWindow(1, [2_000_000])],
+    });
+    const aggregate = aggregateResults([
+      { ...result, measuredUntilMs: BASE_MS + 450_000 },
+    ]);
+    const windows = aggregate.events.eventWindows;
+
+    expect(windows.map((window) => window.index)).toEqual([0, 1]);
+    expect(windows[1]?.fromMs).toBe(BASE_MS + 300_000);
+    expect(windows[1]?.untilMs).toBe(BASE_MS + 600_000);
+    expect(windows[1]?.histogram.count).toBe(1);
+    expectWindowCoverage(aggregate);
+  });
+
   test('an explicit empty window is kept and merged', () => {
     const aggregate = aggregateResults([
       loadResult({ generator: 0, windows: [eventWindow(1, [])] }),
       loadResult({ generator: 1, windows: [eventWindow(1, [5_000_000])] }),
     ]);
 
-    const windows = aggregate.events.eventWindows?.windows ?? [];
+    const windows = aggregate.events.eventWindows;
     expect(windows.map((window) => window.index)).toEqual([0, 1]);
     expect(windows[0]?.histogram.count).toBe(0);
     expect(windows[1]?.histogram.count).toBe(1);
     expectWindowCoverage(aggregate);
   });
 
-  test('results without windows keep the aggregate field undefined', () => {
+  test('generators with no samples produce an empty window collection', () => {
     const aggregate = aggregateResults([
-      loadResult({ generator: 0 }),
-      loadResult({ generator: 1 }),
+      loadResult({ generator: 0, windows: [] }),
+      loadResult({ generator: 1, windows: [] }),
     ]);
 
-    expect(aggregate.events.eventWindows).toBeUndefined();
+    expect(aggregate.events.eventWindows).toEqual([]);
+    expectWindowCoverage(aggregate);
   });
 
-  test('partial coverage is reported without inventing samples', () => {
+  test('a generator with no samples does not alter another generator windows', () => {
     const aggregate = aggregateResults([
       loadResult({ generator: 0, windows: [eventWindow(0, [1_000_000])] }),
-      loadResult({ generator: 1 }),
+      loadResult({ generator: 1, windows: [] }),
     ]);
 
-    expect(aggregate.events.eventWindows?.resultsWithWindows).toBe(1);
-    expect(aggregate.events.eventWindows?.windows[0]?.histogram.count).toBe(1);
+    expect(aggregate.events.eventWindows[0]?.histogram.count).toBe(1);
+    expect(aggregate.events.histogram.count).toBe(1);
     expectWindowCoverage(aggregate);
   });
 
@@ -219,14 +244,17 @@ describe('windowed event aggregation', () => {
     ).toThrow('samples but it reported');
   });
 
-  test('an out-of-range window index is rejected before filling', () => {
-    const result = loadResult({
-      generator: 0,
-      windows: [eventWindow(100_000, [1_000_000])],
-    });
+  test.each([3, 100_000])(
+    'out-of-range window %i is rejected before filling',
+    (index) => {
+      const result = loadResult({
+        generator: 0,
+        windows: [eventWindow(index, [1_000_000])],
+      });
 
-    expect(() => aggregateResults([result])).toThrow('exceeds');
-  });
+      expect(() => aggregateResults([result])).toThrow('exceeds');
+    },
+  );
 
   test('misaligned generator windows are rejected', () => {
     expect(() =>
@@ -241,39 +269,29 @@ describe('windowed event aggregation', () => {
     ).toThrow('boundaries differ across generators');
   });
 
-  test('empty window data is distinguishable from missing data', () => {
+  test('a generator without events keeps an empty window collection', () => {
     const aggregate = aggregateResults([
       loadResult({ generator: 0, windows: [] }),
     ]);
 
-    expect(aggregate.events.eventWindows).toEqual({
-      windows: [],
-      resultsWithWindows: 1,
-    });
+    expect(aggregate.events.eventWindows).toEqual([]);
   });
 });
 
 describe('window report lines', () => {
-  test('old results report a skip', () => {
+  test('a run without samples reports an empty measurement, not missing data', () => {
+    const aggregate = aggregateResults([
+      loadResult({ generator: 0, windows: [] }),
+      loadResult({ generator: 1, windows: [] }),
+    ]);
     const lines: string[] = [];
-    printEventWindows(undefined, 2, BASE_MS, (line) => lines.push(line));
-
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toContain('skipped');
-  });
-
-  test('a run without samples mentions partial coverage', () => {
-    const lines: string[] = [];
-    printEventWindows(
-      { windows: [], resultsWithWindows: 1 },
-      2,
-      BASE_MS,
-      (line) => lines.push(line),
+    printEventWindows(aggregate.events.eventWindows, BASE_MS, (line) =>
+      lines.push(line),
     );
 
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('no room.say samples');
-    expect(lines[0]).toContain('1/2');
+    expect(lines[0]).not.toMatch(/skipped|coverage|predates|carry window data/);
   });
 
   test('a complete table carries every window and its latency', () => {
@@ -286,7 +304,6 @@ describe('window report lines', () => {
     const lines: string[] = [];
     printEventWindows(
       aggregate.events.eventWindows,
-      aggregate.generators,
       aggregate.measuredFromMs,
       (line) => lines.push(line),
     );

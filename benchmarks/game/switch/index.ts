@@ -17,6 +17,7 @@ import {
   cleanupSwitchRun,
   phaseAt,
   phaseLine,
+  phaseText,
   readSwitchConfig,
   requestSwitch,
   startSwitchPortal,
@@ -24,7 +25,6 @@ import {
 } from './support.ts';
 import type {
   Phase,
-  PhaseSummary,
   RequestSample,
   SwitchConfig,
   SwitchMarkers,
@@ -373,14 +373,6 @@ function errorCounts(samples: readonly RequestSample[]): readonly string[] {
   return [...counts.entries()]
     .toSorted((left, right) => right[1] - left[1])
     .map(([code, count]) => `${code} ${integerText(count)}`);
-}
-
-function phaseText(summary: PhaseSummary): string {
-  const latency = summary.latency;
-  if (latency === undefined) {
-    return 'no successful samples';
-  }
-  return `p50 ${(latency.p50Ns / 1e6).toFixed(1)}  p95 ${(latency.p95Ns / 1e6).toFixed(1)}  p99 ${(latency.p99Ns / 1e6).toFixed(1)}  max ${(latency.maxNs / 1e6).toFixed(1)} ms`;
 }
 
 function report(
