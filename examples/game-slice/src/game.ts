@@ -119,9 +119,9 @@ export function gameExtension(version: GameVersion = 'v1'): Extension {
         const direction = readDirection(payload);
         const player = await currentPlayer(ctx);
 
-        // A replayed request carries the same `requestId` as the committed
-        // original. Re-emit its events (best-effort; the replay repeats the
-        // same `eventId`) but do not move the player again.
+        // Replay keeps the committed move but re-queries current room members.
+        // Best-effort event ids are stable for the same membership and emission
+        // order; membership changes can shift a recipient's emission index.
         const applied = await findAppliedMove(ctx.storage, ctx.requestId);
         if (applied !== undefined) {
           await emitMoveEvents(ctx, applied);
