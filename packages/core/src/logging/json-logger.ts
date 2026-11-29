@@ -84,13 +84,18 @@ export class JsonLogger implements Logger {
     const time = new Date().toISOString();
     let line: string;
     try {
-      line = JSON.stringify({
+      const entry: LogFields = {
+        ...this.bindings,
+        ...fields,
         level,
         time,
         msg: message,
-        ...this.bindings,
-        ...fields,
-      });
+      };
+      // A root toJSON would replace the entire entry, not just metadata.
+      if (typeof entry.toJSON === 'function') {
+        delete entry.toJSON;
+      }
+      line = JSON.stringify(entry);
     } catch (error) {
       // A cycle or a BigInt must not lose the event or throw into the caller:
       // fall back to the fields that are always serializable.
