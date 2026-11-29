@@ -274,11 +274,14 @@ async function handle(
     // can, and so the reply itself is part of the request work a later handoff
     // waits for.
     //
-    // Skipped once the connection is gone: `onDisconnect` already removed its
-    // route, and re-adding one here would route a future reconnect to a
-    // connection id that no longer exists.
+    // Backlog close takes effect before the transport reports disconnect; a
+    // late success must not reclaim a route for that logically closed state.
     const change = outcome.sessionChange;
-    if (change !== undefined && host.connections.get(connection.id) === state) {
+    if (
+      change !== undefined &&
+      host.connections.get(connection.id) === state &&
+      !state.backlogClosed
+    ) {
       if (change.type === 'bind') {
         host.router.bind(connection.id, change.sessionId, terminal, logger);
       } else {
