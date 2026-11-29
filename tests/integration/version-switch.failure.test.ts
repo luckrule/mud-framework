@@ -19,7 +19,10 @@ import {
   call,
   callOnSocket,
   createPortal,
+  holdHello,
+  observeNextRequest,
   pidsInLogs,
+  probeExecutions,
   serverPids,
   spawnFor,
   spawnInline,
@@ -168,7 +171,11 @@ function switchFailureOf(switching: Promise<void>): Promise<ServerSwitchError> {
 
 function portalFor(
   databasePath: string,
-  options: { startTimeoutMs?: number; restartBackoffMs?: number } = {},
+  options: {
+    startTimeoutMs?: number;
+    restartBackoffMs?: number;
+    maxPending?: number;
+  } = {},
 ): Portal {
   return createPortal({
     databasePath,
@@ -176,6 +183,7 @@ function portalFor(
     timeoutMs: 5000,
     startTimeoutMs: options.startTimeoutMs ?? 10_000,
     shutdownTimeoutMs: 1000,
+    maxPending: options.maxPending,
     ...(options.restartBackoffMs === undefined
       ? {}
       : { restartBackoffMs: options.restartBackoffMs }),
@@ -511,7 +519,10 @@ describe('version switch failure paths with real processes', () => {
     'a replacement that fails after activate rolls back to the previous version without dropping the connection',
     async () => {
       const database = tempDatabase({ prefix: 'mud-switch-failure-' });
-      const portal = portalFor(database.path, { restartBackoffMs: 25 });
+      const portal = portalFor(database.path, {
+        restartBackoffMs: 25,
+        maxPending: 1,
+      });
       let socket: WebSocket | undefined;
       let failure: unknown;
       try {
@@ -519,28 +530,61 @@ describe('version switch failure paths with real processes', () => {
         socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
         const oldPid = lastPid(portal.logs, 'server ready');
 
-        let settled = false;
-        const switching = portal.executor.switchTo({
-          // The replacement passes the handshake but refuses to open storage,
-          // so the failure lands after the old process was already retired.
-          spawn: spawnFor(database.path, 'required-extension-fail', 0, {
+        const replacement = holdHello(
+          spawnFor(database.path, 'required-extension-fail', 0, {
             stderrTailLines: 5,
           }),
+        );
+        const switching = portal.executor.switchTo({
+          spawn: replacement.spawn,
         });
-        // Observed, not awaited: the assertion below proves the request was
-        // accepted while the switch was still in flight.
-        void switching
-          .catch(() => undefined)
-          .finally(() => {
-            settled = true;
-          });
+        void switching.catch(() => undefined);
+        const releaseHello = await withDeadline(
+          replacement.hello,
+          WAIT_MS,
+          'replacement hello to be held',
+        );
+        const observed = observeNextRequest(portal.executor, 'during');
         const during = callOnSocket(
           socket,
-          { id: 'during', method: 'echo', payload: 'during' },
+          { id: 'during', method: 'execution.probe', payload: 'during' },
           REQUEST_TIMEOUT_MS,
         );
-        expect(settled).toBe(false);
+        void during.catch(() => undefined);
+        const duringRequest = await withDeadline(
+          observed,
+          WAIT_MS,
+          'during request to reach the executor',
+        );
+        const witness = await openClient(urlOf(portal), { timeoutMs: 5000 });
+        try {
+          expect(
+            await callOnSocket(
+              witness,
+              { id: 'capacity', method: 'echo' },
+              REQUEST_TIMEOUT_MS,
+            ),
+          ).toMatchObject({
+            id: 'capacity',
+            ok: false,
+            error: { code: 'FRAMEWORK_QUEUE_FULL' },
+          });
+        } finally {
+          witness.close();
+        }
+        expect(
+          lineOf(portal.logs, 'request refused: pending buffer is full'),
+        ).toMatchObject({ clientRequestId: 'capacity', pending: 1, limit: 1 });
+        expect(portal.executor.health()).toEqual({
+          state: 'recovering',
+          ready: false,
+        });
+        expect(isProcessAlive(oldPid)).toBe(true);
+        expect(probeExecutions(database.path)).toEqual([]);
 
+        // Only now may the replacement prepare, retire the old Server and
+        // activate the real extension failure that triggers a fresh rollback.
+        releaseHello();
         const error = await switchFailureOf(switching);
         const details = error.details;
         expect(details.stage).toBe('activating');
@@ -585,13 +629,18 @@ describe('version switch failure paths with real processes', () => {
         );
         expect(portal.executor.health().state).toBe('ready');
 
-        // The request accepted mid-switch was buffered, not failed, and the
-        // same connection still serves after the rollback.
+        const expectedExecution = {
+          pid: rollbackPid,
+          requestId: duringRequest.requestId,
+          clientRequestId: 'during',
+          payload: 'during',
+        };
         expect(await during).toEqual({
           id: 'during',
           ok: true,
-          result: 'during',
+          result: expectedExecution,
         });
+        expect(probeExecutions(database.path)).toEqual([expectedExecution]);
         expect(
           await callOnSocket(
             socket,
