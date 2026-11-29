@@ -150,8 +150,12 @@ function readEventTargets(
     );
   }
   const prefix = `${messageType}.${field}`;
-  return value.map((element, index) => {
+  const targets: ServerEventTarget[] = [];
+  for (let index = 0; index < value.length; index += 1) {
     const elementPath = `${prefix}[${index}]`;
+    const element: unknown = Object.hasOwn(value, index)
+      ? value[index]
+      : undefined;
     if (!isRecord(element)) {
       throw new ShapeError(
         fieldReason(prefix, elementPath, 'an object', element),
@@ -159,21 +163,22 @@ function readEventTargets(
     }
     const kind = element.kind;
     if (kind === 'connection') {
-      return {
+      targets.push({
         kind: 'connection',
         connectionId: readString(element, elementPath, 'connectionId', true),
-      };
-    }
-    if (kind === 'session') {
-      return {
+      });
+    } else if (kind === 'session') {
+      targets.push({
         kind: 'session',
         sessionId: readString(element, elementPath, 'sessionId', true),
-      };
+      });
+    } else {
+      throw new ShapeError(
+        fieldReason(elementPath, 'kind', '"connection" or "session"', kind),
+      );
     }
-    throw new ShapeError(
-      fieldReason(elementPath, 'kind', '"connection" or "session"', kind),
-    );
-  });
+  }
+  return targets;
 }
 
 function buildResult(raw: Record<string, unknown>): ResultMessage {
