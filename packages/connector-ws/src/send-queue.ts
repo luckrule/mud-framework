@@ -39,8 +39,27 @@ interface Entry {
   readonly reject: (error: Error) => void;
   /** Set once `write` accepted the frame; from then on only `drain` settles it. */
   written: boolean;
-  timer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * The instant this frame outlives its send bound. Only the head's value is
+   * ever read: FIFO arrival makes the head's deadline the earliest of the
+   * queue, so one timer on the head bounds every entry behind it.
+   */
+  readonly expiresAt: number;
 }
+
+/**
+ * Fulfillment for a frame `write` accepted with room to spare. Sharing one
+ * settled instance is safe because the promise is void-valued and immutable:
+ * awaiting or attaching handlers cannot distinguish promise identity, so the
+ * hot path returns without allocating a promise per frame.
+ */
+const accepted: Promise<void> = Promise.resolve();
+
+/**
+ * Largest delay Bun's `setTimeout` honors; libuv clamps anything longer to
+ * ~1ms, which would turn the arm into an early-fire re-arm spin.
+ */
+const TIMER_DELAY_CAP_MS = 2 ** 31 - 1;
 
 /**
  * Per-connection outbound queue. Bun reports `-1` when the socket buffer is
@@ -67,6 +86,15 @@ export class SendQueue {
   private flushing = false;
   /** Set when `drain` lands while `flush` is already running. */
   private rerun = false;
+  private readonly timeLimited: boolean;
+  /**
+   * The one expiry timer of this queue, armed only while the head's deadline
+   * could pass unobserved — an idle queue that settles every frame inside
+   * `send` never arms it, which is what keeps the per-frame cost at zero.
+   */
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  /** The entry `timer` is waiting on; avoids re-arming the same deadline. */
+  private armedFor: Entry | undefined;
 
   constructor(
     id: string,
@@ -78,6 +106,7 @@ export class SendQueue {
     assertPositiveInteger(limits.maxQueuedBytes, 'maxQueuedBytes');
     this.id = id;
     this.timeoutMs = timeoutMs;
+    this.timeLimited = Number.isFinite(timeoutMs);
     this.maxQueuedFrames = limits.maxQueuedFrames;
     this.maxQueuedBytes = limits.maxQueuedBytes;
     this.sink = sink;
@@ -114,24 +143,87 @@ export class SendQueue {
     if (this.unsettledBytes + size > this.maxQueuedBytes) {
       return this.overflow('maxQueuedBytes', size);
     }
-    return new Promise<void>((resolve, reject) => {
-      const entry: Entry = {
+    // With nothing queued and no flush in progress, this frame is the only
+    // work a flush pass would have: write it here and settle it in place. The
+    // entry/promise machinery below only exists to settle later.
+    if (this.entries.length === 0 && !this.blocked && !this.flushing) {
+      return this.writeIdle(payload, size);
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    this.enqueue({
+      payload,
+      bytes: size,
+      resolve,
+      reject,
+      written: false,
+      expiresAt: this.expiry(),
+    });
+    this.pump();
+    return promise;
+  }
+
+  /**
+   * The idle-queue write, which is the per-frame hot path. Outcomes mirror
+   * `flush` on a single entry: a throw fails the whole queue, `-1` holds the
+   * frame for `drain`, `0` rejects this frame without closing, `> 0` fulfills.
+   */
+  private writeIdle(payload: string | Uint8Array, size: number): Promise<void> {
+    // Sampled before the write so a held frame's bound starts at enqueue
+    // time, matching the queued path's `expiresAt`.
+    const expiresAt = this.expiry();
+    let status: WriteStatus;
+    try {
+      status = this.sink.write(payload);
+    } catch (error) {
+      const failure = toError(error);
+      this.fail(failure);
+      // `fail` records the converted error unless the sink failed the queue
+      // first with its own, and that recorded one is what the caller sees.
+      return Promise.reject(this.closed ?? failure);
+    }
+    // The sink may have failed the queue while writing; `closeWith` then
+    // settled this frame already and the stale status must not enqueue or
+    // fulfill anything behind it.
+    const closed = this.closed;
+    if (closed !== undefined) {
+      return Promise.reject(closed);
+    }
+    if (status < 0) {
+      // Accepted by Bun, but the buffer is now full; hold this frame so the
+      // next payload waits for room instead of piling onto an unread socket.
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      this.enqueue({
         payload,
         bytes: size,
         resolve,
         reject,
-        written: false,
-        timer: undefined,
-      };
-      if (Number.isFinite(this.timeoutMs)) {
-        entry.timer = setTimeout(() => {
-          this.expire(entry);
-        }, this.timeoutMs);
-      }
-      this.entries.push(entry);
-      this.unsettledBytes += size;
-      this.pump();
-    });
+        written: true,
+        expiresAt,
+      });
+      this.blocked = true;
+      this.syncExpiry();
+      return promise;
+    }
+    if (status === 0) {
+      // Bun rejected the frame outright, including a zero-byte one: bytes is
+      // not evidence of a write, `status` is.
+      return Promise.reject(
+        new Error(`connection "${this.id}" dropped a ${size} byte payload`),
+      );
+    }
+    return accepted;
+  }
+
+  /** Books an unsettled frame; expiry syncing is left to the write turn. */
+  private enqueue(entry: Entry): void {
+    this.entries.push(entry);
+    this.unsettledBytes += entry.bytes;
+  }
+
+  private expiry(): number {
+    return this.timeLimited
+      ? performance.now() + this.timeoutMs
+      : Number.POSITIVE_INFINITY;
   }
 
   /** Bun's `drain` callback: the socket buffer has room again. */
@@ -181,24 +273,77 @@ export class SendQueue {
     this.blocked = false;
     const outstanding = this.entries.splice(0);
     this.unsettledBytes = 0;
+    this.syncExpiry();
     for (const entry of outstanding) {
-      this.clearTimer(entry);
       entry.reject(error);
     }
   }
 
-  private expire(entry: Entry): void {
-    entry.timer = undefined;
-    if (!this.detach(entry)) {
+  /**
+   * Fires when the head has spent its whole send bound unsettled. FIFO makes
+   * the head's deadline the earliest, so expiring the head is the expiry of
+   * every frame behind it: the transport's drop path fails the queue, and the
+   * remaining entries reject through `closeWith` with the drop's error.
+   */
+  private expireHead(): void {
+    this.timer = undefined;
+    this.armedFor = undefined;
+    const head = this.entries[0];
+    if (this.closed !== undefined || head === undefined) {
       return;
     }
+    if (performance.now() < head.expiresAt) {
+      // Fired against a re-armed head before its deadline; wait the remainder.
+      this.syncExpiry();
+      return;
+    }
+    this.entries.shift();
+    this.unsettledBytes -= head.bytes;
     const error = new Error(
       `connection "${this.id}" send timed out after ${this.timeoutMs}ms`,
     );
-    entry.reject(error);
+    head.reject(error);
     // A client that stopped reading cannot be waited out: without this the
     // promise would hang forever and the queue would grow without bound.
     this.sink.abandon(error);
+    // The sink's drop path usually closes the queue; a sink that only records
+    // the abandon leaves the rest protected, so keep the timer honest.
+    if (this.closed === undefined) {
+      this.syncExpiry();
+    }
+  }
+
+  /**
+   * Points the single timer at the head's deadline, or disarms it when no
+   * unsettled frame can outlive its bound. Called after every mutation turn,
+   * so the timer's state always matches `entries`.
+   */
+  private syncExpiry(): void {
+    const head = this.entries[0];
+    if (this.closed !== undefined || head === undefined || !this.timeLimited) {
+      if (this.timer !== undefined) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+        this.armedFor = undefined;
+      }
+      return;
+    }
+    if (this.timer !== undefined && this.armedFor === head) {
+      return;
+    }
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+    }
+    this.timer = setTimeout(
+      () => {
+        this.expireHead();
+      },
+      Math.min(
+        Math.max(0, head.expiresAt - performance.now()),
+        TIMER_DELAY_CAP_MS,
+      ),
+    );
+    this.armedFor = head;
   }
 
   /**
@@ -218,6 +363,9 @@ export class SendQueue {
       } while (this.rerun && this.closed === undefined);
     } finally {
       this.flushing = false;
+      // The pass settled, wrote or held frames; point the timer at whatever
+      // head could now outlive its bound.
+      this.syncExpiry();
     }
   }
 
@@ -265,33 +413,19 @@ export class SendQueue {
   }
 
   private settle(entry: Entry, error: Error | undefined): void {
-    if (!this.detach(entry)) {
+    // Flush settles the head, and `closeWith` — which empties the queue when
+    // the sink fails mid-write — is the only thing that can remove it first;
+    // a stale settle must neither shift a newer frame nor book bytes twice.
+    if (this.entries[0] !== entry) {
       return;
     }
+    this.entries.shift();
+    this.unsettledBytes -= entry.bytes;
     if (error === undefined) {
       entry.resolve();
       return;
     }
     entry.reject(error);
-  }
-
-  /** Removes a settled entry; false when it had already settled. */
-  private detach(entry: Entry): boolean {
-    const index = this.entries.indexOf(entry);
-    if (index === -1) {
-      return false;
-    }
-    this.entries.splice(index, 1);
-    this.unsettledBytes -= entry.bytes;
-    this.clearTimer(entry);
-    return true;
-  }
-
-  private clearTimer(entry: Entry): void {
-    if (entry.timer !== undefined) {
-      clearTimeout(entry.timer);
-      entry.timer = undefined;
-    }
   }
 }
 
