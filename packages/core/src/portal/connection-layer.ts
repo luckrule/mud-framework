@@ -186,15 +186,24 @@ export class ConnectionLayer implements TransportHandlers {
       if (this.status === 'starting') {
         this.status = 'stopped';
       }
-      await this.closeExecutor().catch(() => undefined);
-      // A transport that failed after registering listeners still holds what
-      // `stop` releases; releasing it cannot mask the start failure because
-      // the original error below is the one the caller sees.
-      await this.stopTransport().catch(() => undefined);
+      const executorBudgetMs = this.executorCloseBudgetMs();
+      const closed = await settleWithin(this.closeExecutor(), executorBudgetMs);
+      if (closed.status === 'timeout') {
+        this.logger.error(
+          { timeoutMs: executorBudgetMs },
+          'executor close did not settle before the shutdown timeout',
+        );
+      } else if (closed.status === 'rejected') {
+        this.logger.error(
+          { reason: messageOf(closed.error) },
+          'executor close failed',
+        );
+      }
+      await this.cleanupTransportAfterStartFailure();
       throw error;
     }
     if (this.status !== 'starting') {
-      await this.stopTransport();
+      await this.cleanupTransportAfterStartFailure();
       throw new Error('connection layer startup interrupted by shutdown');
     }
     this.status = 'started';
@@ -208,6 +217,19 @@ export class ConnectionLayer implements TransportHandlers {
       .catch(() => undefined)
       .then(() => this.executor.close());
     return this.executorClose;
+  }
+
+  private executorCloseBudgetMs(): number {
+    // The executor must retain its own exit-confirmation budget in either close
+    // path. Derived sums are capped so Bun cannot turn an overflow into 1ms.
+    return this.executor.closeBudgetMs === undefined
+      ? this.shutdownTimeoutMs
+      : clampTimerDelay(
+          Math.max(
+            this.shutdownTimeoutMs,
+            this.executor.closeBudgetMs + EXECUTOR_CLOSE_SLACK_MS,
+          ),
+        );
   }
 
   /**
@@ -226,6 +248,26 @@ export class ConnectionLayer implements TransportHandlers {
             () => this.transport.stop(),
           );
     return this.transportStop;
+  }
+
+  private async cleanupTransportAfterStartFailure(): Promise<void> {
+    // A rejected or interrupted start may still own a listener. Keep its
+    // memoised stop alive after this wait times out, without masking startup.
+    const stopped = await settleWithin(
+      this.stopTransport(),
+      this.shutdownTimeoutMs,
+    );
+    if (stopped.status === 'timeout') {
+      this.logger.error(
+        { timeoutMs: this.shutdownTimeoutMs },
+        'transport stop did not settle before the shutdown timeout',
+      );
+    } else if (stopped.status === 'rejected') {
+      this.logger.error(
+        { reason: messageOf(stopped.error) },
+        'transport stop failed',
+      );
+    }
   }
 
   onConnect(connection: TransportConnection): Promise<void> {
@@ -333,29 +375,7 @@ export class ConnectionLayer implements TransportHandlers {
     // before the transport, so no write can land after the connection that
     // would report it is gone. Closing storage while a request still held a
     // transaction is why the drain above comes first.
-    //
-    // The budget is the larger of this layer's own timeout and the executor's
-    // declared worst case plus slack. A remote executor has to drain, ask the
-    // Server to stop and wait for the process to go; giving it less would make
-    // `stop()` return while the Server was still writing, which is the defect
-    // this budget exists to prevent. A local executor declares nothing, so its
-    // step keeps the layer's own timeout.
-    //
-    // Capped at the largest timer delay because this value is derived, not
-    // declared: `closeBudgetMs` grows with `shutdownTimeoutMs`, which may itself
-    // be that ceiling, so the sum would cross it and Bun would clamp the wait to
-    // 1ms — abandoning the executor at once and rejecting `stop()` on the tick
-    // it started. Truncating a derived bound is the honest repair; an explicit
-    // option is rejected instead (see `assertTimerDelay`).
-    const executorBudgetMs =
-      this.executor.closeBudgetMs === undefined
-        ? timeoutMs
-        : clampTimerDelay(
-            Math.max(
-              timeoutMs,
-              this.executor.closeBudgetMs + EXECUTOR_CLOSE_SLACK_MS,
-            ),
-          );
+    const executorBudgetMs = this.executorCloseBudgetMs();
     let executorFailure: Error | undefined;
     const closed = await settleWithin(this.closeExecutor(), executorBudgetMs);
     if (closed.status === 'timeout') {

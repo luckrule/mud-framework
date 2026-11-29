@@ -5,6 +5,7 @@ import { JsonCodec } from '../shared/codec.ts';
 import type { ServerEvent } from '../shared/events.ts';
 import { tick } from '../testing/common.ts';
 import type { TransportConnection } from '../transport/types.ts';
+import { deliverServerEvent } from './connection-events.ts';
 import type { ConnectionState } from './connection-state.ts';
 import { ConnectionWriter } from './connection-writer.ts';
 import { EventBacklog } from './event-backlog.ts';
@@ -80,7 +81,64 @@ function dispatchHarness(): {
   return { state, host, backlog };
 }
 
+// Charges can reach zero while the private pending array still owns frames.
+function retainedEvents(writer: ConnectionWriter): readonly EventWrite[] {
+  return (writer as unknown as { readonly events: readonly EventWrite[] })
+    .events;
+}
+
 describe('ConnectionWriter abort dispatch', () => {
+  test('repeated Session deliveries to an aborted busy writer retain no cancelled frames', async () => {
+    const { state, host, backlog } = dispatchHarness();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const busy = state.writer.submit(
+      async () => {
+        entered.resolve();
+        await release.promise;
+      },
+      { onDropped: () => undefined },
+    );
+    await entered.promise;
+    host.router.bind('c1', 's1', Promise.resolve());
+    state.backlogClosed = true;
+    state.closed.abort();
+    const offered: EventWrite[] = [];
+    const deliveryHost: EventDeliveryHost = {
+      ...host,
+      queueEvent: (target, write) => {
+        offered.push(write);
+        return host.queueEvent(target, write);
+      },
+    };
+
+    try {
+      for (let index = 0; index < 20; index += 1) {
+        await deliverServerEvent(deliveryHost, {
+          ...event(`e:${index}`),
+          targets: [{ kind: 'session', sessionId: 's1' }],
+        });
+      }
+      expect(offered).toHaveLength(20);
+      expect(offered.every((write) => write.settledAs === 'aborted')).toBe(
+        true,
+      );
+      expect(offered.every((write) => !write.started)).toBe(true);
+      expect(retainedEvents(state.writer)).toHaveLength(0);
+      expect(host.sessionQueues.size).toBe(0);
+      expect(backlog.snapshot()).toEqual({
+        connections: 0,
+        frames: 0,
+        bytes: 0,
+        backlogDisconnects: 0,
+      });
+    } finally {
+      release.resolve();
+      await busy;
+      await tick();
+    }
+  });
+
   test('drops a frame queued after the connection already aborted, unwritten', async () => {
     const { state, host, backlog } = dispatchHarness();
     // The backlog close aborts without releasing the route, so delivery can
@@ -179,11 +237,15 @@ describe('ConnectionWriter abort dispatch', () => {
 
     state.closed.abort();
 
-    expect(queuedFirst.settledAs).toBe('aborted');
-    expect(queuedSecond.settledAs).toBe('aborted');
-    expect(queuedTurns).toBe(0);
-
-    releaseWriting();
+    try {
+      expect(queuedFirst.settledAs).toBe('aborted');
+      expect(queuedSecond.settledAs).toBe('aborted');
+      expect(queuedTurns).toBe(0);
+      expect(writing.settled).toBe(false);
+      expect(retainedEvents(state.writer)).toHaveLength(0);
+    } finally {
+      releaseWriting();
+    }
     expect(await writingWatch).toBe('settled');
     expect(await firstWatch).toBe('aborted');
     expect(await secondWatch).toBe('aborted');
