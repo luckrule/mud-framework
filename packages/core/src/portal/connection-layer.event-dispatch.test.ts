@@ -111,7 +111,7 @@ describe('ConnectionLayer event dispatch under load', () => {
       connections: 0,
       frames: 0,
       bytes: 0,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
 
     // The closed queue left no state behind: a fresh connection delivers.

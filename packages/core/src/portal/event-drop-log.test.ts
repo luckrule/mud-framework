@@ -45,6 +45,7 @@ describe('EventDropLog', () => {
     log.record(
       { eventId: 'e:0', reason: 'no connection holds the session' },
       'no connection holds the session',
+      'session',
       'c1',
     );
 
@@ -66,6 +67,7 @@ describe('EventDropLog', () => {
       log.record(
         { eventId: `e:${i}` },
         'no connection holds the session',
+        'session',
         'c1',
       );
     }
@@ -90,9 +92,24 @@ describe('EventDropLog', () => {
     const { logger, lines } = recordingLogger();
     const log = new EventDropLog({ logger });
 
-    log.record({ eventId: 'a' }, 'no connection holds the session', 'c1');
-    log.record({ eventId: 'b' }, 'no connection holds the session', 'c2');
-    log.record({ eventId: 'c' }, 'target connection is not available', 'c1');
+    log.record(
+      { eventId: 'a' },
+      'no connection holds the session',
+      'session',
+      'c1',
+    );
+    log.record(
+      { eventId: 'b' },
+      'no connection holds the session',
+      'session',
+      'c2',
+    );
+    log.record(
+      { eventId: 'c' },
+      'target connection is not available',
+      'connection',
+      'c1',
+    );
 
     expect(lines).toHaveLength(3);
     expect(lines.map((line) => line.fields.eventId)).toEqual(['a', 'b', 'c']);
@@ -109,13 +126,19 @@ describe('EventDropLog', () => {
       log.record(
         { eventId: `e:${i}` },
         'no connection holds the session',
+        'session',
         'c1',
       );
     }
     expect(lines).toHaveLength(4);
 
     clock.advance(60_000);
-    log.record({ eventId: 'later' }, 'no connection holds the session', 'c1');
+    log.record(
+      { eventId: 'later' },
+      'no connection holds the session',
+      'session',
+      'c1',
+    );
 
     expect(lines).toHaveLength(5);
     // The quiet drop is reported on its own, not folded into a batch that would
@@ -124,6 +147,50 @@ describe('EventDropLog', () => {
       eventId: 'later',
       count: 1,
       droppedTotal: 9,
+    });
+  });
+
+  test('resets after log silence even when unlogged drops keep arriving', () => {
+    const { logger, lines } = recordingLogger();
+    const clock = manualClock();
+    const log = new EventDropLog({ logger, now: clock.now });
+    const drop = (eventId: string): void => {
+      log.record(
+        { eventId },
+        'no connection holds the session',
+        'session',
+        's1',
+      );
+    };
+    for (let i = 0; i < 8; i += 1) {
+      drop(`initial:${i}`);
+    }
+    expect(lines).toHaveLength(4);
+
+    clock.advance(30_000);
+    drop('during:0');
+    clock.advance(29_999);
+    drop('during:1');
+    expect(lines).toHaveLength(4);
+    clock.advance(1);
+    drop('during:2');
+    expect(lines).toHaveLength(5);
+    expect(lines.at(-1)?.fields).toMatchObject({
+      eventId: 'during:0',
+      count: 3,
+      droppedTotal: 11,
+    });
+
+    clock.advance(30_000);
+    drop('next:0');
+    expect(lines).toHaveLength(5);
+    clock.advance(30_000);
+    drop('next:1');
+    expect(lines).toHaveLength(6);
+    expect(lines.at(-1)?.fields).toMatchObject({
+      eventId: 'next:0',
+      count: 2,
+      droppedTotal: 13,
     });
   });
 
@@ -139,6 +206,7 @@ describe('EventDropLog', () => {
       log.record(
         { eventId: `e:${i}` },
         'no connection holds the session',
+        'session',
         `c${i}`,
       );
     }
@@ -148,7 +216,12 @@ describe('EventDropLog', () => {
     // A target evicted to make room is not silenced: its next drop starts a
     // fresh bucket and is reported at once, exactly as its first drop was.
     clock.advance(60_000);
-    log.record({ eventId: 'again' }, 'no connection holds the session', 'c0');
+    log.record(
+      { eventId: 'again' },
+      'no connection holds the session',
+      'session',
+      'c0',
+    );
 
     expect(lines).toHaveLength(targets + 1);
     expect(lines.at(-1)?.fields).toMatchObject({
@@ -164,7 +237,7 @@ describe('EventDropLog', () => {
     const log = new EventDropLog({ logger, now: clock.now });
     const reason = 'no connection holds the session';
     const drop = (target: string, eventId: string): void => {
-      log.record({ eventId }, reason, target);
+      log.record({ eventId }, reason, 'session', target);
     };
 
     // Filling the table to MAX_BUCKETS (4096) leaves the next new target with

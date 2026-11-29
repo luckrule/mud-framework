@@ -21,7 +21,12 @@ function stubExecutor(health: () => ExecutorHealth): RequestExecutor {
 const READY: ExecutorHealth = { state: 'ready', ready: true };
 
 /** No event buffer holds a frame in these cases. */
-const EMPTY_BACKLOG = { connections: 0, frames: 0, bytes: 0, dropped: 0 };
+const EMPTY_BACKLOG = {
+  connections: 0,
+  frames: 0,
+  bytes: 0,
+  backlogDisconnects: 0,
+};
 
 describe('ConnectionLayer health', () => {
   test('reports an idle snapshot before start', () => {

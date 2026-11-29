@@ -695,6 +695,59 @@ describe('ConnectionLayer server events', () => {
     });
   });
 
+  test('keeps same-named Connection and Session drop buckets separate', async () => {
+    const h = sessionHarness();
+    await h.layer.start();
+    h.transport.connect('s1');
+    await h.transport.receive('s1', '{"id":"bind","method":"bind"}');
+    const held = h.transport.holdSends('s1');
+    try {
+      h.controlled.emit(
+        event({
+          eventId: 'writing',
+          targets: [{ kind: 'connection', connectionId: 's1' }],
+        }),
+      );
+      await held.entered;
+      h.controlled.emit(
+        event({
+          eventId: 'connection:0',
+          targets: [{ kind: 'connection', connectionId: 's1' }],
+        }),
+      );
+      h.controlled.emit(sessionEvent('session:0', 'queued', 's1'));
+      await tick();
+      await h.transport.disconnect('s1');
+      await tick();
+
+      const dropped = dropLines(h.logs());
+      expect(dropped).toHaveLength(2);
+      expect(dropped).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            eventId: 'connection:0',
+            targetKind: 'connection',
+            connectionId: 's1',
+            reason: 'the target connection closed before the event was written',
+            count: 1,
+            droppedTotal: 1,
+          }),
+          expect.objectContaining({
+            eventId: 'session:0',
+            targetKind: 'session',
+            sessionId: 's1',
+            reason: 'the target connection closed before the event was written',
+            count: 1,
+            droppedTotal: 1,
+          }),
+        ]),
+      );
+    } finally {
+      held.release();
+      await h.layer.stop();
+    }
+  });
+
   test('drops an event that cannot be encoded without throwing', async () => {
     const h = sessionHarness();
     await h.layer.start();
@@ -966,7 +1019,7 @@ describe('ConnectionLayer event write scheduling', () => {
       connections: 0,
       frames: 0,
       bytes: 0,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
   });
 });
@@ -1068,7 +1121,7 @@ describe('deliverServerEvent session re-resolution', () => {
       connections: 0,
       frames: 0,
       bytes: 0,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
   });
 

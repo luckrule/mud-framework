@@ -26,9 +26,9 @@ export interface ConnectionHealth {
   readonly connections: number;
   readonly executor: ExecutorHealth;
   /**
-   * Event buffers across every connection and Session (SPEC 6.6). `dropped`
-   * counts connections closed for backlog, so a probe can tell sustained
-   * backpressure from the one-off discard line a shutdown produces.
+   * Event buffers across every connection and Session (SPEC 6.6).
+   * `backlogDisconnects` counts connections closed for backlog, so a probe can
+   * tell sustained backpressure from the one-off discard line at shutdown.
    */
   readonly eventBacklog: EventBacklogSnapshot;
 }
