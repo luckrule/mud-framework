@@ -17,7 +17,7 @@ import { SessionRouter } from './session-router.ts';
 function event(eventId: string): ServerEvent {
   return {
     eventId,
-    target: { kind: 'connection', connectionId: 'c1' },
+    targets: [{ kind: 'connection', connectionId: 'c1' }],
     event: 'room.description',
     payload: { text: 'a cave' },
   };

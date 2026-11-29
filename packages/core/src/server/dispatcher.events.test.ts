@@ -32,7 +32,7 @@ describe('Dispatcher server events', () => {
     expect(outcome.result).toBe('ok');
     expect(eventsOf(outcome)).toEqual([
       {
-        target: { kind: 'connection', connectionId: 'conn-1' },
+        targets: [{ kind: 'connection', connectionId: 'conn-1' }],
         event: 'room.description',
         payload: { text: 'a cave' },
       },
@@ -57,11 +57,183 @@ describe('Dispatcher server events', () => {
 
     expect(eventsOf(outcome)).toEqual([
       {
-        target: { kind: 'session', sessionId: 'session-2' },
+        targets: [{ kind: 'session', sessionId: 'session-2' }],
         event: 'chat.message',
         payload: { text: 'hi' },
       },
     ]);
+  });
+
+  test('buffers ctx.emitToSessions as one entry addressed to every named session', async () => {
+    const backend = new MemoryStorageBackend();
+    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
+    dispatcher.register(
+      'announce',
+      (ctx) => {
+        ctx.emitToSessions(['session-2', 'session-3'], 'room.say', {
+          text: 'hi',
+        });
+        return Promise.resolve(null);
+      },
+      { access: 'public' },
+    );
+
+    const outcome = await dispatcher.dispatch('announce', null, {
+      sessionId: 'session-1',
+    });
+
+    expect(eventsOf(outcome)).toEqual([
+      {
+        targets: [
+          { kind: 'session', sessionId: 'session-2' },
+          { kind: 'session', sessionId: 'session-3' },
+        ],
+        event: 'room.say',
+        payload: { text: 'hi' },
+      },
+    ]);
+  });
+
+  test('buffers nothing for an empty target list', async () => {
+    const backend = new MemoryStorageBackend();
+    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
+    dispatcher.register(
+      'silent',
+      (ctx) => {
+        ctx.emitToSessions([], 'room.say', { text: 'nobody here' });
+        return Promise.resolve(null);
+      },
+      { access: 'public' },
+    );
+
+    const outcome = await dispatcher.dispatch('silent', null);
+
+    expect(outcome).not.toHaveProperty('events');
+  });
+
+  test('keeps duplicate ids so a broadcast can deliver twice to one session', async () => {
+    const backend = new MemoryStorageBackend();
+    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
+    dispatcher.register(
+      'echo',
+      (ctx) => {
+        ctx.emitToSessions(['session-2', 'session-2'], 'ping', null);
+        return Promise.resolve(null);
+      },
+      { access: 'public' },
+    );
+
+    const outcome = await dispatcher.dispatch('echo', null, {
+      sessionId: 'session-1',
+    });
+
+    expect(eventsOf(outcome)).toEqual([
+      {
+        targets: [
+          { kind: 'session', sessionId: 'session-2' },
+          { kind: 'session', sessionId: 'session-2' },
+        ],
+        event: 'ping',
+        payload: null,
+      },
+    ]);
+  });
+
+  test('validates the event name and every session id of a broadcast', async () => {
+    const backend = new MemoryStorageBackend();
+    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
+    const errors: string[] = [];
+
+    dispatcher.register(
+      'invalid',
+      (ctx) => {
+        const loose = ctx as unknown as {
+          emitToSessions: (ids: unknown, event: string) => void;
+        };
+        try {
+          ctx.emitToSessions(['session-2'], '', null);
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error));
+        }
+        try {
+          ctx.emitToSessions(['session-2', ''], 'room.say', null);
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error));
+        }
+        try {
+          loose.emitToSessions('session-2', 'room.say');
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error));
+        }
+        return Promise.resolve('ok');
+      },
+      { access: 'public' },
+    );
+
+    const outcome = await dispatcher.dispatch('invalid', null);
+
+    expect(errors).toEqual([
+      'emitToSessions requires a non-empty event name',
+      'emitToSessions requires non-empty session ids',
+      'emitToSessions requires an array of session ids',
+    ]);
+    expect(outcome).not.toHaveProperty('events');
+  });
+
+  test('a broadcast counts as one buffered event against the cap', async () => {
+    const backend = new MemoryStorageBackend();
+    const { dispatcher } = quietDispatcher({
+      backend,
+      timeoutMs: 1000,
+      maxEventsPerRequest: 2,
+    });
+    let overflow = '';
+
+    dispatcher.register(
+      'wide',
+      (ctx) => {
+        ctx.emitToSessions(['s2', 's3', 's4'], 'room.say', null);
+        ctx.emitToSession('s5', 'chat.message', null);
+        try {
+          ctx.emitToSessions(['s6'], 'third', null);
+        } catch (error) {
+          overflow = error instanceof Error ? error.message : String(error);
+        }
+        return Promise.resolve('ok');
+      },
+      { access: 'public' },
+    );
+
+    const outcome = await dispatcher.dispatch('wide', null, {
+      connectionId: 'conn-1',
+    });
+
+    expect(overflow).toBe('a request may emit at most 2 events');
+    expect(eventsOf(outcome)).toHaveLength(2);
+  });
+
+  test('a broadcast wider than the cap still buffers as one entry', async () => {
+    const backend = new MemoryStorageBackend();
+    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
+    dispatcher.register(
+      'room',
+      (ctx) => {
+        ctx.emitToSessions(
+          Array.from({ length: 1100 }, (_, index) => `session-${index}`),
+          'room.say',
+          null,
+        );
+        return Promise.resolve(null);
+      },
+      { access: 'public' },
+    );
+
+    const outcome = await dispatcher.dispatch('room', null, {
+      sessionId: 'session-1',
+    });
+
+    expect(eventsOf(outcome)).toHaveLength(1);
+    expect(eventsOf(outcome)[0]?.targets).toHaveLength(1100);
   });
 
   test('preserves emission order across both targets', async () => {

@@ -32,6 +32,7 @@ import {
   FRAMEWORK_SHUTDOWN,
   INTERNAL_ERROR,
 } from '../../shared/wire-codes.ts';
+import { eventTargetFields } from '../event-frame.ts';
 import { DeliveryLedger } from './delivery-ledger.ts';
 import { ipcExecutorHealth } from './executor-health.ts';
 import type { ShutdownHost } from './executor-shutdown.ts';
@@ -416,14 +417,16 @@ export class IpcExecutor implements RequestExecutor {
   }
 
   /**
-   * Hands one parsed event to the registered sinks in registration order.
-   * Nothing here may throw at the caller: IPC dispatch has no failure channel,
-   * and one broken sink must not take the process or the other sinks down.
+   * Hands one parsed event to the registered sinks in registration order. One
+   * message is one emission: the sink sees every target on it at once, so a
+   * broadcast can share one encode across its deliveries (ADR-0009). Nothing
+   * here may throw at the caller: IPC dispatch has no failure channel, and one
+   * broken sink must not take the process or the other sinks down.
    */
   private dispatchEvent(message: EventMessage): void {
     const event: ServerEvent = {
       eventId: message.eventId,
-      target: message.target,
+      targets: message.targets,
       event: message.event,
       payload: message.payload,
     };
@@ -432,7 +435,7 @@ export class IpcExecutor implements RequestExecutor {
         {
           eventId: event.eventId,
           event: event.event,
-          ...eventTargetFields(event.target),
+          ...eventTargetFields(event.targets),
           code: 'EVENT_DROPPED',
           reason: 'no event listener',
         },
@@ -451,7 +454,7 @@ export class IpcExecutor implements RequestExecutor {
           {
             eventId: event.eventId,
             event: event.event,
-            ...eventTargetFields(event.target),
+            ...eventTargetFields(event.targets),
             code: 'EVENT_LISTENER_FAILED',
             reason: messageOf(error),
           },
@@ -579,18 +582,4 @@ export class IpcExecutor implements RequestExecutor {
       listPendingExits: () => this.slot.pendingExits,
     };
   }
-}
-
-/**
- * The event's target as log fields (SPEC 7.1). Portal-side event logs have no
- * request entry identity to collide with, so the target id keeps its own name;
- * `targetKind` is the same discriminator the Server side logs, so both sides
- * can be filtered the same way.
- */
-function eventTargetFields(
-  target: ServerEvent['target'],
-): Record<string, unknown> {
-  return target.kind === 'connection'
-    ? { targetKind: 'connection', connectionId: target.connectionId }
-    : { targetKind: 'session', sessionId: target.sessionId };
 }

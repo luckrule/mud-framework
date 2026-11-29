@@ -42,16 +42,51 @@ describe('RequestRunner server events', () => {
       {
         type: 'event',
         eventId: 'req-9:0',
-        target: { kind: 'connection', connectionId: 'c1' },
+        targets: [{ kind: 'connection', connectionId: 'c1' }],
         event: 'room.description',
         payload: { text: 'a cave' },
       },
       {
         type: 'event',
         eventId: 'req-9:1',
-        target: { kind: 'session', sessionId: 'session-2' },
+        targets: [{ kind: 'session', sessionId: 'session-2' }],
         event: 'chat.message',
         payload: 'hi',
+      },
+    ]);
+  });
+
+  test('sends one broadcast as a single message carrying every target', async () => {
+    const harness = startRunner();
+    harness.register(
+      'say',
+      (ctx) => {
+        ctx.emitToSessions(['s2', 's3', 's4'], 'room.say', { text: 'hi' });
+        return Promise.resolve('ok');
+      },
+      { access: 'public' },
+    );
+
+    harness.runner.accept(
+      requestMessage({ requestId: 'req-5', method: 'say' }),
+    );
+    await tick();
+
+    expect(harness.sent.map((message) => message.type)).toEqual([
+      'result',
+      'event',
+    ]);
+    expect(eventMessages(harness.sent)).toEqual([
+      {
+        type: 'event',
+        eventId: 'req-5:0',
+        targets: [
+          { kind: 'session', sessionId: 's2' },
+          { kind: 'session', sessionId: 's3' },
+          { kind: 'session', sessionId: 's4' },
+        ],
+        event: 'room.say',
+        payload: { text: 'hi' },
       },
     ]);
   });
@@ -227,5 +262,40 @@ describe('RequestRunner server events', () => {
       reason: expect.any(String),
     });
     expect(failed[0]).not.toHaveProperty('targetSessionId');
+  });
+
+  test('names the first target and the count when a broadcast send fails', async () => {
+    const harness = startRunner(1000, () => true, {
+      send: (_message, what) => what !== 'event',
+    });
+    harness.register(
+      'say',
+      (ctx) => {
+        ctx.emitToSessions(['s2', 's3'], 'room.say', 'hi');
+        return Promise.resolve('ok');
+      },
+      { access: 'public' },
+    );
+
+    harness.runner.accept(
+      requestMessage({ requestId: 'req-10', method: 'say', sessionId: 's1' }),
+    );
+    await tick();
+
+    const failed = harness
+      .logs()
+      .filter((line) => line.code === 'EVENT_SEND_FAILED');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({
+      requestId: 'req-10',
+      sessionId: 's1',
+      eventId: 'req-10:0',
+      event: 'room.say',
+      targetKind: 'sessions',
+      targetCount: 2,
+      targetSessionId: 's2',
+      reason: expect.any(String),
+    });
+    expect(failed[0]).not.toHaveProperty('targetConnectionId');
   });
 });

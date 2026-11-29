@@ -123,7 +123,7 @@ function buildEvent(raw: Record<string, unknown>): EventMessage {
   return {
     type: 'event',
     eventId: readString(raw, 'event', 'eventId', true),
-    target: readEventTarget(raw, 'event', 'target'),
+    targets: readEventTargets(raw, 'event', 'targets'),
     event: readString(raw, 'event', 'event', true),
     // Opaque to the framework: any value the business put there is passed on
     // unchanged, so the Portal never has to know an event's schema.
@@ -134,31 +134,46 @@ function buildEvent(raw: Record<string, unknown>): EventMessage {
 /**
  * Strict like `readSessionChange`: a bad kind or an empty id must be refused
  * here, because a permissive target would make the Portal log a delivery
- * failure for an event that was malformed on the wire (ADR-0008).
+ * failure for an event that was malformed on the wire (ADR-0008). One
+ * emission is one non-empty target list (ADR-0009); a single-target emission
+ * is a one-element list.
  */
-function readEventTarget(
+function readEventTargets(
   raw: Record<string, unknown>,
   messageType: string,
   field: string,
-): ServerEventTarget {
-  const record = readRecord(raw, messageType, field);
+): ServerEventTarget[] {
+  const value = raw[field];
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new ShapeError(
+      fieldReason(messageType, field, 'a non-empty array of targets', value),
+    );
+  }
   const prefix = `${messageType}.${field}`;
-  const kind = record.kind;
-  if (kind === 'connection') {
-    return {
-      kind: 'connection',
-      connectionId: readString(record, prefix, 'connectionId', true),
-    };
-  }
-  if (kind === 'session') {
-    return {
-      kind: 'session',
-      sessionId: readString(record, prefix, 'sessionId', true),
-    };
-  }
-  throw new ShapeError(
-    fieldReason(prefix, 'kind', '"connection" or "session"', kind),
-  );
+  return value.map((element, index) => {
+    const elementPath = `${prefix}[${index}]`;
+    if (!isRecord(element)) {
+      throw new ShapeError(
+        fieldReason(prefix, elementPath, 'an object', element),
+      );
+    }
+    const kind = element.kind;
+    if (kind === 'connection') {
+      return {
+        kind: 'connection',
+        connectionId: readString(element, elementPath, 'connectionId', true),
+      };
+    }
+    if (kind === 'session') {
+      return {
+        kind: 'session',
+        sessionId: readString(element, elementPath, 'sessionId', true),
+      };
+    }
+    throw new ShapeError(
+      fieldReason(elementPath, 'kind', '"connection" or "session"', kind),
+    );
+  });
 }
 
 function buildResult(raw: Record<string, unknown>): ResultMessage {

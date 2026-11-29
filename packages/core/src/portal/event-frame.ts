@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 
 import type { Logger } from '../logging/types.ts';
 import type { Codec } from '../shared/codec.ts';
-import type { ServerEvent } from '../shared/events.ts';
+import type { ServerEvent, ServerEventTarget } from '../shared/events.ts';
 import { messageOf } from '../shared/validation.ts';
 import { TRANSPORT_SEND_FAILED } from '../shared/wire-codes.ts';
 import type { ConnectionState } from './connection-state.ts';
@@ -134,6 +134,34 @@ function dropTargetId(target: DropTarget): string {
     : target.sessionId;
 }
 
+/**
+ * The targets of one emission as log fields (SPEC 7.1). A single-target
+ * emission names that target; a broadcast names the first target plus
+ * `targetCount`, because the failure it reports — an encode, or a message no
+ * one received — covers every target at once. Portal-side event logs have no
+ * request entry identity to collide with, so the target id keeps its own
+ * name; `targetKind` is the same discriminator the Server side logs, so both
+ * sides can be filtered the same way.
+ */
+export function eventTargetFields(
+  targets: readonly ServerEventTarget[],
+): Record<string, unknown> {
+  if (targets.length > 1) {
+    const [first] = targets;
+    return {
+      targetKind: 'sessions',
+      targetCount: targets.length,
+      ...(first.kind === 'connection'
+        ? { connectionId: first.connectionId }
+        : { sessionId: first.sessionId }),
+    };
+  }
+  const [target] = targets;
+  return target.kind === 'connection'
+    ? { targetKind: 'connection', connectionId: target.connectionId }
+    : { targetKind: 'session', sessionId: target.sessionId };
+}
+
 /** One encoded event frame plus the size charged against the byte bound. */
 export interface EncodedEvent {
   readonly frame: string | Uint8Array;
@@ -141,16 +169,18 @@ export interface EncodedEvent {
 }
 
 /**
- * Encodes once, when the event is accepted, so the byte bound is charged for
- * the frame that will actually be written and a redelivery reuses it. The cost
- * is that an unencodable event is reported here rather than at write time; the
- * code is the same and `stage` distinguishes `encode` from `send`, so the
- * diagnosis does not change.
+ * Encodes the one frame an emission shares across all its targets (ADR-0009),
+ * when the emission is accepted, so the byte bound is charged for the frame
+ * that will actually be written and a redelivery reuses it. The cost is that
+ * an unencodable event is reported here rather than at write time; the code
+ * is the same and `stage` distinguishes `encode` from `send`, so the
+ * diagnosis does not change. `diagnosis` carries the log fields naming the
+ * emission's targets (SPEC 7.1).
  */
 export function encodeEvent(
   host: EventDeliveryHost,
   event: ServerEvent,
-  target: DropTarget,
+  diagnosis: Record<string, unknown>,
 ): EncodedEvent | undefined {
   let frame: string | Uint8Array;
   try {
@@ -167,7 +197,7 @@ export function encodeEvent(
       {
         eventId: event.eventId,
         event: event.event,
-        ...target,
+        ...diagnosis,
         code: TRANSPORT_SEND_FAILED,
         stage: 'encode',
         reason: messageOf(error),

@@ -75,6 +75,26 @@ export interface RequestContext extends RequestIdentity {
    * and membership/visibility rules belong to the business (ADR-0008).
    */
   emitToSession(sessionId: string, event: string, payload: unknown): void;
+  /**
+   * Buffers one broadcast addressed to every named Session (ADR-0009). The
+   * list is one buffered entry costing one slot of the same cap as `emit`,
+   * crossing IPC as one message and encoding once on the Portal, while each
+   * Session still receives its own delivery. Per-Session semantics are the
+   * single-target ones: the holder is resolved at delivery time, no holder
+   * means a drop, and a replay sends the whole broadcast again under the same
+   * `eventId`. An empty list buffers nothing (a deliberate no-op). Every id
+   * must be non-empty; a duplicate id delivers twice, exactly like calling
+   * `emitToSession` twice with it — and a client that dedupes by `eventId`
+   * within one connection's stream will keep only the first of the two.
+   *
+   * Like `emitToSession`, this is not authorized: membership of a room, a
+   * team or a visibility scope is the business's list to maintain.
+   */
+  emitToSessions(
+    sessionIds: readonly string[],
+    event: string,
+    payload: unknown,
+  ): void;
   /** The Extension that registered this handler, when one did (SPEC 7.1). */
   readonly extension?: string;
   /** Already bound to the request's ids; handlers never build one. */

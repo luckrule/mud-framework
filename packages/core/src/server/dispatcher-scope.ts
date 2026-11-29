@@ -79,6 +79,20 @@ export interface EventBuffer {
   readonly limit: number;
 }
 
+/**
+ * The bound error, worded once so every emit path fails with the same line.
+ * The count is the number of buffered emissions, not targets: one broadcast
+ * costs one entry however wide it is (ADR-0009).
+ */
+function limitError(limit: number): Error {
+  const noun = limit === 1 ? 'event' : 'events';
+  return new Error(`a request may emit at most ${limit} ${noun}`);
+}
+
+function atLimit(buffer: EventBuffer): boolean {
+  return buffer.events.length >= buffer.limit;
+}
+
 export function recordEvent(
   buffer: EventBuffer,
   scope: StorageScope,
@@ -95,11 +109,52 @@ export function recordEvent(
   if (target.kind === 'session' && target.sessionId.length === 0) {
     throw new Error('emitToSession requires a non-empty session id');
   }
-  if (buffer.events.length >= buffer.limit) {
-    const noun = buffer.limit === 1 ? 'event' : 'events';
-    throw new Error(`a request may emit at most ${buffer.limit} ${noun}`);
+  if (atLimit(buffer)) {
+    throw limitError(buffer.limit);
   }
-  buffer.events.push({ target, event, payload });
+  buffer.events.push({ targets: [target], event, payload });
+}
+
+/**
+ * Records one broadcast addressed to every named Session (ADR-0009). The
+ * whole list is one buffered entry — one IPC message, one Portal-side encode,
+ * one shared `eventId` — so the cap counts emissions, not recipients; fanning
+ * out is bounded by each receiving buffer's own bound instead (INV-020). An
+ * empty list records nothing: there is no address to buffer, and the caller
+ * said so deliberately. Duplicate ids are kept as given and deliver twice,
+ * matching repeated `emitToSession` calls with the same id.
+ */
+export function recordMultiEvent(
+  buffer: EventBuffer,
+  scope: StorageScope,
+  sessionIds: readonly string[],
+  event: string,
+  payload: unknown,
+): void {
+  assertActive(scope);
+  if (event.length === 0) {
+    throw new Error('emitToSessions requires a non-empty event name');
+  }
+  // A JavaScript caller can pass anything the type says it cannot; a string
+  // would pass the emptiness check below and poison the target list.
+  if (!Array.isArray(sessionIds)) {
+    throw new Error('emitToSessions requires an array of session ids');
+  }
+  const ids: readonly string[] = sessionIds;
+  if (ids.length === 0) {
+    return;
+  }
+  if (ids.some((sessionId) => sessionId.length === 0)) {
+    throw new Error('emitToSessions requires non-empty session ids');
+  }
+  if (atLimit(buffer)) {
+    throw limitError(buffer.limit);
+  }
+  buffer.events.push({
+    targets: ids.map((sessionId) => ({ kind: 'session', sessionId })),
+    event,
+    payload,
+  });
 }
 
 export const EXPIRED_MESSAGE =

@@ -19,6 +19,8 @@
 - `ctx.emit(event, payload)`：发给当前请求的 Connection。
 - `ctx.emitToSession(sessionId, event, payload)`：发给该 Session 当前的 holder。
 
+> 形态修订（ADR-0009）：API 已扩展为三个入口——新增广播 `ctx.emitToSessions(sessionIds, event, payload)`，`emit` 与逐目标 `emitToSession` 的入口与投递语义不变；IPC 事件消息同时统一为带 `targets` 数组的单一形态，见 ADR-0009「事件广播投递」。
+
 `emit` 的地址是请求入口的 Connection，不是 Session：一个请求在入口无 Session 时也可以发事件。`emitToSession` 存的是 Session id，Portal 在真正写出前才用路由表解析当前 holder。收件人因此是“写出时”的 holder，而不是 handler 运行或事件入队时的连接：排队期间 takeover 会把事件改投新 holder，至多重投递一次，二次变化即丢弃；没有 holder 就丢弃，不排队等它上线。事件随重连跟随 Session，但只跟随一次写出前的变化，不是对所有后续 takeover 的保证。同一 Session 的 session 目标事件按发射序串行：后一条等前一条写出或丢弃后才投递，因此 takeover 不改变同一收件 Connection 上这些事件之间的顺序。串行只覆盖 session 目标事件：同一 Connection 上 connection 目标与 session 目标之间不保证发射序，两者只是共享该连接的写出调度器。
 
 事件名与 payload 对框架不透明，框架只校验事件名非空、`emitToSession` 的 Session id 非空。事件名是业务契约的一部分，框架不维护枚举。
@@ -35,6 +37,8 @@ handler 调用 `emit`/`emitToSession` 时只写入本请求的缓冲，不触碰
 事件数量按请求有界。超过上限时 `emit` 抛普通错误，handler 可以捕获并决定丢弃哪些；未捕获则整个请求失败，缓冲的事件全部丢弃。这样做而不是静默丢弃，是因为只有 handler 知道哪些事件可以放弃。
 
 ### IPC 与线格式
+
+> 形态修订（ADR-0009）：事件消息已统一为带 `targets` 数组的单一形态——`{type:'event', eventId, targets, event, payload}`，单目标发射是单元素数组；下文的单目标 `target` 形态已被取代，其余不变。
 
 Server → Portal 使用独立消息：
 
@@ -76,7 +80,7 @@ Server → Portal 使用独立消息：
 - 事件可能重复：重放会以相同 `eventId` 再发一次；客户端去重只是可选优化，不是框架保证。
 - 事件的全局顺序不承诺；同一 Connection 上事件帧的相对顺序有保证，同一 Session 的 session 目标事件还按发射序串行。connection 目标与 session 目标之间、跨 Connection 的顺序仍不承诺。
 - `eventId` 的稳定性依赖“同一请求的发射顺序稳定”。handler 若按外部时间或随机分支决定发射顺序，重放会产生不同 id；业务需要自行接受这一点。
-- 不做通用 pub/sub、房间/频道抽象与离线事件。需要广播时，业务自行维护成员列表并逐个 `emitToSession`，或由客户端读取状态。这条边界是有意的：引入主题模型就必然要把授权与生命周期也搬进框架。
+- 不做通用 pub/sub、房间/频道抽象与离线事件。需要广播时，业务自行维护成员列表并逐个 `emitToSession`，或由客户端读取状态。这条边界是有意的：引入主题模型就必然要把授权与生命周期也搬进框架。（修订：广播寻址已由 ADR-0009 以 `emitToSessions` 提供，成员归属业务的原则不变；「逐个 `emitToSession`」的实现方式随之被取代。）
 
 ## 决策记录：事件缓冲有界与结果优先调度
 

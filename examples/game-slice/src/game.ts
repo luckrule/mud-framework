@@ -169,9 +169,7 @@ export function gameExtension(version: GameVersion = 'v1'): Extension {
           from: player.name,
           text: version === 'v2' ? `${V2_SAY_PREFIX}${text}` : text,
         };
-        for (const sessionId of listeners) {
-          ctx.emitToSession(sessionId, 'room.say', eventPayload);
-        }
+        ctx.emitToSessions(listeners, 'room.say', eventPayload);
         return { said: true };
       });
 

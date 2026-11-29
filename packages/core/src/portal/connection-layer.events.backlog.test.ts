@@ -12,7 +12,7 @@ import { BACKLOG_CLOSED_REASON } from './connection-state.ts';
 function connectionEvent(eventId: string, payload: unknown = 'x'): ServerEvent {
   return {
     eventId,
-    target: { kind: 'connection', connectionId: 'c1' },
+    targets: [{ kind: 'connection', connectionId: 'c1' }],
     event: 'note',
     payload,
   };
@@ -21,7 +21,7 @@ function connectionEvent(eventId: string, payload: unknown = 'x'): ServerEvent {
 function sessionEvent(eventId: string, payload: unknown): ServerEvent {
   return {
     eventId,
-    target: { kind: 'session', sessionId: 's1' },
+    targets: [{ kind: 'session', sessionId: 's1' }],
     event: 'note',
     payload,
   };
@@ -582,7 +582,7 @@ describe('ConnectionLayer event backlog bounds', () => {
     // counter a probe watches.
     h.controlled.emit({
       eventId: 'e:lost',
-      target: { kind: 'connection', connectionId: 'nobody' },
+      targets: [{ kind: 'connection', connectionId: 'nobody' }],
       event: 'note',
       payload,
     });

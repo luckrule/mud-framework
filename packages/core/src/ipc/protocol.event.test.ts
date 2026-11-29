@@ -4,11 +4,11 @@ import { expectRejected } from './protocol.support.ts';
 import { parseIpcMessage } from './protocol.ts';
 
 describe('parseIpcMessage event', () => {
-  test('accepts a connection target', () => {
+  test('accepts a single connection target', () => {
     const parsed = parseIpcMessage({
       type: 'event',
       eventId: 'req-1:0',
-      target: { kind: 'connection', connectionId: 'conn-1' },
+      targets: [{ kind: 'connection', connectionId: 'conn-1' }],
       event: 'room.description',
       payload: { text: 'a cave' },
     });
@@ -18,18 +18,18 @@ describe('parseIpcMessage event', () => {
       message: {
         type: 'event',
         eventId: 'req-1:0',
-        target: { kind: 'connection', connectionId: 'conn-1' },
+        targets: [{ kind: 'connection', connectionId: 'conn-1' }],
         event: 'room.description',
         payload: { text: 'a cave' },
       },
     });
   });
 
-  test('accepts a session target', () => {
+  test('accepts a single session target', () => {
     const parsed = parseIpcMessage({
       type: 'event',
       eventId: 'req-1:1',
-      target: { kind: 'session', sessionId: 'session-2' },
+      targets: [{ kind: 'session', sessionId: 'session-2' }],
       event: 'chat.message',
       payload: 'hello',
     });
@@ -39,9 +39,36 @@ describe('parseIpcMessage event', () => {
       message: {
         type: 'event',
         eventId: 'req-1:1',
-        target: { kind: 'session', sessionId: 'session-2' },
+        targets: [{ kind: 'session', sessionId: 'session-2' }],
         event: 'chat.message',
         payload: 'hello',
+      },
+    });
+  });
+
+  test('accepts a broadcast to several sessions sharing one id', () => {
+    const parsed = parseIpcMessage({
+      type: 'event',
+      eventId: 'req-1:0',
+      targets: [
+        { kind: 'session', sessionId: 'session-2' },
+        { kind: 'session', sessionId: 'session-3' },
+      ],
+      event: 'room.say',
+      payload: { text: 'hi' },
+    });
+
+    expect(parsed).toEqual({
+      ok: true,
+      message: {
+        type: 'event',
+        eventId: 'req-1:0',
+        targets: [
+          { kind: 'session', sessionId: 'session-2' },
+          { kind: 'session', sessionId: 'session-3' },
+        ],
+        event: 'room.say',
+        payload: { text: 'hi' },
       },
     });
   });
@@ -50,7 +77,7 @@ describe('parseIpcMessage event', () => {
     const parsed = parseIpcMessage({
       type: 'event',
       eventId: 'req-1:0',
-      target: { kind: 'connection', connectionId: 'conn-1' },
+      targets: [{ kind: 'connection', connectionId: 'conn-1' }],
       event: 'ping',
     });
 
@@ -66,7 +93,7 @@ describe('parseIpcMessage event', () => {
         {
           type: 'event',
           eventId,
-          target: { kind: 'connection', connectionId: 'conn-1' },
+          targets: [{ kind: 'connection', connectionId: 'conn-1' }],
           event: 'ping',
         },
         'eventId',
@@ -80,7 +107,7 @@ describe('parseIpcMessage event', () => {
         {
           type: 'event',
           eventId: 'req-1:0',
-          target: { kind: 'connection', connectionId: 'conn-1' },
+          targets: [{ kind: 'connection', connectionId: 'conn-1' }],
           event,
         },
         'event',
@@ -88,15 +115,35 @@ describe('parseIpcMessage event', () => {
     }
   });
 
+  test('rejects missing, empty and non-array targets', () => {
+    expectRejected(
+      { type: 'event', eventId: 'req-1:0', event: 'ping' },
+      'targets',
+    );
+    expectRejected(
+      { type: 'event', eventId: 'req-1:0', targets: [], event: 'ping' },
+      'targets',
+    );
+    expectRejected(
+      {
+        type: 'event',
+        eventId: 'req-1:0',
+        targets: 'conn-1',
+        event: 'ping',
+      },
+      'targets',
+    );
+  });
+
   test('rejects a target that is not an object', () => {
     expectRejected(
       {
         type: 'event',
         eventId: 'req-1:0',
-        target: 'connection:conn-1',
+        targets: ['connection:conn-1'],
         event: 'ping',
       },
-      'target',
+      'targets',
     );
   });
 
@@ -105,7 +152,7 @@ describe('parseIpcMessage event', () => {
       {
         type: 'event',
         eventId: 'req-1:0',
-        target: { kind: 'broadcast', connectionId: 'conn-1' },
+        targets: [{ kind: 'broadcast', connectionId: 'conn-1' }],
         event: 'ping',
       },
       'kind',
@@ -118,7 +165,7 @@ describe('parseIpcMessage event', () => {
         {
           type: 'event',
           eventId: 'req-1:0',
-          target: { kind: 'connection', connectionId },
+          targets: [{ kind: 'connection', connectionId }],
           event: 'ping',
         },
         'connectionId',
@@ -132,7 +179,7 @@ describe('parseIpcMessage event', () => {
         {
           type: 'event',
           eventId: 'req-1:0',
-          target: { kind: 'session', sessionId },
+          targets: [{ kind: 'session', sessionId }],
           event: 'ping',
         },
         'sessionId',
@@ -140,11 +187,26 @@ describe('parseIpcMessage event', () => {
     }
   });
 
+  test('rejects a broadcast where only one element is malformed', () => {
+    expectRejected(
+      {
+        type: 'event',
+        eventId: 'req-1:0',
+        targets: [
+          { kind: 'session', sessionId: 'session-2' },
+          { kind: 'session', sessionId: '' },
+        ],
+        event: 'room.say',
+      },
+      'sessionId',
+    );
+  });
+
   test('drops extra fields from an event', () => {
     const parsed = parseIpcMessage({
       type: 'event',
       eventId: 'req-1:0',
-      target: { kind: 'connection', connectionId: 'conn-1', extra: true },
+      targets: [{ kind: 'connection', connectionId: 'conn-1', extra: true }],
       event: 'ping',
       payload: null,
       futureField: 'ignored',
@@ -155,7 +217,7 @@ describe('parseIpcMessage event', () => {
       message: {
         type: 'event',
         eventId: 'req-1:0',
-        target: { kind: 'connection', connectionId: 'conn-1' },
+        targets: [{ kind: 'connection', connectionId: 'conn-1' }],
         event: 'ping',
         payload: null,
       },

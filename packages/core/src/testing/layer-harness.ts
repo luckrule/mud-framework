@@ -111,6 +111,8 @@ export function sessionHarness(
     shutdownTimeoutMs?: number;
     /** Declared as `Transport.sendTimeoutMs` on the harness transport. */
     transportSendTimeoutMs?: number;
+    /** Overrides the layer's wire format, as `harness` already allows. */
+    codec?: Codec;
   } = {},
 ): SessionHarness {
   const transport = new FakeTransport({
@@ -130,6 +132,7 @@ export function sessionHarness(
   const layer = new ConnectionLayer({
     transport,
     executor: controlled.executor,
+    codec: options.codec,
     logger,
     maxConnections: options.maxConnections,
     maxQueuedPerConnection: options.maxQueuedPerConnection,

@@ -73,7 +73,7 @@ describe('Session event queue', () => {
       eventId: 'r1:0',
       event: 'room:update',
       payload: null,
-      target: { kind: 'session', sessionId: 's1' },
+      targets: [{ kind: 'session', sessionId: 's1' }],
     };
 
     // A pump failure must not leave this promise pending: whoever emitted the

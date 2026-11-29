@@ -90,7 +90,7 @@ Handler 默认 `access: 'session'`：请求没有 Session 时以 `AUTH_REQUIRED`
 
 ## Server 主动事件
 
-Handler 可以在请求内声明事件，框架在请求成功提交后发送（ADR-0008）。`ctx.emit` 发给当前请求的连接，`ctx.emitToSession` 发给该 Session 当前的持有连接：
+Handler 可以在请求内声明事件，框架在请求成功提交后发送（ADR-0008）。`ctx.emit` 发给当前请求的连接；`ctx.emitToSession` 发给该 Session 当前的持有连接；`ctx.emitToSessions`（ADR-0009）一次把同一条事件投递给列表中的每个 Session——列表是业务维护的成员名单，框架不做事件授权：
 
 ```ts
 registrar.register('room.enter', async (ctx, payload) => {
@@ -99,13 +99,13 @@ registrar.register('room.enter', async (ctx, payload) => {
     sessionIds: readonly string[];
   };
   // 成员与可见性由业务校验：框架不做事件授权。
-  for (const sessionId of sessionIds) {
-    ctx.emitToSession(sessionId, 'room.entered', { roomId });
-  }
+  ctx.emitToSessions(sessionIds, 'room.entered', { roomId });
   ctx.emit('room.joined', { roomId });
   return { roomId };
 });
 ```
+
+广播计入 `maxEventsPerRequest` 时按一次发射计 1 条，与目标数无关（ADR-0009）；每个 Session 的投递语义与 `emitToSession` 相同，重复 id 投递两次。
 
 事件在 handler 内只进入缓冲：请求失败、超时、取消或回滚时全部丢弃，成功提交后才在响应之后发送。目标 Session 在实际写出前解析当前持有者，所以排队期间的重连会把事件改投新持有者；写出时没有持有者则丢弃。投递是 best-effort，不为离线目标排队、不因失败重试、不保证不重复；事件失败不会改变请求结果。
 
@@ -116,6 +116,7 @@ socket.addEventListener('message', (event) => {
   const frame = JSON.parse(event.data) as Record<string, unknown>;
   if (frame.kind === 'event') {
     // eventId 为 `${requestId}:${index}`；重放可能重复，可据此去重。
+    // 同一发射发给多个连接的帧携带同一 eventId，去重只在单个连接流内判断。
     handleServerEvent(frame);
     return;
   }
@@ -158,7 +159,7 @@ core 只提供同步快照，不提供 HTTP 端点（SPEC 6.6）。应用在自�
 - **`maxConnections`**：连接层同时接纳的活跃连接上限（默认值见 `ConnectionLayerOptions`）。达到上限后，新连接以 WebSocket close code `1013`（Try Again Later）关闭，不进入请求处理；连接断开才释放名额。它是准入上限，不是业务 Session 的生命周期限制。
 - **`eventSendTimeoutMs`**：所有下行帧写出的上界——事件帧与响应帧共用同一个界（取值顺序与余量理由见 SPEC §3.8、§5.2；默认值见 `ConnectionLayerOptions`）。它约束的是写出，不是断线：帧已开始写出后，断线不会提前释放串行位，因为字节可能已经写出（SPEC §3.8）。显式配置不得超过 Bun `setTimeout` 可接受的最大延时（2^31−1 ms，内部上限），否则构造时抛错——超过该值时 Bun 会把定时器钳制为 1ms，最长与最短的界会互换。
 - **`maxQueuedEvents` / `maxQueuedEventBytes`**：每一处事件缓冲的上界（帧数与编码后的字节数，默认值见 `ConnectionLayerOptions`），上界语义、溢出断开、无 holder 时的丢弃与请求终态见 SPEC §3.8。客户端看到 `1013` 应重连并从权威状态恢复，而不是在原连接上继续操作一个已经失真的事件流。
-- **`ServerProcessOptions.maxEventsPerRequest`**：`runServerProcess` 的单请求事件上限，默认 1024；`ctx.emit` 与 `ctx.emitToSession` 共用这个额度，按请求重置。必须是大于等于 1 的安全整数，非法值在启动期拒绝。Handler 未捕获溢出错误时请求以 `INTERNAL_ERROR` 失败，错误信息带实际配置值；一次广播可覆盖的目标 Session/收件人数也受该值约束。调高前先测量：上限会放大单请求的事件帧数、Portal 与 Server 之间的 IPC 传输量以及连接层事件缓冲的占用，进而影响请求延迟与进程 RSS。依据实际广播扇出和容器内存验证后再调整，不要只按默认值推算容量。
+- **`ServerProcessOptions.maxEventsPerRequest`**：`runServerProcess` 的单请求事件上限，默认 1024；`ctx.emit`、`ctx.emitToSession` 与 `ctx.emitToSessions` 共用这个额度，按请求重置。必须是大于等于 1 的安全整数，非法值在启动期拒绝。Handler 未捕获溢出错误时请求以 `INTERNAL_ERROR` 失败，错误信息带实际配置值；一条广播无论目标多少都只占 1 个额度（ADR-0009），扇出的投递放大由连接层事件缓冲的上界约束（上面的 `maxQueuedEvents` / `maxQueuedEventBytes`）。调高前先测量：上限会放大单请求的事件帧数、Portal 与 Server 之间的 IPC 传输量以及连接层事件缓冲的占用，进而影响请求延迟与进程 RSS。依据实际广播扇出和容器内存验证后再调整，不要只按默认值推算容量。
 - **事件内存包络**：框架只保证每处缓冲各自有界，进程总量要部署方自己算。量级估算 ≈ `maxConnections × maxQueuedEventBytes × 2`：两处缓冲可同时攒满——该 Connection 的事件队列一份，它那个 Session 的待投递队列一份；两处装的是不同的帧，同一帧不会被重复计数。这是量级估算而非严格上界。部署时必须按实际连接数与容器内存下调这两个选项之一，不能假设默认值安全。
 - **事件积压告警**：聚合事件缓冲总字节达到或超过 `eventBacklogWarnBytes`（默认值见 `DEFAULT_EVENT_BACKLOG_WARN_BYTES`）时记一条 `EVENT_BACKLOG_HIGH` warn，带 `bytes`、`frames`、`activeConnections` 与 `warnBytes`。同一段积压只报一次，聚合总量回落到零才重新武装。这是观测信号，不拒绝、不丢弃、不延迟任何事件；按容器内存的几分之一设置它，让它早于 OOM 触发。单连接积压由上面的 `1013` 断开处理，这条告警看的是所有连接加起来的内存占用。
 - **出站队列有界**：传输实现必须限制每个连接的出站缓冲；慢客户端积压到上限时会被关闭，而不是无限占用 Portal 内存（SPEC 5.2）。
