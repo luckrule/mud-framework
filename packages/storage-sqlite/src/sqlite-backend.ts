@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import type { SQLQueryBindings } from 'bun:sqlite';
+import type { SQLQueryBindings, Statement } from 'bun:sqlite';
 
 import { safeLogger } from 'mud-framework-core';
 import type {
@@ -44,6 +44,13 @@ interface TransactionScope {
 const DEFAULT_BUSY_TIMEOUT_MS = 5000;
 
 /**
+ * Prepared statements live in a cache of this size; beyond it the oldest
+ * statement is finalized, so a long-lived backend never accumulates more
+ * native handles than this, no matter what SQL callers pass in.
+ */
+const STATEMENT_CACHE_LIMIT = 256;
+
+/**
  * SQLite backend. `bun:sqlite` is fully synchronous, so every statement runs to
  * completion inside the call that issues it; the async facade exists only to
  * satisfy the storage contract. Correctness of `await` points inside a
@@ -59,6 +66,20 @@ export class SqliteBackend implements StorageBackend {
   private closePromise: Promise<void> | undefined;
   private unusableReason: string | undefined;
   private queue: Promise<unknown> = Promise.resolve();
+  // Row type `never`: the caller picks the row type per call, and `never[]`
+  // is assignable to any `T[]` without an unchecked assertion. Statements
+  // stay compiled across transactions — the queue serializes every call
+  // (INV-017) and `.all()` exhausts its cursor synchronously, so a shared
+  // statement never serves two callers at once. The cache is capped because
+  // the storage contract lets callers pass arbitrary SQL; uncapped, a caller
+  // building SQL at runtime would accumulate native handles on a long-lived
+  // backend — the accumulation the old finalize-per-call path guarded
+  // against. `db.close(true)` finalizes outstanding statements, so the cache
+  // needs no teardown.
+  private readonly statements = new Map<
+    string,
+    Statement<never, SQLQueryBindings[]>
+  >();
 
   private constructor(
     db: Database,
@@ -177,15 +198,23 @@ export class SqliteBackend implements StorageBackend {
         params: readonly unknown[] = [],
       ): Promise<T[]> => {
         this.assertInTransaction(scope);
-        // `prepare` rather than `query`: the cached statement shares one
-        // cursor across callers. Finalize explicitly so long-lived backends
-        // do not accumulate native handles.
-        const statement = this.db.prepare<T, SQLQueryBindings[]>(sql);
-        try {
-          return Promise.resolve(statement.all(...toBindings(params)));
-        } finally {
-          statement.finalize();
+        const statement = this.statementFor(sql);
+        // Bun reuses the previous call's bindings when `.all()` runs without
+        // arguments, so a cached parameterized statement called with no params
+        // would silently return the previous caller's rows; the guard keeps
+        // that impossible. Zero-parameter SQL always passes. A too-many
+        // mismatch would have failed at bind time anyway — the guard only
+        // moves that error earlier and makes its message explicit. Too-few
+        // or omitted params had no such bind-time failure: they bound
+        // silently as NULL or stale bindings, and the guard is what turns
+        // that silent path into an explicit error.
+        if (params.length !== statement.paramsCount) {
+          throw new TypeError(
+            `SQL takes ${statement.paramsCount} bindings but ` +
+              `${params.length} were provided`,
+          );
         }
+        return Promise.resolve(statement.all(...toBindings(params)));
       },
       execute: (
         sql: string,
@@ -196,6 +225,24 @@ export class SqliteBackend implements StorageBackend {
         return Promise.resolve();
       },
     };
+  }
+
+  private statementFor(sql: string): Statement<never, SQLQueryBindings[]> {
+    const cached = this.statements.get(sql);
+    if (cached !== undefined) {
+      return cached;
+    }
+    if (this.statements.size >= STATEMENT_CACHE_LIMIT) {
+      // size >= STATEMENT_CACHE_LIMIT >= 1, so the first entry always exists.
+      const [oldestSql, oldestStatement] = this.statements
+        .entries()
+        .next().value!;
+      oldestStatement.finalize();
+      this.statements.delete(oldestSql);
+    }
+    const prepared = this.db.prepare<never, SQLQueryBindings[]>(sql);
+    this.statements.set(sql, prepared);
+    return prepared;
   }
 
   private configurePragmas(): void {
