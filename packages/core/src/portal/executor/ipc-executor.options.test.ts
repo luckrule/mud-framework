@@ -31,6 +31,74 @@ const timerOptions = [
   ],
 ] as const;
 
+describe('IpcExecutor timeoutMs validation', () => {
+  test.each([
+    ['zero', 0],
+    ['negative', -1],
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['string', '20'],
+  ] as const)('rejects %s at construction', (_case, value) => {
+    expect(() => executorWith({ timeoutMs: value as number })).toThrow(
+      /timeoutMs must be a positive finite number/,
+    );
+  });
+
+  test('rejects a timeout above the largest setTimeout delay', () => {
+    // Bun clamps a delay above 2^31-1 to 1ms: every request would time out at
+    // once, and the derived stability window would inherit the same fate.
+    expect(() => executorWith({ timeoutMs: MAX_TIMER_DELAY_MS + 1 })).toThrow(
+      /timeoutMs must not exceed/,
+    );
+    expect(() => executorWith({ timeoutMs: Number.MAX_SAFE_INTEGER })).toThrow(
+      /timeoutMs must not exceed/,
+    );
+  });
+
+  test('accepts the largest setTimeout delay', () => {
+    expect(() => executorWith({ timeoutMs: MAX_TIMER_DELAY_MS })).not.toThrow();
+  });
+});
+
+describe('IpcExecutor startTimeoutMs validation', () => {
+  test.each([
+    ['zero', 0],
+    ['negative', -1],
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['string', '20'],
+  ] as const)('rejects %s at construction', (_case, value) => {
+    expect(() => executorWith({ startTimeoutMs: value as number })).toThrow(
+      /startTimeoutMs must be a positive finite number/,
+    );
+  });
+
+  test('rejects an explicit start timeout above the largest setTimeout delay', () => {
+    // Bun clamps a timer delay above 2^31-1 to 1ms (SPEC 3.8): the readiness
+    // watchdog would expire before the first handshake message could arrive.
+    expect(() =>
+      executorWith({ startTimeoutMs: MAX_TIMER_DELAY_MS + 1 }),
+    ).toThrow(/startTimeoutMs must not exceed/);
+    expect(() =>
+      executorWith({ startTimeoutMs: Number.MAX_SAFE_INTEGER }),
+    ).toThrow(/startTimeoutMs must not exceed/);
+  });
+
+  test('accepts the largest setTimeout delay as an explicit start timeout', () => {
+    expect(() =>
+      executorWith({ startTimeoutMs: MAX_TIMER_DELAY_MS }),
+    ).not.toThrow();
+  });
+
+  test('rejects a derived start timeout above the largest setTimeout delay', () => {
+    // The default is max(10s, restartBackoffMs * 10), so a large base pushes
+    // the derived watchdog past the same ceiling.
+    expect(() => executorWith({ restartBackoffMs: 3e8 })).toThrow(
+      /startTimeoutMs must not exceed/,
+    );
+  });
+});
+
 describe.each(timerOptions)('IpcExecutor %s validation', (name, create) => {
   test.each([
     ['zero', 0, RangeError],

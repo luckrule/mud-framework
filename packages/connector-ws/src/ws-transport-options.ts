@@ -25,7 +25,8 @@ export interface WsTransportOptions {
   /**
    * How long a payload may wait behind a full socket buffer before its
    * `send` rejects and the connection is dropped. `Infinity` disables it.
-   * Must be a positive finite number or `Infinity`.
+   * Must be a positive finite number no greater than the largest `setTimeout`
+   * delay (2^31−1 ms — Bun clamps anything above it to 1ms), or `Infinity`.
    */
   sendTimeoutMs?: number;
   /**
@@ -152,18 +153,24 @@ function assertPath(value: unknown): void {
   }
 }
 
+/**
+ * Same ceiling as send-queue's `TIMER_DELAY_CAP_MS`: above 2^31−1 Bun clamps
+ * the timer to 1ms, turning the longest send bound into the shortest. Kept as a
+ * local constant because core's `MAX_TIMER_DELAY_MS` is not part of core's
+ * public surface. `Infinity` stays legal: it disables the bound entirely.
+ */
+const SEND_TIMEOUT_CEILING_MS = 2 ** 31 - 1;
+
 function assertSendTimeout(value: unknown, name: string): void {
+  const expected = `a positive number no greater than ${SEND_TIMEOUT_CEILING_MS} (the largest setTimeout delay), or Infinity`;
   if (typeof value !== 'number') {
-    throw new TypeError(
-      `${name} must be a positive number or Infinity, got ${String(value)}`,
-    );
+    throw new TypeError(`${name} must be ${expected}, got ${String(value)}`);
   }
   const valid =
-    value === Number.POSITIVE_INFINITY || (Number.isFinite(value) && value > 0);
+    value === Number.POSITIVE_INFINITY ||
+    (Number.isFinite(value) && value > 0 && value <= SEND_TIMEOUT_CEILING_MS);
   if (!valid) {
-    throw new RangeError(
-      `${name} must be a positive number or Infinity, got ${String(value)}`,
-    );
+    throw new RangeError(`${name} must be ${expected}, got ${String(value)}`);
   }
 }
 

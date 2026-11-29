@@ -21,9 +21,9 @@ export const DEFAULT_MAX_RESTART_BACKOFF_MS = 5000;
  * The default stability window: long enough to outlast the longest request and
  * the backoff cap. Deriving it from the cap keeps a raised cap from making the
  * window shorter than the wait it must cover; an explicit `stableResetMs`
- * bypasses this formula, so its relation to the cap is the caller's. The cap is
- * bounded by `MAX_TIMER_DELAY_MS` at construction; `timeoutMs` is not, so a
- * caller that sets it above that ceiling also pushes this default past it.
+ * bypasses this formula, so its relation to the cap is the caller's. Both
+ * inputs are bounded by `MAX_TIMER_DELAY_MS` at construction, so the derived
+ * window cannot cross that ceiling either.
  */
 export function resolveStableResetMs(
   timeoutMs: number,
