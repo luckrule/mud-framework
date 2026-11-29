@@ -5,6 +5,7 @@ import {
   openClient,
   rejectionOf,
   tick as settle,
+  withDeadline,
 } from 'mud-framework-test-support';
 
 import { SEND_BACKLOG_CLOSE_CODE } from './close-codes.ts';
@@ -37,6 +38,7 @@ async function fakeConnection(
 ): Promise<{
   connection: TransportConnection;
   closes: { code: number; reason: string }[];
+  socket: { readyState: number };
 }> {
   const internals = transport as unknown as {
     handleFetch(request: Request, server: unknown): Response | undefined;
@@ -51,6 +53,7 @@ async function fakeConnection(
   let socket:
     | {
         readonly data: { readonly id: string };
+        readyState: number;
         close(code: number, reason: string): void;
         send(payload: string | Uint8Array): number;
       }
@@ -69,6 +72,7 @@ async function fakeConnection(
     ): boolean => {
       socket = {
         data: options.data,
+        readyState: WebSocket.OPEN,
         send: write,
         close: (code, reason) => {
           closes.push({ code, reason });
@@ -89,7 +93,7 @@ async function fakeConnection(
   if (connection === undefined) {
     throw new Error('expected the fake connection to be registered');
   }
-  return { connection, closes };
+  return { connection, closes, socket };
 }
 
 /**
@@ -130,6 +134,79 @@ describe('WsTransport sends', () => {
       await safeStop(transport);
     }
   });
+
+  test('resolves empty text and binary frames received by a real client', async () => {
+    const { transport, recorded, url } = await startTransport({
+      hostname: '127.0.0.1',
+      port: 0,
+      sendTimeoutMs: 500,
+    });
+    let client: WebSocket | undefined;
+    try {
+      client = await openClient(url, { timeoutMs: 500 });
+      await until(() => recorded.connected.length === 1, 'onConnect', 500);
+      const received: unknown[] = [];
+      client.addEventListener('message', (event) => {
+        received.push(event.data);
+      });
+
+      const connection = first(recorded.connected);
+      const results = await withDeadline(
+        Promise.allSettled([
+          connection.send(''),
+          connection.send(new Uint8Array(0)),
+          connection.send('next'),
+        ]),
+        500,
+        'empty and subsequent sends settle',
+      );
+      await until(() => received.length === 3, 'three client messages', 500);
+
+      expect(received).toEqual(['', new Uint8Array(0), 'next']);
+      expect(results.map((result) => result.status)).toEqual([
+        'fulfilled',
+        'fulfilled',
+        'fulfilled',
+      ]);
+    } finally {
+      client?.close();
+      await safeStop(transport);
+    }
+  }, 2000);
+
+  test.each([WebSocket.CLOSING, WebSocket.CLOSED])(
+    'rejects empty frames when socket state is %i before its close callback',
+    async (readyState) => {
+      const { transport } = await startTransport({
+        hostname: '127.0.0.1',
+        port: 0,
+        sendTimeoutMs: 500,
+      });
+      try {
+        const { connection, socket } = await fakeConnection(transport, () => 0);
+        // Bun can stop accepting writes before its close callback fails the queue.
+        socket.readyState = readyState;
+        const results = await withDeadline(
+          Promise.allSettled([
+            connection.send(''),
+            connection.send(new Uint8Array(0)),
+          ]),
+          500,
+          'closed-socket empty sends settle',
+        );
+
+        expect(results.map((result) => result.status)).toEqual([
+          'rejected',
+          'rejected',
+        ]);
+        const later = await rejectionOf(connection.send('next'));
+        expect(later.message).toMatch(/not open|closed/);
+      } finally {
+        await safeStop(transport);
+      }
+    },
+    2000,
+  );
 
   test('resolves a send immediately when the socket buffer has room', async () => {
     const { transport, recorded, url } = await startTransport();

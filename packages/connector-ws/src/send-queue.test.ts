@@ -166,22 +166,116 @@ describe('SendQueue', () => {
     expect(queue.depth).toBe(0);
   });
 
-  test('rejects a zero-byte payload Bun dropped, then keeps draining', async () => {
-    const { sink, written } = fakeSink([0, 1]);
-    const queue = new SendQueue('c1', 10_000, limits(), sink);
+  test.each(['', new Uint8Array(0)])(
+    'resolves an idle empty payload %p when Bun returns zero',
+    async (payload) => {
+      const { sink, written } = fakeSink([0, 4]);
+      const queue = new SendQueue('c1', 1000, limits(), sink);
 
-    const dropped = tracked(queue.send(new Uint8Array(0)));
+      const sent = tracked(queue.send(payload));
+      await settle();
+
+      expect(sent.state()).toBe('resolved');
+      expect(queue.depth).toBe(0);
+      expect(queue.queuedBytes).toBe(0);
+
+      await queue.send('next');
+      expect(written).toEqual([payload, 'next']);
+      expect(queue.depth).toBe(0);
+    },
+  );
+
+  test('resolves empty text and binary frames queued behind a blocked head', async () => {
+    const { sink, written } = fakeSink([-1, 0, 0, 4]);
+    const queue = new SendQueue('c1', 1000, limits(), sink);
+    const sent = [
+      tracked(queue.send('head')),
+      tracked(queue.send('')),
+      tracked(queue.send(new Uint8Array(0))),
+      tracked(queue.send('next')),
+    ];
+    try {
+      await settle();
+      expect(sent.map((entry) => entry.state())).toEqual([
+        'pending',
+        'pending',
+        'pending',
+        'pending',
+      ]);
+      expect(written).toEqual(['head']);
+      expect(queue.depth).toBe(4);
+      expect(queue.queuedBytes).toBe(8);
+
+      queue.drain();
+      await settle();
+
+      expect(written).toEqual(['head', '', new Uint8Array(0), 'next']);
+      expect(sent.map((entry) => entry.state())).toEqual([
+        'resolved',
+        'resolved',
+        'resolved',
+        'resolved',
+      ]);
+      expect(queue.depth).toBe(0);
+      expect(queue.queuedBytes).toBe(0);
+    } finally {
+      queue.fail(new Error('test complete'));
+    }
+  });
+
+  test('rejects a queued nonempty zero-status frame and still writes the next frame', async () => {
+    const { sink, written } = fakeSink([-1, 0, 4]);
+    const queue = new SendQueue('c1', 1000, limits(), sink);
+    const head = tracked(queue.send('head'));
+    const dropped = tracked(queue.send('a'));
+    const next = tracked(queue.send('next'));
+
+    queue.drain();
     await settle();
 
+    expect(head.state()).toBe('resolved');
     expect(dropped.state()).toBe('rejected');
-    expect(dropped.error()?.message).toMatch(/dropped a 0 byte/);
+    expect(dropped.error()?.message).toMatch(/dropped a 1 byte/);
+    expect(next.state()).toBe('resolved');
+    expect(written).toEqual(['head', 'a', 'next']);
     expect(queue.depth).toBe(0);
-
-    // A dropped frame must not wedge the queue behind it.
-    await queue.send('next');
-    expect(written).toEqual([new Uint8Array(0), 'next']);
-    expect(queue.depth).toBe(0);
+    expect(queue.queuedBytes).toBe(0);
   });
+
+  test.each([false, true])(
+    'preserves a failure during an empty zero-status write (queued: %p)',
+    async (queued) => {
+      const closed = new Error('gone during an empty write');
+      const written: (string | Uint8Array)[] = [];
+      const queue = new SendQueue('c1', 1000, limits(), {
+        write: (payload) => {
+          written.push(payload);
+          if (payload.length === 0) {
+            queue.fail(closed);
+            return 0;
+          }
+          return -1;
+        },
+        abandon: () => undefined,
+        overflow: () => undefined,
+      });
+      const head = queued ? tracked(queue.send('head')) : undefined;
+      const empty = tracked(queue.send(''));
+      const later = tracked(queue.send(new Uint8Array(0)));
+
+      queue.drain();
+      await settle();
+
+      expect(empty.state()).toBe('rejected');
+      expect(empty.error()).toBe(closed);
+      expect(later.state()).toBe('rejected');
+      expect(later.error()).toBe(closed);
+      expect(written).toEqual(queued ? ['head', ''] : ['']);
+      expect(head?.state()).toBe(queued ? 'resolved' : undefined);
+      expect(queue.depth).toBe(0);
+      expect(queue.queuedBytes).toBe(0);
+    },
+  );
 
   test('a drain arriving mid-write does not reorder the queue', async () => {
     // `write` calls back into `drain` while the flush loop is still running,
@@ -606,39 +700,43 @@ describe('SendQueue', () => {
     expect(held.state()).toBe('resolved');
   });
 
-  test('caps an over-long send bound at the timer ceiling when arming', () => {
+  test('caps an over-long send bound at the timer ceiling when arming', async () => {
     const realSetTimeout = globalThis.setTimeout;
     const delays: number[] = [];
+    let queue: SendQueue | undefined;
+    let unlimited: SendQueue | undefined;
     globalThis.setTimeout = ((handler: () => void, ms?: number) => {
       delays.push(ms ?? 0);
       return realSetTimeout(handler, ms);
     }) as unknown as typeof globalThis.setTimeout;
     try {
-      // The bound itself is legal input (`assertSendTimeout` accepts any
-      // positive finite number), but a delay past 2^31-1 must never reach the
-      // runtime: Bun clamps it to ~1ms and the early-fire re-arm would spin
-      // until the real deadline.
+      // Bypass WsTransport's public validation (ceiling accepted, larger bounds
+      // rejected) to exercise the queue's defensive cap: Bun otherwise clamps
+      // this delay to ~1ms and an early-fire re-arm would spin.
       const { sink } = fakeSink([-1]);
-      const queue = new SendQueue('c1', 2 ** 31, limits(), sink);
+      queue = new SendQueue('c1', 2 ** 31, limits(), sink);
       const held = tracked(queue.send('a'));
 
       expect(delays).toHaveLength(1);
       expect(delays[0]).toBeLessThanOrEqual(2 ** 31 - 1);
 
       const { sink: unlimitedSink } = fakeSink([-1]);
-      const unlimited = new SendQueue(
+      unlimited = new SendQueue(
         'c2',
         Number.POSITIVE_INFINITY,
         limits(),
         unlimitedSink,
       );
       const unbounded = tracked(unlimited.send('a'));
+      await Promise.resolve();
 
       expect(unbounded.state()).toBe('pending');
       // An unlimited bound still arms nothing.
       expect(delays).toHaveLength(1);
       expect(held.state()).toBe('pending');
     } finally {
+      queue?.fail(new Error('test complete'));
+      unlimited?.fail(new Error('test complete'));
       globalThis.setTimeout = realSetTimeout;
     }
   });

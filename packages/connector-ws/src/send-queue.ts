@@ -1,6 +1,9 @@
 import { Buffer } from 'node:buffer';
 
-/** Bun's `send` result: `> 0` accepted, `0` dropped, `< 0` accepted but full. */
+/**
+ * Bun's `send`: `> 0` accepted, `< 0` accepted but full; `0` also accepts empty
+ * frames on an open socket, so the sink must reject a closed socket's write.
+ */
 export type WriteStatus = number;
 
 /** Hard capacity of one connection's outbound queue; both must be positive. */
@@ -165,7 +168,7 @@ export class SendQueue {
   /**
    * The idle-queue write, which is the per-frame hot path. Outcomes mirror
    * `flush` on a single entry: a throw fails the whole queue, `-1` holds the
-   * frame for `drain`, `0` rejects this frame without closing, `> 0` fulfills.
+   * frame for `drain`, `0` rejects nonempty frames, otherwise it fulfills.
    */
   private writeIdle(payload: string | Uint8Array, size: number): Promise<void> {
     // Sampled before the write so a held frame's bound starts at enqueue
@@ -204,9 +207,8 @@ export class SendQueue {
       this.syncExpiry();
       return promise;
     }
-    if (status === 0) {
-      // Bun rejected the frame outright, including a zero-byte one: bytes is
-      // not evidence of a write, `status` is.
+    if (status === 0 && payload.length > 0) {
+      // An empty frame accepted by an open Bun socket also returns zero.
       return Promise.reject(
         new Error(`connection "${this.id}" dropped a ${size} byte payload`),
       );
@@ -390,9 +392,8 @@ export class SendQueue {
         this.fail(toError(error));
         return;
       }
-      if (status === 0) {
-        // Bun rejected the frame outright, including a zero-byte one: bytes
-        // is not evidence of a write, `status` is.
+      if (status === 0 && head.payload.length > 0) {
+        // An empty frame accepted by an open Bun socket also returns zero.
         this.settle(
           head,
           new Error(

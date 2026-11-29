@@ -179,7 +179,12 @@ export class WsTransport implements Transport {
           if (target === undefined) {
             throw new Error(`connection "${id}" has no socket`);
           }
-          return target.send(payload);
+          const status = target.send(payload);
+          // Zero also means a closed socket; only an open one can accept an empty frame.
+          if (status === 0 && target.readyState !== WebSocket.OPEN) {
+            throw new Error(`connection "${id}" is not open`);
+          }
+          return status;
         },
         abandon: (error) => {
           this.abandon(id, error);
