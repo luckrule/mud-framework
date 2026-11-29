@@ -1,7 +1,7 @@
 import type { Logger } from '../../logging/types.ts';
 import { SHUTDOWN_ACK_SLACK_MS } from '../../shared/budget.ts';
 import { settleWithin } from '../../shared/timeout.ts';
-import { messageOf } from '../../shared/validation.ts';
+import { clampTimerDelay, messageOf } from '../../shared/validation.ts';
 import { FRAMEWORK_SHUTDOWN } from '../../shared/wire-codes.ts';
 import { ensureExited, killQuietly } from './server-launcher.ts';
 import type { ServerSlot, ServerState } from './server-slot.ts';
@@ -184,11 +184,15 @@ async function shutdownServer(host: ShutdownHost): Promise<boolean> {
         );
       }
     }
+    // Derived, not declared: `shutdownTimeoutMs` passes construction's ceiling
+    // check on its own, but the ack slack on top can push the sum past it, and
+    // Bun would clamp the overflow to 1ms — killing a Server that was still
+    // draining. An explicit option is rejected instead (see `assertTimerDelay`).
+    const ackWaitMs = clampTimerDelay(
+      host.shutdownTimeoutMs + SHUTDOWN_ACK_SLACK_MS,
+    );
     if (server.ready) {
-      await host.waiters.waitForClosed(
-        server,
-        host.shutdownTimeoutMs + SHUTDOWN_ACK_SLACK_MS,
-      );
+      await host.waiters.waitForClosed(server, ackWaitMs);
     }
     if (!server.closed && !server.shutdownAcknowledged) {
       // A stalled graceful shutdown, or a Server that never finished
@@ -197,7 +201,7 @@ async function shutdownServer(host: ShutdownHost): Promise<boolean> {
       host.logger.warn(
         {
           pid: server.pid,
-          timeoutMs: host.shutdownTimeoutMs + SHUTDOWN_ACK_SLACK_MS,
+          timeoutMs: ackWaitMs,
           ready: server.ready,
         },
         'server did not finish shutting down; killing it',

@@ -24,6 +24,7 @@ import { tightenTimeout } from '../../shared/timeout.ts';
 import {
   CLIENT_REQUEST_ID_EMPTY_MESSAGE,
   isValidClientRequestId,
+  MAX_TIMER_DELAY_MS,
   messageOf,
 } from '../../shared/validation.ts';
 import {
@@ -93,6 +94,14 @@ export class IpcExecutor implements RequestExecutor {
         `timeoutMs must be a positive finite number, got ${options.timeoutMs}`,
       );
     }
+    if (options.timeoutMs > MAX_TIMER_DELAY_MS) {
+      // Bun clamps a timer delay above 2^31-1 to 1ms (SPEC 3.8): the longest
+      // request deadline would become the shortest, and the derived stability
+      // window inherits the same fate.
+      throw new Error(
+        `timeoutMs must not exceed ${MAX_TIMER_DELAY_MS}ms (the largest setTimeout delay), got ${options.timeoutMs}`,
+      );
+    }
     const maxReplays = options.maxReplays ?? DEFAULT_MAX_REPLAYS;
     if (!Number.isInteger(maxReplays) || maxReplays < 0) {
       throw new Error(
@@ -120,6 +129,14 @@ export class IpcExecutor implements RequestExecutor {
     if (!Number.isFinite(startTimeoutMs) || startTimeoutMs <= 0) {
       throw new Error(
         `startTimeoutMs must be a positive finite number, got ${startTimeoutMs}`,
+      );
+    }
+    if (startTimeoutMs > MAX_TIMER_DELAY_MS) {
+      // Bun clamps a timer delay above 2^31-1 to 1ms (SPEC 3.8), and the
+      // default derivation can cross the ceiling even when only
+      // `restartBackoffMs` is set, so the check covers both paths.
+      throw new Error(
+        `startTimeoutMs must not exceed ${MAX_TIMER_DELAY_MS}ms (the largest setTimeout delay), got ${startTimeoutMs}`,
       );
     }
     this.startTimeoutMs = startTimeoutMs;

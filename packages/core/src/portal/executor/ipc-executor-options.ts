@@ -51,7 +51,12 @@ export function resolveMaxRestartBackoffMs(
 
 export interface IpcExecutorOptions {
   spawn: () => SpawnedServer;
-  /** Portal-side per-request ceiling; effective = min(this, backend's declared max). */
+  /**
+   * Portal-side per-request ceiling; effective = min(this, backend's declared
+   * max). Must be a positive finite number no greater than the largest
+   * `setTimeout` delay (2^31−1 ms), checked at construction: above it Bun
+   * clamps the deadline to 1ms and every request would time out at once.
+   */
   timeoutMs: number;
   /** Max replays of one request before it reaches a terminal state. Default 3. */
   maxReplays?: number;
@@ -96,7 +101,9 @@ export interface IpcExecutorOptions {
    * generation's watchdog starts before `hello` and ends at `ready`; expiry is
    * terminal, with unconfirmed processes retained for close and late exit.
    * Manual switches use this bound separately for `prepared` and `ready`.
-   * Defaults to `Math.max(10_000, restartBackoffMs * 10)`.
+   * Defaults to `Math.max(10_000, restartBackoffMs * 10)`. The resolved value —
+   * explicit or derived — must be a positive finite number no greater than the
+   * largest `setTimeout` delay (2^31−1 ms), checked at construction.
    */
   startTimeoutMs?: number;
   /**

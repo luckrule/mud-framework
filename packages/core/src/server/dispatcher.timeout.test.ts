@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from 'bun:test';
 
+import { MAX_TIMER_DELAY_MS } from '../shared/validation.ts';
 import {
   FrameworkTimeoutError,
   RequestCancelledError,
@@ -389,6 +390,38 @@ describe('Dispatcher.timeout', () => {
     expect(() => new Dispatcher({ backend, timeoutMs: 0 })).toThrow(
       /positive finite/,
     );
+    expect(() => new Dispatcher({ backend, timeoutMs: -1 })).toThrow(
+      /positive finite/,
+    );
+    expect(() => new Dispatcher({ backend, timeoutMs: Number.NaN })).toThrow(
+      /positive finite/,
+    );
+    expect(
+      () => new Dispatcher({ backend, timeoutMs: '5' as unknown as number }),
+    ).toThrow(/positive finite/);
+  });
+
+  test('rejects a timeout above the largest setTimeout delay', () => {
+    // Bun clamps a timer delay above 2^31-1 to 1ms (SPEC 3.8): the longest
+    // request deadline would become the shortest.
+    const backend = new MemoryStorageBackend();
+
+    expect(
+      () => new Dispatcher({ backend, timeoutMs: MAX_TIMER_DELAY_MS + 1 }),
+    ).toThrow(/timeoutMs must not exceed/);
+    expect(
+      () => new Dispatcher({ backend, timeoutMs: Number.MAX_SAFE_INTEGER }),
+    ).toThrow(/timeoutMs must not exceed/);
+  });
+
+  test('accepts the largest setTimeout delay', () => {
+    expect(
+      () =>
+        new Dispatcher({
+          backend: new MemoryStorageBackend(),
+          timeoutMs: MAX_TIMER_DELAY_MS,
+        }),
+    ).not.toThrow();
   });
 
   test('logs a timeout at warn with the effective timeout', async () => {

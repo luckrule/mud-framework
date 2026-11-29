@@ -2,7 +2,11 @@ import type { SpawnedServer } from '../../ipc/spawn-port.ts';
 import type { Logger } from '../../logging/types.ts';
 import { SHUTDOWN_ACK_SLACK_MS } from '../../shared/budget.ts';
 import { settleWithin } from '../../shared/timeout.ts';
-import { messageOf, toError } from '../../shared/validation.ts';
+import {
+  clampTimerDelay,
+  messageOf,
+  toError,
+} from '../../shared/validation.ts';
 import {
   buildServer,
   closeChannelQuietly,
@@ -414,7 +418,7 @@ export class VersionSwitch {
         logger.warn(
           {
             pid: previous.pid,
-            timeoutMs: this.deps.shutdownTimeoutMs + SHUTDOWN_ACK_SLACK_MS,
+            timeoutMs: this.ackWaitMs,
             ready: previous.ready,
           },
           'server did not finish shutting down; killing it',
@@ -580,6 +584,17 @@ export class VersionSwitch {
     return false;
   }
 
+  /**
+   * The wait for a retiring process's `closed`: the shutdown budget plus the
+   * ack slack. Derived, not declared — each input passes construction's
+   * ceiling check, but the sum can cross it, and Bun would clamp the overflow
+   * to 1ms, killing a Server that was still draining. Capped here; an explicit
+   * option is rejected instead (see `assertTimerDelay`).
+   */
+  private get ackWaitMs(): number {
+    return clampTimerDelay(this.deps.shutdownTimeoutMs + SHUTDOWN_ACK_SLACK_MS);
+  }
+
   /** Waits for `closed` from the retiring process, bounded and abortable. */
   private async awaitPreviousClosed(
     op: SwitchOperation,
@@ -588,13 +603,12 @@ export class VersionSwitch {
     if (previous.closed || previous.shutdownAcknowledged) {
       return true;
     }
-    const waitMs = this.deps.shutdownTimeoutMs + SHUTDOWN_ACK_SLACK_MS;
     const outcome = await settleWithin(
       Promise.race([
         previous.closedSignal.promise.then(() => 'closed' as const),
         op.abortSignal.then(() => 'aborted' as const),
       ]),
-      waitMs,
+      this.ackWaitMs,
     );
     return outcome.status === 'settled' && outcome.value === 'closed';
   }

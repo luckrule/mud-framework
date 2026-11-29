@@ -67,11 +67,15 @@ const FIELD_CASES: readonly FieldCase[] = [
     [
       [0, RangeError],
       [-1, RangeError],
+      // Above 2^31-1 Bun clamps the delay to 1ms, so the ceiling itself and
+      // everything past it are refused.
+      [2 ** 31, RangeError],
+      [Number.MAX_SAFE_INTEGER, RangeError],
       [Number.NaN, RangeError],
       [Number.NEGATIVE_INFINITY, RangeError],
       ['1000', TypeError],
     ],
-    [Number.POSITIVE_INFINITY, 1],
+    [Number.POSITIVE_INFINITY, 1, 2 ** 31 - 1],
     (value) => ({ sendTimeoutMs: value as number }),
   ],
   [

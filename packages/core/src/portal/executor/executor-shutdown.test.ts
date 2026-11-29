@@ -146,4 +146,45 @@ describe('executor shutdown', () => {
     expect(host.listPendingExits()).toEqual([]);
     expect(slot.pendingExits).toEqual([]);
   });
+
+  test('caps the shutdown ack wait at the timer ceiling when arming', async () => {
+    // The ack wait is derived (`shutdownTimeoutMs` plus the ack slack), not
+    // declared: each input passes construction's ceiling check on its own, but
+    // the sum can cross it, and Bun clamps the overflow to 1ms — the wait would
+    // end at once and kill a Server that was still draining its graceful
+    // shutdown. What `waitForClosed` receives is exactly the delay the real
+    // ClosedWaiter arms, so the injected seam observes the armed delay.
+    const ackWaits: number[] = [];
+    const slot = new ServerSlot<SwitchOperation>();
+    slot.beginStart();
+    slot.trackSpawning(serverState());
+
+    const host: ShutdownHost = {
+      logger: createJsonLogger({ level: 'debug', sink: () => {} }),
+      slot,
+      shutdownTimeoutMs: 2 ** 31 - 1,
+      versionSwitch: { abortSwitchForClose: async () => {} },
+      ledger: {
+        failUndelivered: () => {},
+        awaitPendingSettled: async () => {},
+        failAllPending: () => {},
+        pendingCount: () => 0,
+      },
+      restart: { clearRestartTimer: () => {}, clearStableClock: () => {} },
+      recovery: { clear: () => {}, block: () => {} },
+      waiters: {
+        clearStartTimer: () => {},
+        rejectStart: () => {},
+        waitForClosed: (_server, waitMs) => {
+          ackWaits.push(waitMs);
+          return Promise.resolve();
+        },
+      },
+      listPendingExits: () => [],
+    };
+
+    await doClose(host);
+
+    expect(ackWaits).toEqual([2 ** 31 - 1]);
+  });
 });
