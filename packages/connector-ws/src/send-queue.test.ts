@@ -57,6 +57,38 @@ async function settle(): Promise<void> {
   });
 }
 
+/** Waits real milliseconds, for expiry paths that must cross a deadline. */
+async function delay(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * `fakeSink` whose `abandon` mirrors the transport's drop path: record the
+ * cause, then fail the whole queue, so expiry behaves like a real disconnect
+ * instead of leaving the queue open behind the expired frame.
+ */
+function timeoutHarness(
+  statuses: readonly WriteStatus[],
+  timeoutMs: number,
+): {
+  queue: SendQueue;
+  written: (string | Uint8Array)[];
+  abandoned: Error[];
+} {
+  const fake = fakeSink(statuses);
+  const queue = new SendQueue('c1', timeoutMs, limits(), {
+    write: (payload) => fake.sink.write(payload),
+    overflow: (info) => fake.sink.overflow(info),
+    abandon: (error) => {
+      fake.abandoned.push(error);
+      queue.fail(new Error('closed after a send timeout', { cause: error }));
+    },
+  });
+  return { queue, written: fake.written, abandoned: fake.abandoned };
+}
+
 describe('SendQueue', () => {
   test('resolves a payload the socket accepted outright', async () => {
     const { sink, written } = fakeSink([5]);
@@ -250,6 +282,43 @@ describe('SendQueue', () => {
     });
   });
 
+  test('overflows an idle queue when the first frame alone exceeds the byte cap', async () => {
+    const { sink, written, abandoned, overflows } = fakeSink([]);
+    const queue = new SendQueue(
+      'c1',
+      10_000,
+      limits({ maxQueuedBytes: 4 }),
+      sink,
+    );
+
+    const sent = tracked(queue.send('hello')); // 5 UTF-8 bytes
+    await settle();
+
+    // Nothing was queued and the sink was never touched, so this overflow
+    // came from the send fast path: capacity is consulted before the write.
+    expect(written).toEqual([]);
+    expect(sent.state()).toBe('rejected');
+    expect(sent.error()?.message).toMatch(/send queue overflow/);
+    expect(overflows).toHaveLength(1);
+    expect(overflows[0]).toMatchObject({
+      limit: 'maxQueuedBytes',
+      incomingBytes: 5,
+      queuedFrames: 0,
+      queuedBytes: 0,
+      maxQueuedFrames: 100,
+      maxQueuedBytes: 4,
+    });
+    expect(queue.depth).toBe(0);
+    expect(queue.queuedBytes).toBe(0);
+    expect(abandoned).toHaveLength(0);
+
+    const later = tracked(queue.send('x'));
+    await settle();
+    expect(later.state()).toBe('rejected');
+    expect(later.error()?.message).toMatch(/send queue overflow/);
+    expect(overflows).toHaveLength(1);
+  });
+
   test('releases string and binary bytes as frames settle', async () => {
     const { sink } = fakeSink([-1, -1, 5]);
     const queue = new SendQueue('c1', 10_000, limits(), sink);
@@ -337,5 +406,288 @@ describe('SendQueue', () => {
         expect(create).toThrow(new RegExp(String(value)));
       }
     }
+  });
+
+  test('rejects an idle send whose sink throws, and closes the queue', async () => {
+    let writes = 0;
+    const queue = new SendQueue('c1', 10_000, limits(), {
+      write: () => {
+        writes += 1;
+        throw new Error('socket gone');
+      },
+      abandon: () => undefined,
+      overflow: () => undefined,
+    });
+
+    const failed = tracked(queue.send('a'));
+    await settle();
+
+    expect(failed.state()).toBe('rejected');
+    expect(failed.error()?.message).toBe('socket gone');
+    expect(queue.depth).toBe(0);
+    expect(writes).toBe(1);
+
+    const later = tracked(queue.send('b'));
+    await settle();
+    expect(later.state()).toBe('rejected');
+    expect(later.error()?.message).toBe('socket gone');
+    expect(writes).toBe(1);
+  });
+
+  test('rejects a frame whose sink fails the queue during its write', async () => {
+    const queue = new SendQueue('c1', 10_000, limits(), {
+      write: () => {
+        queue.fail(new Error('gone mid-write'));
+        return 1;
+      },
+      abandon: () => undefined,
+      overflow: () => undefined,
+    });
+
+    const sent = tracked(queue.send('a'));
+    await settle();
+
+    // `closeWith` settled the promise before the status was read, so a `1`
+    // from a failing sink must not turn the frame into a success.
+    expect(sent.state()).toBe('rejected');
+    expect(sent.error()?.message).toBe('gone mid-write');
+    expect(queue.depth).toBe(0);
+    expect(queue.queuedBytes).toBe(0);
+  });
+
+  test('rejects rather than queues a frame whose sink failed it mid-write with backpressure', async () => {
+    const queue = new SendQueue('c1', 10_000, limits(), {
+      write: () => {
+        queue.fail(new Error('gone mid-write'));
+        return -1;
+      },
+      abandon: () => undefined,
+      overflow: () => undefined,
+    });
+
+    const sent = tracked(queue.send('a'));
+    await settle();
+
+    expect(sent.state()).toBe('rejected');
+    expect(sent.error()?.message).toBe('gone mid-write');
+    // A `-1` from a failing sink must not leave an orphan entry behind.
+    expect(queue.depth).toBe(0);
+    expect(queue.queuedBytes).toBe(0);
+  });
+
+  test('rejects queued frames when a later write throws', async () => {
+    let writes = 0;
+    const written: string[] = [];
+    const queue = new SendQueue('c1', 10_000, limits(), {
+      write: (payload) => {
+        writes += 1;
+        if (writes === 2) {
+          throw new Error('socket gone');
+        }
+        written.push(String(payload));
+        return -1;
+      },
+      abandon: () => undefined,
+      overflow: () => undefined,
+    });
+
+    const first = tracked(queue.send('a'));
+    const second = tracked(queue.send('b'));
+    await settle();
+    expect(queue.depth).toBe(2);
+
+    queue.drain();
+    await settle();
+
+    expect(first.state()).toBe('resolved');
+    expect(second.state()).toBe('rejected');
+    expect(second.error()?.message).toBe('socket gone');
+    expect(queue.depth).toBe(0);
+    expect(written).toEqual(['a']);
+  });
+
+  test('ignores a stale settle when a flushed write fails the queue and reports success', async () => {
+    const written: string[] = [];
+    const abandoned: Error[] = [];
+    const overflows: SendQueueOverflow[] = [];
+    let writes = 0;
+    const queue: SendQueue = new SendQueue('c1', 10_000, limits(), {
+      write: (payload) => {
+        writes += 1;
+        written.push(String(payload));
+        if (writes === 2) {
+          // The sink closed the queue inside its own write yet still reports
+          // the frame accepted: the stale success must settle nothing.
+          queue.fail(new Error('gone mid-write'));
+          return 1;
+        }
+        return -1;
+      },
+      abandon: (error) => abandoned.push(error),
+      overflow: (info) => overflows.push(info),
+    });
+
+    const first = tracked(queue.send('a'));
+    const second = tracked(queue.send('b'));
+    const third = tracked(queue.send('c'));
+    const fourth = tracked(queue.send('d'));
+    await settle();
+    expect(queue.depth).toBe(4);
+
+    queue.drain();
+    await settle();
+
+    // `closeWith` rejected everything outstanding during the second write;
+    // the reported success must not settle the shifted-out head afterwards.
+    expect(first.state()).toBe('resolved');
+    for (const entry of [second, third, fourth]) {
+      expect(entry.state()).toBe('rejected');
+      expect(entry.error()?.message).toBe('gone mid-write');
+    }
+    expect(written).toEqual(['a', 'b']);
+    expect(queue.depth).toBe(0);
+    // Without the head guard the stale settle would subtract the frame's
+    // bytes again and drive `queuedBytes` negative.
+    expect(queue.queuedBytes).toBe(0);
+    expect(abandoned).toHaveLength(0);
+    expect(overflows).toHaveLength(0);
+  });
+
+  test('expires a frame a full buffer holds forever', async () => {
+    const { queue, abandoned } = timeoutHarness([-1], 40);
+
+    const held = tracked(queue.send('a'));
+    await delay(120);
+
+    expect(held.state()).toBe('rejected');
+    expect(held.error()?.message).toMatch(/send timed out after 40ms/);
+    expect(abandoned).toHaveLength(1);
+    expect(queue.depth).toBe(0);
+
+    // The transport closes the connection on abandon, so later sends fail too.
+    const later = tracked(queue.send('b'));
+    await settle();
+    expect(later.state()).toBe('rejected');
+    expect(later.error()?.message).toMatch(/closed after a send timeout/);
+  });
+
+  test('expires the head and fails the frames queued behind it', async () => {
+    const { queue, written, abandoned } = timeoutHarness([-1], 40);
+
+    const head = tracked(queue.send('a'));
+    const behind = tracked(queue.send('b'));
+    await settle();
+    expect(queue.depth).toBe(2);
+
+    await delay(120);
+
+    expect(head.state()).toBe('rejected');
+    expect(head.error()?.message).toMatch(/send timed out after 40ms/);
+    expect(behind.state()).toBe('rejected');
+    expect(behind.error()?.message).toMatch(/closed after a send timeout/);
+    expect(abandoned).toHaveLength(1);
+    expect(queue.depth).toBe(0);
+    expect(written).toEqual(['a']);
+  });
+
+  test('holds an unlimited send pending without expiring it', async () => {
+    const { sink, abandoned } = fakeSink([-1]);
+    const queue = new SendQueue('c1', Number.POSITIVE_INFINITY, limits(), sink);
+
+    const held = tracked(queue.send('a'));
+    await delay(120);
+
+    expect(held.state()).toBe('pending');
+    expect(abandoned).toHaveLength(0);
+    expect(queue.depth).toBe(1);
+
+    queue.drain();
+    await settle();
+    expect(held.state()).toBe('resolved');
+  });
+
+  test('caps an over-long send bound at the timer ceiling when arming', () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const delays: number[] = [];
+    globalThis.setTimeout = ((handler: () => void, ms?: number) => {
+      delays.push(ms ?? 0);
+      return realSetTimeout(handler, ms);
+    }) as unknown as typeof globalThis.setTimeout;
+    try {
+      // The bound itself is legal input (`assertSendTimeout` accepts any
+      // positive finite number), but a delay past 2^31-1 must never reach the
+      // runtime: Bun clamps it to ~1ms and the early-fire re-arm would spin
+      // until the real deadline.
+      const { sink } = fakeSink([-1]);
+      const queue = new SendQueue('c1', 2 ** 31, limits(), sink);
+      const held = tracked(queue.send('a'));
+
+      expect(delays).toHaveLength(1);
+      expect(delays[0]).toBeLessThanOrEqual(2 ** 31 - 1);
+
+      const { sink: unlimitedSink } = fakeSink([-1]);
+      const unlimited = new SendQueue(
+        'c2',
+        Number.POSITIVE_INFINITY,
+        limits(),
+        unlimitedSink,
+      );
+      const unbounded = tracked(unlimited.send('a'));
+
+      expect(unbounded.state()).toBe('pending');
+      // An unlimited bound still arms nothing.
+      expect(delays).toHaveLength(1);
+      expect(held.state()).toBe('pending');
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+  });
+
+  test('resolves a frame drained before its deadline and still expires the next blocked one', async () => {
+    const { queue, abandoned } = timeoutHarness([-1, -1], 80);
+
+    const first = tracked(queue.send('a'));
+    const second = tracked(queue.send('b'));
+    await delay(30);
+    queue.drain();
+    await settle();
+
+    // Settled well inside its bound: no expiry may fire for it.
+    expect(first.state()).toBe('resolved');
+    expect(second.state()).toBe('pending');
+    expect(abandoned).toHaveLength(0);
+
+    await delay(150);
+
+    expect(second.state()).toBe('rejected');
+    expect(second.error()?.message).toMatch(/send timed out after 80ms/);
+    expect(abandoned).toHaveLength(1);
+    expect(queue.depth).toBe(0);
+  });
+
+  test('abandons each head at its own deadline when the sink only records', async () => {
+    const { sink, written, abandoned } = fakeSink([-1]);
+    const queue = new SendQueue('c1', 40, limits(), sink);
+
+    const first = tracked(queue.send('a'));
+    await delay(20);
+    const second = tracked(queue.send('b'));
+    await delay(60);
+
+    // The sink records the abandon without failing the queue, so the second
+    // frame must reach its own deadline and be abandoned on its own: the
+    // re-armed timer has to survive the first drop.
+    expect(first.state()).toBe('rejected');
+    expect(first.error()?.message).toMatch(/send timed out after 40ms/);
+    expect(second.state()).toBe('rejected');
+    expect(second.error()?.message).toMatch(/send timed out after 40ms/);
+    expect(abandoned).toHaveLength(2);
+    expect(written).toEqual(['a']);
+    expect(queue.depth).toBe(0);
+    expect(queue.queuedBytes).toBe(0);
+
+    // A record-only sink leaves the queue open: a fresh send still settles.
+    await queue.send('next');
+    expect(written).toEqual(['a', 'next']);
   });
 });
