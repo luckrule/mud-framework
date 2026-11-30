@@ -187,7 +187,7 @@ Handler 可以为一个请求声明要发送的事件（ADR-0008）。`ctx.emit(
 
 写出调度与有界缓冲：
 
-- 连接层持有的每一处事件缓冲（每 Connection 的事件队列、每 Session 的待投递队列）MUST 有界：已接收、尚未写出的事件帧数与字节数都不得越过上限，上限由连接层选项 `maxQueuedEvents` 与 `maxQueuedEventBytes` 定义，默认值见选项定义。字节数按事件帧经当前 `Codec` 编码后在 wire 上的字节数计，不按字符数计。上限是每个队列实例的上界，不是每 Connection 汇总的上界，也不是进程总量的上界：各队列的上界互不推导，全部缓冲合起来能占多少内存取决于同时积压的队列数，由部署方按 §6.1 的连接数上限与这两个选项自行约束。达到任一上限时 MUST 以 close code `1013`（Try Again Later）断开该缓冲当前的持有连接（Session 待投递队列为当时的 holder）并记录（`EVENT_BACKLOG_DISCONNECTED`，字段见 §7.1），MUST NOT 静默处理，MUST NOT 因此改变请求终态或让请求失败。Session 待投递队列没有 holder 时无从断开，该事件按「目标缺失」丢弃并记录（§7.1）。断开是框架主动关闭，不是客户端离开：该连接上已开始的请求 MUST 继续结算、不取消执行（§3.6 的取消策略只覆盖客户端或传输发起的关闭），其结果写不出去时记 `TRANSPORT_SEND_FAILED`，受同一个写出上界约束（§5.4）；尚未开始写出的队列内事件帧与尚未开始的请求 MUST 不再写出或执行。断开在决策时刻生效，不等传输回报关闭：排队中的请求与事件帧据此判定，否则传输的关闭事件晚于写者的下一轮调度时，会有一个请求在已决定断开的连接上开始执行。理由：队列满说明客户端持续读不动，静默丢事件会让玩家在已经失真的世界里继续玩；断开至少让他知道并重连恢复。
+- 连接层持有的每一处事件缓冲（每 Connection 的事件队列、每 Session 的待投递队列）MUST 有界：已接收、尚未写出的事件帧数与字节数都不得越过上限，上限由连接层选项 `maxQueuedEvents` 与 `maxQueuedEventBytes` 定义，默认值见选项定义。字节数按事件帧经当前 `Codec` 编码后在 wire 上的字节数计，不按字符数计。上限是每个队列实例的上界，不是每 Connection 汇总的上界，也不是进程总量的上界：各队列的上界互不推导，全部缓冲合起来能占多少内存取决于同时积压的队列数，由部署方按 §6.1 的连接数上限与这两个选项自行约束。达到任一上限时 MUST 以 `event-backlog` 语义原因请求传输断开该缓冲当前的持有连接（Session 待投递队列为当时的 holder）并记录（`EVENT_BACKLOG_DISCONNECTED`，字段见 §7.1），MUST NOT 静默处理，MUST NOT 因此改变请求终态或让请求失败。具体关闭编码由传输决定；默认 `connector-ws` 将该原因映射为 WebSocket `1013`（Try Again Later），这是该传输的实现选择。Session 待投递队列没有 holder 时无从断开，该事件按「目标缺失」丢弃并记录（§7.1）。断开是框架主动关闭，不是客户端离开：该连接上已开始的请求 MUST 继续结算、不取消执行（§3.6 的取消策略只覆盖客户端或传输发起的关闭），其结果写不出去时记 `TRANSPORT_SEND_FAILED`，受同一个写出上界约束（§5.4）；尚未开始写出的队列内事件帧与尚未开始的请求 MUST 不再写出或执行。断开在决策时刻生效，不等传输回报关闭：排队中的请求与事件帧据此判定，否则传输的关闭事件晚于写者的下一轮调度时，会有一个请求在已决定断开的连接上开始执行。理由：队列满说明客户端持续读不动，静默丢事件会让玩家在已经失真的世界里继续玩；断开至少让他知道并重连恢复。
 - 每个 Connection 的写出由该连接内的单一调度器串行执行；不同 Connection 之间仍并发写出，不共享调度器。请求工作指从输入准入到结果写出的整段（读输入 → 准入 gate → 执行 → 写结果），是一个调度单元，不是仅写结果帧；MUST NOT 把请求执行留在原链、只把结果帧交给新队列，那会产生两个写者，违背单写者前提。请求工作 MUST 优先于事件：队列中有就绪的请求工作时，先处理该请求工作；事件的放行间隔由实现决定，但 MUST 保证事件的等待被有界数量的请求工作限制。结果帧 MAY 越过尚未写出的事件帧，事件帧之间仍保持发射序（范围见本节“投递语义”）。准入拒绝与关闭拒绝的响应帧不经过该调度器：它们不是请求工作，也不承载事件（§5.4 允许这类帧越过已接受输入）。
 - 请求优先 MUST NOT 使事件无限期饥饿：事件的等待 MUST 被有界数量的请求工作限制。放行间隔是实现常量，不构成契约；请求优先只决定两者同时就绪时的顺序，公平规则只承诺有界等待，不承诺固定的请求与事件比例。
 - 残余边界：已经交给传输的那一帧事件无法被后续结果抢占；慢客户端上正在写的事件帧会让下一个结果多等一帧的写出时间。这是单写者的固有代价，不是保证。
@@ -262,9 +262,11 @@ Extension 对存储能力的依赖 MUST 显式声明。启动时若后端能力�
 
 Transport 只负责四件事：接受连接、交付入站数据、写出发站数据、关闭。MUST NOT 承担：Session 路由、输入缓冲、重放、访问检查。理由：这些职责依赖 Session 与 Request 语义，属于框架契约；下沉到传输会让每个传输实现各自重写一遍，且无法保证跨传输一致。
 
-Transport MUST 对每个连接的发站缓冲设上限。缓冲耗尽时 MUST 显式失败并终止该连接，不得让未写出的数据无界积压，也不得静默丢弃。单条发送的超时只约束“已接受的帧迟迟写不出去”，MUST NOT 用它代替容量上限：慢客户端可以在超时前持续制造积压。传输实现 MAY 在出站缓冲耗尽时以 close code `1013`（Try Again Later）关闭该连接；这与 §6.1 的准入拒绝使用同一码值，但触发条件不同（已准入连接的服务不可用，而非准入拒绝），传输实现可以映射为本协议的等价语义。
+Transport MUST 对每个连接的发站缓冲设上限。缓冲耗尽时 MUST 显式失败并终止该连接，不得让未写出的数据无界积压，也不得静默丢弃。单条发送的超时只约束“已接受的帧迟迟写不出去”，MUST NOT 用它代替容量上限：慢客户端可以在超时前持续制造积压。出站缓冲耗尽时的关闭编码由传输实现决定；WebSocket 传输 MAY 选择 `1013`（Try Again Later），但该数字不属于 core 的关闭契约。
 
 Transport MAY 暴露自己的单帧发送上界（`Transport.sendTimeoutMs`）。暴露时框架用它给所有下行帧的写出设界——事件帧与响应帧一样——保证同一 Session 的串行位不会早于传输自身失败而释放（§3.8），也让一个不读的客户端无法永久占住连接的单写者。框架的界在该值上加一段固定余量派生（§3.8），在 Bun `setTimeout` 可接受的最大延时（2^31−1 ms）以下严格宽于传输的界，从而让传输自己的超时判定成为可观测的那个；触顶时以封顶值为准。该字段可选，未暴露或值不可用（例如 `Infinity`）时框架按自己的配置与默认值处理。
+
+`TransportConnection.close(reason: TransportCloseReason): Promise<void>` 接收框架定义的语义原因：`'connection-limit'` 表示准入超限，`'event-backlog'` 表示事件缓冲溢出。core 只表达关闭原因，不表达协议编码；具体传输负责把原因映射为自己的关闭动作。`onDisconnect(connection, reason)` 的 `reason: string` 仍表示传输观测到的断开描述，两者不得合并。
 
 `TransportConnection.id` 在连接层实例的生命周期内 MUST 唯一：连接断开后，同一 id MUST NOT 被新连接复用。连接层以该 id 维护活跃连接、Session 路由、请求入口查找与事件投递；复用会让迟到入站消息落到替换连接，或让本应发给旧连接的事件误投到替换连接。需要重连语义时，传输 MUST 铸造新 id（默认 WS 传输的 UUID 满足此约束）。连接层按连接对象身份忽略迟到的旧断线事件，但按 id 投递的事件无法区分新旧，因此唯一性由传输保证。
 
@@ -304,7 +306,7 @@ TLS 是传输/部署边界，不是认证机制，也不属于 core 的职责：
 
 分离的理由不是架构美观，而是崩溃恢复：业务进程崩溃后可以重启并重放，连接层保住玩家不断线。Session 的业务状态归业务进程，连接层只保存路由信息与未确认输入；连接层重启会断开连接，但不会丢失已提交的业务状态。
 
-连接层对同时活跃的连接数设准入上限（见 `ConnectionLayerOptions.maxConnections`）。达到上限时，新连接 MUST 被关闭且不进入请求处理；关闭时传给传输的关闭码 MUST 为 `1013`（Try Again Later），非 WebSocket 传输可以忽略该值。连接断开后空出的名额 MUST 可供后续连接使用。该上限只约束准入，不是业务 Session 的生命周期限制。理由：绑定在 Handler 成功后才声明，连接层无法在执行前预检 Session 容量；活跃连接数是唯一能在副作用前拒绝的位置，而路由表大小不会超过连接数。
+连接层对同时活跃的连接数设准入上限（见 `ConnectionLayerOptions.maxConnections`）。达到上限时，新连接 MUST 被关闭且不进入请求处理；连接层 MUST 以 `connection-limit` 语义原因请求传输关闭，具体关闭编码由传输决定。默认 `connector-ws` 将该原因映射为 WebSocket `1013`（Try Again Later），这是该传输的实现选择，非 WebSocket 传输可以采用自己的等价关闭动作。连接断开后空出的名额 MUST 可供后续连接使用。该上限只约束准入，不是业务 Session 的生命周期限制。理由：绑定在 Handler 成功后才声明，连接层无法在执行前预检 Session 容量；活跃连接数是唯一能在副作用前拒绝的位置，而路由表大小不会超过连接数。
 
 ### 6.2 启动顺序
 
@@ -390,7 +392,7 @@ Server 事件的诊断日志（ADR-0008）分逐事件与批量两类。逐事�
 
 `EVENT_LISTENER_FAILED` 的“事件监听者”指通过公开 API `RequestExecutor.onEvent` 注册的 sink：注册返回退订函数；一次事件按注册顺序同步调用所有 sink；单个 sink 抛错只记 `EVENT_LISTENER_FAILED`，不影响其他 sink，也不改变任何请求的终态；执行器关闭后注册为 no-op；没有可用 sink 时事件丢弃并记 `EVENT_DROPPED`。`ConnectionLayer` 在启动时注册一个 sink，`onEvent` 保持为公开 API。
 
-事件缓冲达到任一处上界时为 `EVENT_BACKLOG_DISCONNECTED`（`reason: 'event buffer reached its bound'`）：字段含 `connectionId`（被断开的 Connection）、`buffer`（`'connection'` 或 `'session'`，指明哪一处缓冲溢出）、`closeCode`（传给传输的关闭码 `1013`）、`eventId` 与 `event`（触发断开的那条事件，用于回答「哪条事件压垮了队列」）、`queuedEvents`、`queuedEventBytes`、`maxQueuedEvents`、`maxQueuedEventBytes`（溢出时的观测值）；`sessionId` 在缓冲归属一个 Session 时带上：Session 待投递队列溢出必带（溢出队列属于该 Session），Session 目标投递引发的 Connection 队列溢出也带（标识被投递的 Session，与 `connectionId` 一起给出「哪个 Session 的投递压垮了哪条连接」）。connection 目标投递不带，因为那条事件本就没有 Session。这条日志每个被断开的 Connection 一行，不聚合：一次溢出只断开一次，不构成慢读者那种逐事件流。
+事件缓冲达到任一处上界时为 `EVENT_BACKLOG_DISCONNECTED`（`reason: 'event buffer reached its bound'`）：字段含 `connectionId`（被断开的 Connection）、`buffer`（`'connection'` 或 `'session'`，指明哪一处缓冲溢出）、`closeReason: 'event-backlog'`（框架请求传输关闭的语义原因；具体关闭编码不记录在 core 日志中）、`eventId` 与 `event`（触发断开的那条事件，用于回答「哪条事件压垮了队列」）、`queuedEvents`、`queuedEventBytes`、`maxQueuedEvents`、`maxQueuedEventBytes`（溢出时的观测值）；`sessionId` 在缓冲归属一个 Session 时带上：Session 待投递队列溢出必带（溢出队列属于该 Session），Session 目标投递引发的 Connection 队列溢出也带（标识被投递的 Session，与 `connectionId` 一起给出「哪个 Session 的投递压垮了哪条连接」）。connection 目标投递不带，因为那条事件本就没有 Session。这条日志每个被断开的 Connection 一行，不聚合：一次溢出只断开一次，不构成慢读者那种逐事件流。
 
 Portal 侧的 `EVENT_DROPPED` 按（`reason`，`targetKind`，目标 id）聚合，同名 Connection 与 Session 属于不同组合。同一批的后续丢弃合并进下一行，不是每条丢弃一行。理由：慢读者使每条新事件都成为一次丢弃，逐条记录会把诊断通道变成第二条无界流——正是事件上界要卸掉的压力；注入同步写文件的 logger 时还会直接阻塞事件循环。聚合保证：该组合的首条丢弃立即记录，之后按对数增长记录，距上次输出日志（`loggedAt`）达到 `QUIET_RESET_MS` 后的首条丢弃也立即记录；期间未输出的丢弃不重置该间隔，低速率目标不会因累计值变大而长期没有日志。算法见 ADR-0008。
 
@@ -453,7 +455,7 @@ Portal 侧的 `EVENT_DROPPED` 按（`reason`，`targetKind`，目标 id）聚合
 - 改动承诺（P1–P5）或 INVARIANTS：属于重大变更，MUST 说明改了什么、为什么原承诺不再成立、受影响的代码与迁移方式。
 - 改动边界或术语：MUST 同步修改代码标识符、类型定义与两份文档，不留同义词。
 - 改动存储能力：发布前能力名可删除或改名，按破坏性变更处理；发布后只增不删。
-- 改动 `Transport` 接口签名按重大变更处理，MUST 同步升级所有传输实现。
+- 改动 `Transport` 接口签名按重大变更处理，MUST 同步升级所有传输实现。`TransportConnection.close` 使用 `TransportCloseReason` 时，core 只传递 `'connection-limit'` 或 `'event-backlog'`；各传输实现必须自行决定对应的协议关闭动作，不能把 WebSocket 数值码重新引入 core。
 - 纯补充说明：可直接改，不构成契约变更。
 
 ### 8.3 文档不写什么

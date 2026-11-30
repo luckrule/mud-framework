@@ -1,5 +1,6 @@
 import type {
   Transport,
+  TransportCloseReason,
   TransportConnection,
   TransportHandlers,
 } from '../transport/types.ts';
@@ -28,8 +29,7 @@ interface HoldState {
 }
 
 interface CloseRecord {
-  readonly code: number | undefined;
-  readonly reason: string;
+  readonly reason: TransportCloseReason;
 }
 
 type Status = 'idle' | 'started' | 'stopped';
@@ -241,7 +241,7 @@ export class FakeTransport implements Transport {
           hold.entered();
           return hold.gate;
         },
-        close: (code?: number, reason?: string): Promise<void> => {
+        close: (reason: TransportCloseReason): Promise<void> => {
           if (this.status !== 'started') {
             return Promise.reject(statusError(this.status));
           }
@@ -249,20 +249,20 @@ export class FakeTransport implements Transport {
           if (current === undefined || !current.open) {
             return Promise.reject(new Error(`connection "${id}" is not open`));
           }
-          const closeReason = reason ?? describeClose(code);
+          const reportReason = describeClose(reason);
           if (current.closeFailure !== undefined) {
             return Promise.reject(current.closeFailure);
           }
-          this.closes.set(id, { code, reason: closeReason });
+          this.closes.set(id, { reason });
           if (current.deferReport === true) {
             // The socket is gone the moment close returns — later writes fail —
             // but the disconnect report arrives later. That split is the window
             // this hook exists to expose.
             current.open = false;
-            current.pendingReport = closeReason;
+            current.pendingReport = reportReason;
             return Promise.resolve();
           }
-          return this.disconnect(id, closeReason);
+          return this.disconnect(id, reportReason);
         },
       },
     };
@@ -317,6 +317,6 @@ function statusError(status: Status): Error {
   );
 }
 
-function describeClose(code: number | undefined): string {
-  return code === undefined ? 'closed' : `closed with code ${code}`;
+function describeClose(reason: TransportCloseReason): string {
+  return `framework requested close: ${reason}`;
 }

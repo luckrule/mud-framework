@@ -123,8 +123,9 @@ export interface ConnectionLayerOptions {
   /**
    * Connections this layer admits at once (SPEC 6.1). Defaults to
    * `DEFAULT_MAX_CONNECTIONS`. This is an admission cap, not a business
-   * Session lifetime limit: a connection beyond it is closed (code `1013`)
-   * before any request on it is read. Must be a positive integer.
+   * Session lifetime limit: a connection beyond it is closed with the
+   * `connection-limit` reason before any request on it is read. Must be a
+   * positive integer.
    */
   maxConnections?: number;
   /**

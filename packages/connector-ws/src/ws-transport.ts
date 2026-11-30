@@ -6,11 +6,13 @@ import type {
   LogFields,
   Logger,
   Transport,
+  TransportCloseReason,
   TransportConnection,
   TransportHandlers,
 } from 'mud-framework-core';
 
 import {
+  FRAMEWORK_CLOSE_CODES,
   HANDLER_FAILED_CLOSE_CODE,
   SEND_BACKLOG_CLOSE_CODE,
   TRANSPORT_STOPPED_CLOSE_CODE,
@@ -454,17 +456,24 @@ export class WsTransport implements Transport {
         // already measured above, so the queue must not measure it again.
         await queue.send(payload, bytes);
       },
-      close: async (code, reason) => {
+      close: async (reason: TransportCloseReason) => {
         if (this.status !== 'started') {
           throw statusError(this.status);
         }
+        if (
+          typeof reason !== 'string' ||
+          !Object.hasOwn(FRAMEWORK_CLOSE_CODES, reason)
+        ) {
+          throw new Error(`unknown transport close reason: ${reason}`);
+        }
+        const closeCode = FRAMEWORK_CLOSE_CODES[reason];
         const state = this.connections.get(id);
         if (state === undefined || !state.open || state.ws === undefined) {
           throw new Error(`connection "${id}" is not open`);
         }
         state.open = false;
         state.queue.fail(new Error(`connection "${id}" closed`));
-        state.ws.close(code, reason);
+        state.ws.close(closeCode, reason);
       },
     };
   }

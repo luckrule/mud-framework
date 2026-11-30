@@ -135,6 +135,8 @@ Server → Portal 使用独立消息：
 
 ### 新决策
 
+> 历史记录：本节保留“事件缓冲溢出改为断开”的决策；其中的 WebSocket 数值编码已由文末“传输关闭编码修订”取代。
+
 缓冲达到任一上界时以 close code `1013`（Try Again Later）断开该缓冲当前的持有连接（Session 待投递队列为当时的 holder）并记录（`EVENT_BACKLOG_DISCONNECTED`）。Connection 事件队列即该 Connection；Session 待投递队列没有 holder 时按目标缺失丢弃并记录。断开时立即 close，不等排队的事件写出去——队列满正是因为客户端读不动，等待就是等那个造成溢出的事件再次发生。
 
 断开是框架主动关闭，不是客户端离开，因此不套用 §3.6 的取消策略：该连接上已开始的请求继续结算、不取消执行，结果写不出去时记 `TRANSPORT_SEND_FAILED`；尚未开始的请求与尚未写出的队列内事件帧不再执行或写出。健康快照以 `eventBacklog.backlogDisconnects` 明确报告「因积压被断开的连接数」，不保留旧探针字段别名；每个连接只计一次，关闭时的批量事件丢弃不计入。
@@ -144,6 +146,12 @@ Server → Portal 使用独立消息：
 原决策低估了静默丢弃的代价：队列满说明客户端持续读不动，而事件承载的是世界状态的变化。丢事件后玩家仍在原连接上继续操作，看到的却是一个已经失真的世界——比断开更难发现，也更难解释。断开至少让客户端知道发生了什么，并通过重连从权威状态恢复。这与传输层对出站缓冲耗尽的处理（SPEC 5.2，同样以 `1013` 终止连接）一致：容量不足是连接级问题，不该退化成逐条消息的静默丢失。
 
 代价是可用性：一个慢客户端现在会失去整条连接，而不只是丢几条通知。接受这个代价，因为失去通知的连接对 MUD 客户端已无正确性可言，而重连是客户端本来就要支持的路径。
+
+### 传输关闭编码修订
+
+这是对关闭编码承诺的破坏性修订，不是实现修错：“溢出时断开”仍然有效，但“必须传递 `1013`”不再成立。`1013` 是 WebSocket 专有编码，TCP/Telnet 没有等价数值字段；core 强制该值会把可替换传输边界绑定到 WebSocket。因此 `ConnectionLayer` 只以 `event-backlog` 或 `connection-limit` 语义原因请求 `TransportConnection.close`，具体传输选择协议动作。默认 `connector-ws` 把两者都映射为 `1013`；上文的数值记录保留为已被本段取代的历史决定。选择在原 ADR 追加修订而非新建 ADR，是因为变化只涉及既有关闭策略的协议归属，上界、调度、断开时点与请求终态都不变。
+
+受影响的契约是 `TransportConnection.close`、core 的两条关闭调用路径及关闭日志。迁移时，传输实现把 `close(code?: number, reason?: string)` 改为 `close(reason: TransportCloseReason): Promise<void>`，由自己的映射决定关闭编码；调用方分别传入 `connection-limit` 与 `event-backlog`，不保留旧签名或常量兼容层。日志消费方把 `EVENT_BACKLOG_DISCONNECTED.closeCode` 改为 `closeReason: 'event-backlog'`。`onDisconnect(connection, reason: string)` 仍是传输观测到的字符串描述，不与框架请求原因合并。当前没有外部消费方，接受同步升级 core、`connector-ws`、fake transport 与测试，不提供过渡适配。
 
 ### 被否决的方案
 
