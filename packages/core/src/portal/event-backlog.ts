@@ -14,11 +14,9 @@ export interface EventBacklogSnapshot {
   readonly bytes: number;
   /**
    * Connections closed because a buffer reached its bound (SPEC 3.8), since the
-   * layer started; shutdown discards do not count. The field name is kept for
-   * the probe contract, but the meaning is a disconnect count, not an event
-   * count: an overflow no longer drops the event and keeps the connection.
+   * layer started; shutdown discards and other event drops do not count.
    */
-  readonly dropped: number;
+  readonly backlogDisconnects: number;
 }
 
 export interface EventBacklogOptions {
@@ -99,7 +97,7 @@ export class EventBacklog {
 
   /**
    * Records one connection closed because a buffer reached its bound (SPEC
-   * 3.8). The snapshot's `dropped` reports this count.
+   * 3.8). The snapshot's `backlogDisconnects` reports this count.
    */
   recordBacklogDisconnect(): void {
     this.backlogDisconnects += 1;
@@ -110,7 +108,7 @@ export class EventBacklog {
       connections: this.buffers.size,
       frames: this.frameTotal,
       bytes: this.byteTotal,
-      dropped: this.backlogDisconnects,
+      backlogDisconnects: this.backlogDisconnects,
     };
   }
 

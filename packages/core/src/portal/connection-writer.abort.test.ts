@@ -130,7 +130,7 @@ describe('ConnectionWriter abort dispatch', () => {
         connections: 0,
         frames: 0,
         bytes: 0,
-        dropped: 0,
+        backlogDisconnects: 0,
       });
     } finally {
       release.resolve();
@@ -165,7 +165,7 @@ describe('ConnectionWriter abort dispatch', () => {
       connections: 0,
       frames: 0,
       bytes: 0,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
   });
 
@@ -183,7 +183,7 @@ describe('ConnectionWriter abort dispatch', () => {
       connections: 0,
       frames: 0,
       bytes: 0,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
   });
 
@@ -254,7 +254,7 @@ describe('ConnectionWriter abort dispatch', () => {
       connections: 0,
       frames: 0,
       bytes: 0,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
   });
 });

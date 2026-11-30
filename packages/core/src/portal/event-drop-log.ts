@@ -1,7 +1,8 @@
 import type { LogFields, Logger } from '../logging/types.ts';
+import type { ServerEventTarget } from '../shared/events.ts';
 
 /**
- * A bucket silent for this long reports its next drop at once. Without it a
+ * After this much log silence, the next drop is reported at once. Without it a
  * low-rate stream — a room broadcasting to players who are offline — would stay
  * quiet as its cumulative count grows, because the doubling rule only asks for
  * rarer lines the longer it runs.
@@ -9,7 +10,7 @@ import type { LogFields, Logger } from '../logging/types.ts';
 const QUIET_RESET_MS = 60_000;
 
 /**
- * Buckets held at once. One bucket per (reason, target) is what keeps a line's
+ * Buckets held at once. One bucket per (reason, target kind, id) keeps a line's
  * `connectionId`/`sessionId` truthful (SPEC 7.1), so the table is bounded by
  * distinct targets rather than by drop count — and `emitToSession` accepts any
  * id, so it needs a cap of its own. 4096 covers a room-sized fan-out with room
@@ -36,12 +37,12 @@ interface DropBucket {
   logged: number;
   loggedAt: number;
   first: LogFields;
-  /** Last drop seen, which the quiet reset reads before writing the next line. */
+  /** Last drop seen, used for eviction order; quiet reset uses `loggedAt`. */
   seenAt: number;
 }
 
 /**
- * Aggregates repeated `EVENT_DROPPED` lines per reason and target (SPEC 7.1).
+ * Aggregates `EVENT_DROPPED` per reason, target kind and id (SPEC 7.1).
  *
  * A missing target or a closed connection can recur at emission rate when a
  * room keeps broadcasting to Sessions nobody holds, so one line per drop turns
@@ -68,8 +69,8 @@ export class EventDropLog {
   private readonly logger: Logger;
   private readonly now: () => number;
   /**
-   * Keyed by reason and target. The order is the eviction order: a hit moves
-   * its bucket to the tail, so the head is the least recently used.
+   * Keyed by reason, target kind and id. Each hit moves its bucket to the tail,
+   * so the head is the least recently used.
    */
   private readonly buckets = new Map<string, DropBucket>();
 
@@ -80,20 +81,25 @@ export class EventDropLog {
 
   /**
    * Records one drop and writes a line when this bucket's batch is due.
-   * `fields` describes this drop; `reason` and `target` key the bucket, so a
-   * flood from one target is never reported as another's.
+   * The key includes the target kind: Connection and Session ids live in
+   * separate namespaces, even when their text is identical.
    */
-  record(fields: LogFields, reason: string, target: string): void {
+  record(
+    fields: LogFields,
+    reason: string,
+    targetKind: ServerEventTarget['kind'],
+    targetId: string,
+  ): void {
     const now = this.now();
-    const bucket = this.bucketFor(bucketKey(reason, target), now);
+    const bucket = this.bucketFor(bucketKey(reason, targetKind, targetId), now);
     if (bucket.dropped === bucket.logged) {
       bucket.first = fields;
     }
     bucket.dropped += 1;
     bucket.seenAt = now;
     const quiet = now - bucket.loggedAt >= QUIET_RESET_MS;
-    // First line, then each doubling, then the first drop after a quiet
-    // interval. Everything else folds into the next line's `count`.
+    // First line, then each doubling, then the first drop after log silence.
+    // Unlogged drops do not restart that interval; they fold into `count`.
     if (bucket.logged > 0 && bucket.dropped < bucket.logged * 2 && !quiet) {
       return;
     }
@@ -140,7 +146,7 @@ export class EventDropLog {
   /**
    * Makes room for one new bucket by removing the head of `buckets`, which the
    * Map's order makes the least recently used entry. That is also the first
-   * quiet one: `seenAt` moves whenever the bucket does, so a bucket quiet for
+   * drop-idle one: `seenAt` moves with each hit, so a bucket with no drops for
    * `QUIET_RESET_MS` can only sit at the front. One removal is all the caller
    * needs, so this is O(1) — no scan of the table. The bucket is flushed before
    * it goes, so eviction loses no drop from the log.
@@ -156,7 +162,11 @@ export class EventDropLog {
   }
 }
 
-/** NUL cannot appear in either part, so the two cannot run together. */
-function bucketKey(reason: string, target: string): string {
-  return `${reason}\u0000${target}`;
+/** Framework reasons and kinds contain no NUL; the final id is unrestricted. */
+function bucketKey(
+  reason: string,
+  targetKind: ServerEventTarget['kind'],
+  targetId: string,
+): string {
+  return `${reason}\u0000${targetKind}\u0000${targetId}`;
 }

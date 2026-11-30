@@ -112,7 +112,7 @@ export function warnDropped(
   reason: string,
 ): void {
   // Per-drop lines turn a slow reader into a second unbounded stream; the log
-  // aggregates them per reason and target instead (SPEC 7.1). A line keeps the
+  // aggregates by reason, target kind and id (SPEC 7.1). A line keeps the
   // batch's first event for identification and adds `count`/`droppedTotal`.
   host.dropLog.record(
     {
@@ -123,11 +123,12 @@ export function warnDropped(
       reason,
     },
     reason,
+    target.targetKind,
     dropTargetId(target),
   );
 }
 
-/** The target's id, which is what the aggregation bucket is keyed by. */
+/** The address within the target kind's namespace. */
 function dropTargetId(target: DropTarget): string {
   return target.targetKind === 'connection'
     ? target.connectionId

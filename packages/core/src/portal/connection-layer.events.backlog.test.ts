@@ -155,7 +155,7 @@ describe('ConnectionLayer event backlog bounds', () => {
         maxQueuedEventBytes,
         closeCode: EVENT_BACKLOG_CLOSE_CODE,
       });
-      expect(h.layer.health().eventBacklog.dropped).toBe(1);
+      expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(1);
 
       // The frame already handed to the transport is left to its own outcome;
       // the queued one is never written, because the connection is gone.
@@ -210,7 +210,7 @@ describe('ConnectionLayer event backlog bounds', () => {
         maxQueuedEvents,
         maxQueuedEventBytes,
       });
-      expect(h.layer.health().eventBacklog.dropped).toBe(1);
+      expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(1);
 
       held.release();
       await tick();
@@ -235,7 +235,7 @@ describe('ConnectionLayer event backlog bounds', () => {
     expect(h.transport.closedWith('c1')).toBeUndefined();
     expect(disconnectLines(h.logs())).toEqual([]);
     expect(dropLines(h.logs()).map((line) => line.eventId)).toContain('e:1');
-    expect(h.layer.health().eventBacklog.dropped).toBe(0);
+    expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(0);
   });
 
   test('logs an overflowed Session event when no holder exists', async () => {
@@ -269,7 +269,7 @@ describe('ConnectionLayer event backlog bounds', () => {
       },
     ]);
     expect(h.transport.closedWith('c1')).toBeUndefined();
-    expect(h.layer.health().eventBacklog.dropped).toBe(0);
+    expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(0);
 
     held.release();
     await tick();
@@ -584,10 +584,10 @@ describe('ConnectionLayer event backlog bounds', () => {
       connectionId: 'c1',
       reason: 'socket already gone',
     });
-    expect(h.layer.health().eventBacklog.dropped).toBe(1);
+    expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(1);
   });
 
-  test('reports every event buffer and counts only backlog disconnects as dropped', async () => {
+  test('reports every event buffer and counts only backlog disconnects', async () => {
     const payload = { text: 'held' };
     const frameBytes = Buffer.byteLength(
       JSON.stringify({
@@ -610,7 +610,7 @@ describe('ConnectionLayer event backlog bounds', () => {
       connections: 0,
       frames: 0,
       bytes: 0,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
 
     const held = h.transport.holdSends('c1');
@@ -626,14 +626,14 @@ describe('ConnectionLayer event backlog bounds', () => {
       connections: 1,
       frames: 3,
       bytes: frameBytes * 3,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
 
-    // The Session queue is full, so its holder is closed: `dropped` counts
+    // The Session queue is full, so its holder is closed: the counter counts
     // connections closed for backlog, not events discarded.
     h.controlled.emit(sessionEvent('e:3', payload));
     await tick();
-    expect(h.layer.health().eventBacklog.dropped).toBe(1);
+    expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(1);
 
     // A target that is simply gone is not backpressure: it must not move the
     // counter a probe watches.
@@ -643,7 +643,7 @@ describe('ConnectionLayer event backlog bounds', () => {
       event: 'note',
       payload,
     });
-    expect(h.layer.health().eventBacklog.dropped).toBe(1);
+    expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(1);
 
     held.release();
     await tick();
@@ -653,7 +653,7 @@ describe('ConnectionLayer event backlog bounds', () => {
       connections: 0,
       frames: 0,
       bytes: 0,
-      dropped: 1,
+      backlogDisconnects: 1,
     });
   });
 
@@ -674,7 +674,7 @@ describe('ConnectionLayer event backlog bounds', () => {
     expect(h.layer.health().eventBacklog).toMatchObject({
       connections: 1,
       frames: 1,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
 
     held.release();
@@ -684,11 +684,11 @@ describe('ConnectionLayer event backlog bounds', () => {
       connections: 0,
       frames: 0,
       bytes: 0,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
   });
 
-  test('reports one discard summary at shutdown and keeps it out of dropped', async () => {
+  test('reports one discard summary at shutdown without counting backlog disconnects', async () => {
     const payload = { text: 'held' };
     const frameBytes = Buffer.byteLength(
       JSON.stringify({ kind: 'event', eventId: 'e:1', event: 'note', payload }),
@@ -722,7 +722,7 @@ describe('ConnectionLayer event backlog bounds', () => {
     });
     expect(dropLines(h.logs())).toEqual([]);
     // A rolling restart must not look like runtime backpressure to a probe.
-    expect(h.layer.health().eventBacklog.dropped).toBe(0);
+    expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(0);
 
     held.release();
     await tick();
@@ -731,7 +731,7 @@ describe('ConnectionLayer event backlog bounds', () => {
       connections: 0,
       frames: 0,
       bytes: 0,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
   });
 
@@ -760,7 +760,7 @@ describe('ConnectionLayer event backlog bounds', () => {
       h.logs().filter((line) => line.code === 'EVENT_BACKLOG_DISCARDED'),
     ).toEqual([]);
     // A disconnect drop is not backpressure either.
-    expect(h.layer.health().eventBacklog.dropped).toBe(0);
+    expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(0);
 
     held.release();
     await tick();
@@ -899,7 +899,7 @@ describe('ConnectionLayer event backlog bounds', () => {
       connectionId: 'c1',
     });
     // One connection closed, so the probe sees one, not the event count.
-    expect(h.layer.health().eventBacklog.dropped).toBe(1);
+    expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(1);
 
     // c2 never overflowed: it is untouched and still serves requests.
     expect(h.transport.closedWith('c2')).toBeUndefined();
@@ -968,7 +968,7 @@ describe('ConnectionLayer event backlog bounds', () => {
       connections: 0,
       frames: 0,
       bytes: 0,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
   });
 });

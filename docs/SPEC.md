@@ -368,7 +368,7 @@ TLS 是传输/部署边界，不是认证机制，也不属于 core 的职责：
 
 快照是建议性的，可能在返回后立即过期，MUST NOT 作为每个请求的准入 gate——请求仍受 §3.5 队列上限、§6.2 启动顺序与各自 deadline 约束。包内不提供传输层健康端点：如何把快照映射为 HTTP 探针由应用决定（见 INTEGRATION.md）。
 
-快照包含聚合字段 `eventBacklog: { connections, frames, bytes, dropped }`：`connections` 只统计事件队列非空的 Connection；Session 待投递队列在事件解析出 holder 之前不归属于任何 Connection，只体现在 `frames` 与 `bytes` 中。`frames` 与 `bytes` 是当前全部事件缓冲（每 Connection 的事件队列与每 Session 的待投递队列）的在途总量，含正在写出、尚未结算的那一帧；`dropped` 统计因事件缓冲达到上界而被断开的 Connection 数，是自本连接层启动以来的累计值（不是瞬时值），不含关闭时的批量丢弃——后者走 `EVENT_BACKLOG_DISCARDED` 汇总日志，不进入该计数。字段名 `dropped` 保留（探针契约），语义是断开数而不是事件数（§3.8）。理由：探针读 `dropped` 是为了判断运行期是否在持续出现积压断开（背压或滥用）；把关闭期的正常丢弃混进来，会让每次滚动重启都出现一次计数跳变，形成误报。快照不提供 per-connection 深度，单连接诊断走日志（§7.1）。
+快照包含聚合字段 `eventBacklog: { connections, frames, bytes, backlogDisconnects }`：`connections` 只统计事件队列非空的 Connection；Session 待投递队列在事件解析出 holder 之前不归属于任何 Connection，只体现在 `frames` 与 `bytes` 中。`frames` 与 `bytes` 是当前全部事件缓冲（每 Connection 的事件队列与每 Session 的待投递队列）的在途总量，含正在写出、尚未结算的那一帧；`backlogDisconnects` 统计因事件缓冲达到上界而被断开的 Connection 数，是自本连接层启动以来的累计值（不是瞬时值），每个 Connection 只计一次，不统计普通事件丢弃或关闭时的批量丢弃——后者走 `EVENT_BACKLOG_DISCARDED` 汇总日志。理由：探针读 `backlogDisconnects` 是为了判断运行期是否在持续出现积压断开（背压或滥用）；把关闭期的正常丢弃混进来，会让每次滚动重启都出现一次计数跳变，形成误报。快照不提供 per-connection 深度，单连接诊断走日志（§7.1）。
 
 ## 7. 可观测性
 
@@ -392,9 +392,9 @@ Server 事件的诊断日志（ADR-0008）分逐事件与批量两类。逐事�
 
 事件缓冲达到任一处上界时为 `EVENT_BACKLOG_DISCONNECTED`（`reason: 'event buffer reached its bound'`）：字段含 `connectionId`（被断开的 Connection）、`buffer`（`'connection'` 或 `'session'`，指明哪一处缓冲溢出）、`closeCode`（传给传输的关闭码 `1013`）、`eventId` 与 `event`（触发断开的那条事件，用于回答「哪条事件压垮了队列」）、`queuedEvents`、`queuedEventBytes`、`maxQueuedEvents`、`maxQueuedEventBytes`（溢出时的观测值）；`sessionId` 在缓冲归属一个 Session 时带上：Session 待投递队列溢出必带（溢出队列属于该 Session），Session 目标投递引发的 Connection 队列溢出也带（标识被投递的 Session，与 `connectionId` 一起给出「哪个 Session 的投递压垮了哪条连接」）。connection 目标投递不带，因为那条事件本就没有 Session。这条日志每个被断开的 Connection 一行，不聚合：一次溢出只断开一次，不构成慢读者那种逐事件流。
 
-Portal 侧的 `EVENT_DROPPED` 按（`reason`，目标 id）聚合，同一批的后续丢弃合并进下一行，不是每条丢弃一行。理由：慢读者使每条新事件都成为一次丢弃，逐条记录会把诊断通道变成第二条无界流——正是事件上界要卸掉的压力；注入同步写文件的 logger 时还会直接阻塞事件循环。聚合保证：该组合的首条丢弃立即记录，之后按对数增长记录，静默达到 `QUIET_RESET_MS` 后的首条也立即记录；低速率的目标不会因累计值变大而长期静默。算法见 ADR-0008。
+Portal 侧的 `EVENT_DROPPED` 按（`reason`，`targetKind`，目标 id）聚合，同名 Connection 与 Session 属于不同组合。同一批的后续丢弃合并进下一行，不是每条丢弃一行。理由：慢读者使每条新事件都成为一次丢弃，逐条记录会把诊断通道变成第二条无界流——正是事件上界要卸掉的压力；注入同步写文件的 logger 时还会直接阻塞事件循环。聚合保证：该组合的首条丢弃立即记录，之后按对数增长记录，距上次输出日志（`loggedAt`）达到 `QUIET_RESET_MS` 后的首条丢弃也立即记录；期间未输出的丢弃不重置该间隔，低速率目标不会因累计值变大而长期没有日志。算法见 ADR-0008。
 
-聚合行 MUST 保留 `code`、`reason`、目标字段（`connectionId` 或 `sessionId` 与 `targetKind`）以及 `count`（本行代表的丢弃条数）与 `droppedTotal`（该组合的累计丢弃数）。`eventId` 与 `event` 取本批首条丢弃的事件，用于回答「丢的是哪条」；聚合行不声称本批只有该事件，`count > 1` 即表示它是首条。`EVENT_BACKLOG_DISCONNECTED` 只描述断开本身：被断开连接上尚未写出的帧仍逐条记 `EVENT_DROPPED`，经本条聚合，所以一次溢出只产生一行断开日志，加有界数量的聚合丢弃行。这些丢弃的 `reason` 与客户端主动断开不同（`the connection was closed after an event backlog overflow` 对 `the target connection closed before the event was written`），运维据此区分「客户端走了」与「框架断开了它」。聚合只影响日志：`eventBacklog.dropped` 按断开计数（§6.6），探针读到的不是聚合值。聚合状态属于本连接层实例，重启即清零；同时活跃的（`reason`，目标 id）组合数有上界 `MAX_BUCKETS`。表满时先淘汰静默达到 `QUIET_RESET_MS` 的组合，仍满则淘汰最久未再丢弃的组合，被淘汰的组合先 flush 再删除；新组合与被淘汰组合的后续丢弃都从新桶重新计数，其首条立即记录，之后继续按对数增长。
+聚合行 MUST 保留 `code`、`reason`、目标字段（`connectionId` 或 `sessionId` 与 `targetKind`）以及 `count`（本行代表的丢弃条数）与 `droppedTotal`（该组合的累计丢弃数）。`eventId` 与 `event` 取本批首条丢弃的事件，用于回答「丢的是哪条」；聚合行不声称本批只有该事件，`count > 1` 即表示它是首条。`EVENT_BACKLOG_DISCONNECTED` 只描述断开本身：被断开连接上尚未写出的帧仍逐条记 `EVENT_DROPPED`，经本条聚合，所以一次溢出只产生一行断开日志，加有界数量的聚合丢弃行。这些丢弃的 `reason` 与客户端主动断开不同（`the connection was closed after an event backlog overflow` 对 `the target connection closed before the event was written`），运维据此区分「客户端走了」与「框架断开了它」。聚合只影响日志：`eventBacklog.backlogDisconnects` 按积压断开计数（§6.6），探针读到的不是聚合值。聚合状态属于本连接层实例，重启即清零；同时活跃的（`reason`，`targetKind`，目标 id）组合数有上界 `MAX_BUCKETS`。表满时按最近丢弃时间（`seenAt`）淘汰最久未再丢弃的组合；若有未再丢弃达到 `QUIET_RESET_MS` 的组合，它必先被淘汰。这是丢弃流的空闲时间，与按 `loggedAt` 判断的日志静默不同。被淘汰的组合先 flush 再删除；新组合与被淘汰组合的后续丢弃都从新桶重新计数，其首条立即记录，之后继续按对数增长。
 
 关闭时丢弃未写出事件的汇总日志为 `EVENT_BACKLOG_DISCARDED`，`reason` 取 `'shutdown'`，字段含 `count`、`connections`、`frames`、`bytes`（§3.8）。
 

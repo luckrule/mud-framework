@@ -696,7 +696,7 @@ describe('ConnectionLayer shutdown drops requests that never started (SPEC 3.8, 
       connections: 0,
       frames: 0,
       bytes: 0,
-      dropped: 0,
+      backlogDisconnects: 0,
     });
   });
 
