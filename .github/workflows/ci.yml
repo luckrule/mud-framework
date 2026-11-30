@@ -17,6 +17,20 @@ jobs:
     name: format / lint / typecheck / test
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: mud_ci_test
+          POSTGRES_PASSWORD: ci_only_not_a_secret
+          POSTGRES_DB: mud_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U mud_ci_test -d mud_ci_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -30,4 +44,6 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Run gates
+        env:
+          MUD_TEST_POSTGRES_URL: postgresql://mud_ci_test:ci_only_not_a_secret@127.0.0.1:5432/mud_ci_test
         run: scripts/ci.sh --skip-install
