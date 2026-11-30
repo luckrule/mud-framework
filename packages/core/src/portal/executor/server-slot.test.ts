@@ -24,6 +24,7 @@ function fakeServer(overrides: Partial<ServerState> = {}): ServerState {
     kill: () => {},
     exitPromise: Promise.resolve(EXITED),
     lastExit: () => undefined,
+    handshakePhase: 'awaiting-prepared',
     ready: false,
     closed: false,
     exited: false,

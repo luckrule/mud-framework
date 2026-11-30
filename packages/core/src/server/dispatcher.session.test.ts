@@ -118,6 +118,27 @@ describe('Dispatcher.session', () => {
     expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
   });
 
+  test('rejects a non-string session id before committing the bind', async () => {
+    const backend = new MemoryStorageBackend();
+    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
+    dispatcher.register(
+      'login',
+      async (ctx) => {
+        const loose = ctx as unknown as {
+          bindSession(sessionId: unknown): void;
+        };
+        loose.bindSession(42);
+        return 'welcome';
+      },
+      LOGIN,
+    );
+
+    const error = await rejectionOf(dispatcher.dispatch('login', null));
+
+    expect(error.message).toMatch(/non-empty session id/);
+    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+  });
+
   test.each(['bind', 'unbind'] as const)(
     'rejects a %s when the handler did not declare mayChangeSession',
     async (change) => {

@@ -19,6 +19,7 @@ export interface ServerState {
    * failure path that kills the process it was waiting on.
    */
   readonly stderrTail?: () => readonly string[] | undefined;
+  handshakePhase: 'awaiting-prepared' | 'prepared' | 'awaiting-ready' | 'ready';
   ready: boolean;
   closed: boolean;
   /** True once the child process itself is known to be gone. */

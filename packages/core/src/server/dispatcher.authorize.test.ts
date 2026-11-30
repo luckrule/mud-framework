@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 
 import {
   AUTH_REQUIRED,
@@ -309,6 +309,68 @@ describe('Dispatcher access policy (SPEC 3.7)', () => {
       },
     });
     await executor.close();
+  });
+
+  test.each(['true', 'false', 'throw', 'invalid'] as const)(
+    'a %s policy decision observed after the deadline cannot proceed',
+    async (decision) => {
+      const startedAt = 1_000;
+      const timeoutMs = 100;
+      const clock = { now: startedAt };
+      const spy = spyOn(performance, 'now').mockImplementation(() => clock.now);
+      try {
+        const { backend, dispatcher, lines } = harness(() => {
+          clock.now = startedAt + timeoutMs;
+          if (decision === 'false') {
+            return false;
+          }
+          if (decision === 'throw') {
+            throw new Error('policy failed');
+          }
+          if (decision === 'invalid') {
+            return 1 as unknown as boolean;
+          }
+          return true;
+        }, timeoutMs);
+        dispatcher.register('look', async () => null, { access: 'public' });
+
+        const error = await rejectionOf(
+          dispatcher.dispatch('look', null, { requestId: 'late-policy' }),
+        );
+
+        expect(error).toBeInstanceOf(FrameworkTimeoutError);
+        expect(backend.transactions).toBe(0);
+        expect(
+          parseLines(lines).some((entry) => entry.code === FORBIDDEN),
+        ).toBe(false);
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  test('an accepted cancel wins over a policy throwing after the deadline', async () => {
+    const clock = { now: 1_000 };
+    const spy = spyOn(performance, 'now').mockImplementation(() => clock.now);
+    try {
+      const { backend, dispatcher, lines } = harness((ctx) => {
+        dispatcher.cancel(ctx.requestId, 'TRANSPORT_CLOSED');
+        clock.now = 2_000;
+        throw new Error('late policy failure');
+      });
+      dispatcher.register('look', async () => null, { access: 'public' });
+
+      const error = await rejectionOf(dispatcher.dispatch('look', null));
+
+      expect(error).toBeInstanceOf(RequestCancelledError);
+      expect(error).toMatchObject({ code: 'TRANSPORT_CLOSED' });
+      expect(backend.transactions).toBe(0);
+      expect(
+        parseLines(lines).filter((entry) => entry.msg === 'request timed out'),
+      ).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test('a slow policy is bounded by the request deadline', async () => {

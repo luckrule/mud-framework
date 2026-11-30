@@ -286,11 +286,14 @@ export class Dispatcher {
     // request is already terminal or outlived its deadline. A request that
     // waited for the backend's slot past its deadline must not start its
     // handler at all; one that blocked the timer must not commit its result.
-    const assertNotExpired = (): void => {
+    const hasExpired = (): boolean => {
       if (!expiry.expired && performance.now() >= deadlineAt) {
         expire();
       }
-      if (expiry.expired) {
+      return expiry.expired;
+    };
+    const assertNotExpired = (): void => {
+      if (hasExpired()) {
         throw new Error(EXPIRED_MESSAGE);
       }
     };
@@ -323,7 +326,11 @@ export class Dispatcher {
           name,
           payload,
           terminal.promise,
+          hasExpired,
         );
+        if (hasExpired()) {
+          await terminal.promise;
+        }
       }
       const work = this.backend.transaction(async (tx) => {
         // Waiting for the backend's slot can outlast the deadline (a 'single'
@@ -340,7 +347,7 @@ export class Dispatcher {
           bindSession: (sessionId) => {
             assertSessionChangeAllowed(registered.mayChangeSession);
             assertActive(storageScope);
-            if (sessionId.length === 0) {
+            if (typeof sessionId !== 'string' || sessionId.length === 0) {
               // An empty id cannot be routed, and the framework does not
               // invent one: the business owns what a session is (SPEC 2).
               throw new Error('bindSession requires a non-empty session id');
@@ -387,7 +394,13 @@ export class Dispatcher {
           ),
         };
         try {
-          const result = await registered.handler(context, payload);
+          let result: unknown;
+          try {
+            result = await registered.handler(context, payload);
+          } catch (error) {
+            assertNotExpired();
+            throw error;
+          }
           // The handler outlived its terminal state: force the backend to roll
           // back instead of committing effects nobody is waiting for
           // (SPEC 3.3, 3.4). Checked before this callback returns, so the
@@ -483,6 +496,7 @@ export class Dispatcher {
     method: string,
     payload: unknown,
     terminal: Promise<never>,
+    hasExpired: () => boolean,
   ): Promise<void> {
     const decision = Promise.resolve().then(() =>
       authorize(context, method, payload),
@@ -499,6 +513,9 @@ export class Dispatcher {
     ]);
     if (raced.type === 'terminal') {
       throw raced.error;
+    }
+    if (hasExpired()) {
+      await terminal;
     }
     if (raced.type === 'policy-error') {
       // A policy failure is an internal failure, not a business refusal: its

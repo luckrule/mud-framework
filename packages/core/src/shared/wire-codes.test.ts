@@ -203,4 +203,79 @@ describe('describeFailure', () => {
       message: 'boom',
     });
   });
+
+  test('degrades a Proxy that rejects classification', () => {
+    const error = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw new Error('prototype unavailable');
+        },
+      },
+    );
+
+    expect(describeFailure(error)).toEqual({
+      code: INTERNAL_ERROR,
+      message: 'Unknown error',
+    });
+  });
+
+  test.each([
+    new BusinessError('PLAYER_NOT_FOUND', 'gone'),
+    new FrameworkTimeoutError('req-1', 15),
+  ])('degrades an unreadable code on %p', (error) => {
+    Object.defineProperty(error, 'code', {
+      get() {
+        throw new Error('code unavailable');
+      },
+    });
+
+    expect(describeFailure(error)).toEqual({
+      code: INTERNAL_ERROR,
+      message: error.message,
+    });
+  });
+
+  test.each([null, 42])('degrades a non-string classified code %p', (code) => {
+    const error = Object.defineProperty(
+      new BusinessError('PLAYER_NOT_FOUND', 'gone'),
+      'code',
+      { value: code },
+    );
+
+    expect(describeFailure(error)).toEqual({
+      code: INTERNAL_ERROR,
+      message: 'gone',
+    });
+  });
+
+  test('retains a legal business code when the message getter throws', () => {
+    const error = Object.defineProperty(
+      new BusinessError('PLAYER_NOT_FOUND', 'gone'),
+      'message',
+      {
+        get() {
+          throw new Error('message unavailable');
+        },
+      },
+    );
+
+    expect(describeFailure(error)).toEqual({
+      code: 'PLAYER_NOT_FOUND',
+      message: 'Unknown error',
+    });
+  });
+
+  test('describes a value whose string conversion throws', () => {
+    const error = {
+      [Symbol.toPrimitive]() {
+        throw new Error('coercion failed');
+      },
+    };
+
+    expect(describeFailure(error)).toEqual({
+      code: INTERNAL_ERROR,
+      message: 'Unknown error',
+    });
+  });
 });

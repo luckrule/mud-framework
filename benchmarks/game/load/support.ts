@@ -301,18 +301,13 @@ export function eventWindowIndex(
   );
 }
 
-/**
- * Highest window index a result may carry: the last bucket that starts inside
- * its measurement window, plus the endpoint bucket that older half-open
- * filters could still produce. Anything above it is a corrupt or hand-edited
- * index and would otherwise drive the report's empty-window fill loop.
- */
+/** Highest bucket starting inside a positive measurement window. */
 export function maxEventWindowIndex(
   measurementFromMs: number,
   measurementUntilMs: number,
 ): number {
   const durationMs = Math.max(0, measurementUntilMs - measurementFromMs);
-  return Math.ceil(durationMs / EVENT_WINDOW_MS);
+  return Math.max(0, Math.ceil(durationMs / EVENT_WINDOW_MS) - 1);
 }
 
 function defaultRunTag(): string {
@@ -646,8 +641,7 @@ export interface EventResultJson {
   readonly lateEpoch: number;
   readonly unparsed: number;
   readonly histogram: HistogramJson;
-  /** Absent in results written before windowed event latency was added. */
-  readonly windows?: readonly EventWindowJson[];
+  readonly windows: readonly EventWindowJson[];
 }
 
 export interface LoadResultJson {
@@ -734,26 +728,23 @@ function parseEventResult(
   if (!isRecord(value)) {
     throw new Error('events is not an object');
   }
-  let windows: readonly EventWindowJson[] | undefined;
-  if (value.windows !== undefined) {
-    if (!Array.isArray(value.windows)) {
-      throw new Error('events.windows is not an array');
+  if (!Array.isArray(value.windows)) {
+    throw new Error('events.windows is not an array');
+  }
+  const windows = value.windows.map((entry, index) =>
+    parseEventWindow(
+      entry,
+      `events.windows[${index}]`,
+      measuredFromMs,
+      measuredUntilMs,
+    ),
+  );
+  const seen = new Set<number>();
+  for (const window of windows) {
+    if (seen.has(window.index)) {
+      throw new Error(`events.windows repeats index ${window.index}`);
     }
-    windows = value.windows.map((entry, index) =>
-      parseEventWindow(
-        entry,
-        `events.windows[${index}]`,
-        measuredFromMs,
-        measuredUntilMs,
-      ),
-    );
-    const seen = new Set<number>();
-    for (const window of windows) {
-      if (seen.has(window.index)) {
-        throw new Error(`events.windows repeats index ${window.index}`);
-      }
-      seen.add(window.index);
-    }
+    seen.add(window.index);
   }
   return {
     saysAttempted: readIntegerField(value, 'saysAttempted', 'events'),
@@ -787,11 +778,7 @@ export function parseLoadResultJson(value: unknown): LoadResultJson {
     throw new Error('result measurement window ends before it starts');
   }
   const clients = readIntegerField(value, 'clients', 'result', 1);
-  // Older generator files have no `senders`; they were all-sender runs.
-  const senders =
-    value.senders === undefined
-      ? clients
-      : readIntegerField(value, 'senders', 'result');
+  const senders = readIntegerField(value, 'senders', 'result');
   if (senders > clients) {
     throw new Error(`result senders (${senders}) exceeds clients (${clients})`);
   }

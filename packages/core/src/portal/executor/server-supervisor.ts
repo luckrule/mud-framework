@@ -96,7 +96,11 @@ export class ServerSupervisor {
 
   /** Recovery is stopped by an unconfirmed writer exit (INV-002). */
   get recoveryBlocked(): boolean {
-    return this.pendingRecovery?.blocked === true || this.closeBlocked;
+    return (
+      this.pendingRecovery?.blocked === true ||
+      this.closeBlocked ||
+      (this.slot.status === 'failed' && this.slot.pendingExits.length > 0)
+    );
   }
 
   /** Spawns the Server, sends `hello` and resolves once the Server is `ready`. */

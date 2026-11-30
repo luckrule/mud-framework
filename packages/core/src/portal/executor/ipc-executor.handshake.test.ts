@@ -42,6 +42,16 @@ describe('IpcExecutor handshake', () => {
     await h.executor.close();
   });
 
+  test('accepts ready sent synchronously in response to activate', async () => {
+    const h = harness({ timeoutMs: 500, readyOnActivate: true });
+
+    await h.executor.start();
+
+    expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
+    expectHandshake(serverAt(h, 0));
+    await h.executor.close();
+  });
+
   test('sends nothing but hello until the server is prepared', async () => {
     const h = harness({ timeoutMs: 500, autoPrepare: false });
     const startPromise = h.executor.start();
@@ -52,6 +62,28 @@ describe('IpcExecutor handshake', () => {
     // storage on its own.
     await flushTicks();
     expectOnlyHello(server);
+
+    server.send(preparedMessage());
+    await flushTicks();
+    expectHandshake(server);
+
+    server.send(readyMessage());
+    await startPromise;
+    await h.executor.close();
+  });
+
+  test('does not accept ready before this generation was activated', async () => {
+    const h = harness({ timeoutMs: 500, autoPrepare: false });
+    const startPromise = h.executor.start();
+    const server = serverAt(h, 0);
+
+    server.send(readyMessage());
+    await flushTicks();
+
+    expect(h.executor.health()).toEqual({ state: 'starting', ready: false });
+    expect(messagesOf(server).map((message) => message.type)).toEqual([
+      'hello',
+    ]);
 
     server.send(preparedMessage());
     await flushTicks();

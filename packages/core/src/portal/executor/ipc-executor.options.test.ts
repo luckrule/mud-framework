@@ -93,9 +93,12 @@ describe('IpcExecutor startTimeoutMs validation', () => {
   test('rejects a derived start timeout above the largest setTimeout delay', () => {
     // The default is max(10s, restartBackoffMs * 10), so a large base pushes
     // the derived watchdog past the same ceiling.
-    expect(() => executorWith({ restartBackoffMs: 3e8 })).toThrow(
-      /startTimeoutMs must not exceed/,
-    );
+    expect(() =>
+      executorWith({
+        restartBackoffMs: 3e8,
+        maxRestartBackoffMs: MAX_TIMER_DELAY_MS,
+      }),
+    ).toThrow(/startTimeoutMs must not exceed/);
   });
 });
 
@@ -184,11 +187,19 @@ describe('IpcExecutor maxRestartBackoffMs validation', () => {
     expect(resolveMaxRestartBackoffMs(undefined, 100)).toBe(
       DEFAULT_MAX_RESTART_BACKOFF_MS,
     );
-    // An omitted cap must not reject a base above it: that configuration was
-    // accepted before the option existed and stayed capped at the default.
-    expect(resolveMaxRestartBackoffMs(undefined, 6000)).toBe(
-      DEFAULT_MAX_RESTART_BACKOFF_MS,
+    expect(resolveMaxRestartBackoffMs(6000, 6000)).toBe(6000);
+    expect(() => resolveMaxRestartBackoffMs(undefined, 6000)).toThrow(
+      /maxRestartBackoffMs must be at least restartBackoffMs \(6000\)/,
     );
+    expect(() => executorWith({ restartBackoffMs: 6000 })).toThrow(
+      /maxRestartBackoffMs must be at least restartBackoffMs \(6000\)/,
+    );
+    expect(() =>
+      executorWith({
+        restartBackoffMs: 6000,
+        maxRestartBackoffMs: DEFAULT_MAX_RESTART_BACKOFF_MS,
+      }),
+    ).toThrow(/maxRestartBackoffMs must be at least restartBackoffMs \(6000\)/);
   });
 });
 
