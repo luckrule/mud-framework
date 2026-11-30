@@ -111,6 +111,7 @@ export class SqliteBackend implements StorageBackend {
       maxTransactionDurationMs,
       'maxTransactionDurationMs',
     );
+    assertJournalMode(options.journalMode);
 
     const isMemory = filename === ':memory:' || filename === '';
     const journalMode = options.journalMode ?? (isMemory ? 'memory' : 'wal');
@@ -380,6 +381,12 @@ function toBinding(value: unknown): SQLQueryBindings {
     return value;
   }
   throw new TypeError(`unsupported SQLite binding: ${typeof value}`);
+}
+
+function assertJournalMode(value: unknown): void {
+  if (value !== undefined && value !== 'wal' && value !== 'memory') {
+    throw new RangeError('journalMode must be wal or memory');
+  }
 }
 
 function assertNonNegativeInteger(value: number, name: string): void {

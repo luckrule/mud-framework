@@ -210,6 +210,38 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
       });
     });
 
+    test('rejects an aborted commit when the handler catches a unique violation', async () => {
+      await withTable(async (backend, table) => {
+        const error = await rejectionOf(
+          backend.transaction(async (tx) => {
+            await tx.execute(
+              `INSERT INTO ${table} (id, name) VALUES ($1, $2)`,
+              [1, 'not committed'],
+            );
+            const conflict = await rejectionOf(
+              tx.execute(`INSERT INTO ${table} (id, name) VALUES ($1, $2)`, [
+                1,
+                'duplicate',
+              ]),
+            );
+            expect(conflict).toMatchObject({
+              code: 'ERR_POSTGRES_SERVER_ERROR',
+              errno: '23505',
+            });
+            return 'handler result';
+          }),
+        );
+        expect(error).toMatchObject({
+          code: 'ERR_POSTGRES_COMMIT_ROLLED_BACK',
+        });
+        expect(
+          await backend.transaction((tx) =>
+            tx.query(`SELECT id FROM ${table}`),
+          ),
+        ).toEqual([]);
+      });
+    });
+
     test('rolls back writes and propagates the original handler Error', async () => {
       await withTable(async (backend, table) => {
         const failure = new Error('handler failed');
@@ -229,6 +261,37 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
           ),
         ).toEqual([]);
       });
+    });
+
+    test('propagates NaN after rollback without disabling new transactions or logging unavailability', async () => {
+      const { logger, entries } = captureLogger();
+      const failure: unknown = Number.NaN;
+      await withTable(
+        async (backend, table) => {
+          const [result] = await Promise.allSettled([
+            backend.transaction(async (tx) => {
+              await tx.execute(
+                `INSERT INTO ${table} (id, name) VALUES ($1, $2)`,
+                [1, 'rolled back'],
+              );
+              throw failure;
+            }),
+          ]);
+          if (result.status !== 'rejected') {
+            throw new Error('expected the transaction to reject');
+          }
+          expect(Number.isNaN(result.reason)).toBe(true);
+          expect(
+            await backend.transaction((tx) =>
+              tx.query(`SELECT id FROM ${table}`),
+            ),
+          ).toEqual([]);
+          expect(
+            entries().filter((entry) => entry.unusableReason !== undefined),
+          ).toEqual([]);
+        },
+        { logger },
+      );
     });
 
     test('logs a failed rollback, preserves the original Error and rejects new transactions', async () => {

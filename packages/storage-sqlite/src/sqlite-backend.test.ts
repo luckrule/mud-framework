@@ -10,6 +10,7 @@ import {
 } from 'mud-framework-test-support';
 
 import { SqliteBackend } from './sqlite-backend.ts';
+import type { SqliteBackendOptions } from './sqlite-backend.ts';
 
 /** JSON logger writing into an array, so emitted events can be asserted. */
 function captureLogger(): {
@@ -46,6 +47,31 @@ describe('SqliteBackend', () => {
         uniqueConstraint: true,
         maxTransactionDurationMs: Number.POSITIVE_INFINITY,
       });
+    } finally {
+      await backend.close();
+    }
+  });
+
+  test.each(['delete', '', 'WAL', null, 0])(
+    'rejects invalid journalMode %p before opening the database',
+    (value) => {
+      // The assertion models JavaScript callers that bypass the literal union.
+      const journalMode = value as SqliteBackendOptions['journalMode'];
+      // A directory must not mask a configuration error with an open failure.
+      const open = () =>
+        SqliteBackend.open({ filename: import.meta.dir, journalMode });
+      expect(open).toThrow(RangeError);
+      expect(open).toThrow(/journalMode/);
+    },
+  );
+
+  test('accepts an explicit memory journalMode', async () => {
+    const backend = SqliteBackend.open({ journalMode: 'memory' });
+    try {
+      const journal = await backend.transaction((tx) =>
+        tx.query<{ journal_mode: string }>('PRAGMA journal_mode'),
+      );
+      expect(journal).toEqual([{ journal_mode: 'memory' }]);
     } finally {
       await backend.close();
     }
