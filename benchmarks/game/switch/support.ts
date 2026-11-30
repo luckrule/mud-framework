@@ -181,6 +181,7 @@ export interface PhaseSummary {
   /** Both timeout kinds; broken out above, never folded into `failed`. */
   readonly timeouts: number;
   readonly disconnected: number;
+  /** Successful requests only; failures and timeouts keep their own counts. */
   readonly latency: LatencyStats | undefined;
 }
 
@@ -238,8 +239,16 @@ export function phaseLine(label: string, summary: PhaseSummary): string {
   const latency =
     summary.latency === undefined
       ? 'latency: no successful samples'
-      : `latency ms: ${latencyText(summary.latency)}`;
+      : `latency ms (successful requests only): ${latencyText(summary.latency)}`;
   return `${label.padEnd(9)} requests ${integerText(summary.requests).padStart(7)}  ok ${integerText(summary.ok).padStart(7)}  failed ${integerText(summary.failed).padStart(5)}  timeout ${integerText(summary.timeouts).padStart(5)} (client ${integerText(summary.clientTimeouts)}, framework ${integerText(summary.frameworkTimeouts)})  closed ${integerText(summary.disconnected).padStart(4)}  ${latency}`;
+}
+
+export function phaseText(summary: PhaseSummary): string {
+  const latency = summary.latency;
+  if (latency === undefined) {
+    return 'no successful samples';
+  }
+  return `latency (successful requests only): p50 ${(latency.p50Ns / 1e6).toFixed(1)}  p95 ${(latency.p95Ns / 1e6).toFixed(1)}  p99 ${(latency.p99Ns / 1e6).toFixed(1)}  max ${(latency.maxNs / 1e6).toFixed(1)} ms`;
 }
 
 export interface SwitchReply {
