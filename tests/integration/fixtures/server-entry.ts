@@ -242,7 +242,7 @@ const extensions: Extension[] = [
         },
         { access: 'public' },
       );
-      // The Server-event slice (ADR-0008): `event.emit` addresses the current
+      // The Server-event slice: `event.emit` addresses the current
       // connection, `event.to-session` the current holder of a Session, and
       // `event.fail` emits before throwing so a test can prove the throw drops
       // the buffered event with the rollback.

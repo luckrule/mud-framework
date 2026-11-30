@@ -114,7 +114,7 @@ describe('runServerProcess two-phase activation', () => {
     );
     expect(error).toBeInstanceOf(ServerStartupError);
     expect(error.reason).toContain('prepared could not be sent');
-    // ADR-0007: prepare never opened storage, so there is nothing to close and
+    // Prepare never opened storage, so there is nothing to close and
     // nothing was created.
     expect(h.created()).toBe(0);
     expect(types(h)).toEqual([]);

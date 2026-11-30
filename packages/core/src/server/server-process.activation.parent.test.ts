@@ -34,7 +34,7 @@ describe('parent liveness before ready', () => {
       throw new Error(`expected ServerChannelClosedError, got ${error.name}`);
     }
     expect(error.message).toContain('parent process is gone');
-    // ADR-0007: prepare holds no storage, so a parent that vanished cannot
+    // Prepare holds no storage, so a parent that vanished cannot
     // leave a writer behind — and the process must not keep running either.
     expect(h.created()).toBe(0);
     const logged = h.logs().filter((line) => line.code === 'IPC_PARENT_GONE');

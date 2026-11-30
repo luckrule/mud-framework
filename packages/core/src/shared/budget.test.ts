@@ -14,7 +14,7 @@ import {
 import { MAX_TIMER_DELAY_MS } from './validation.ts';
 
 describe('closeBudget', () => {
-  test('the default shutdown timeout gives the ADR-0004 budget', () => {
+  test('the default shutdown timeout gives the expected close budget', () => {
     // switch abort 5000 + drain 5000 + grace (5000 + 250) + exit wait 2000 +
     // post-kill wait 2000 + abandoned exit wait (2000 * 2).
     expect(closeBudget(DEFAULT_SHUTDOWN_TIMEOUT_MS)).toBe(23_250);
@@ -45,21 +45,21 @@ describe('closeBudget', () => {
 });
 
 describe('budget constants', () => {
-  // The values are pinned against ADR-0004: a retune here changes the close
+  // The values are pinned: a retune here changes the close
   // contract every caller derives its own timeout from.
-  test('match the defaults recorded in ADR-0004', () => {
+  test('match the default shutdown and exit timing', () => {
     expect(DEFAULT_SHUTDOWN_TIMEOUT_MS).toBe(5000);
     expect(EXIT_WAIT_TIMEOUT_MS).toBe(2000);
     expect(SHUTDOWN_ACK_SLACK_MS).toBe(250);
   });
 
-  test('restart backoff and replay limits match ADR-0004', () => {
+  test('restart backoff and replay limits match the defaults', () => {
     expect(DEFAULT_MAX_REPLAYS).toBe(3);
     expect(DEFAULT_RESTART_BACKOFF_MS).toBe(100);
     expect(DEFAULT_MAX_RESTART_BACKOFF_MS).toBe(5000);
   });
 
-  test('the pending buffer cap matches ADR-0004', () => {
+  test('the pending buffer cap matches the default', () => {
     expect(DEFAULT_MAX_PENDING).toBe(10_000);
   });
 });
