@@ -8,6 +8,7 @@ import {
   parseJsonLine,
   rejectionOf,
   sleep,
+  storageBackendContract,
   withDeadline,
 } from 'mud-framework-test-support';
 
@@ -15,6 +16,17 @@ import { PostgresBackend } from './index.ts';
 import type { PostgresBackendOptions } from './index.ts';
 
 const postgresUrl = process.env.MUD_TEST_POSTGRES_URL;
+
+async function dropTable(table: string): Promise<void> {
+  const cleanup = PostgresBackend.open({ url: postgresUrl });
+  try {
+    await cleanup.transaction((tx) =>
+      tx.execute(`DROP TABLE IF EXISTS ${table}`),
+    );
+  } finally {
+    await cleanup.close();
+  }
+}
 
 async function withTable<T>(
   run: (backend: PostgresBackend, table: string) => Promise<T>,
@@ -32,12 +44,7 @@ async function withTable<T>(
   } finally {
     try {
       if (created) {
-        const cleanup = PostgresBackend.open({ url: postgresUrl });
-        try {
-          await cleanup.transaction((tx) => tx.execute(`DROP TABLE ${table}`));
-        } finally {
-          await cleanup.close();
-        }
+        await dropTable(table);
       }
     } finally {
       await backend.close();
@@ -140,43 +147,29 @@ describe('PostgresBackend without a database', () => {
 describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
   'PostgresBackend',
   () => {
-    test('creates, binds, writes and reads rows through query and execute', async () => {
-      const name = "O'Reilly'); SELECT 'not SQL'; --";
-      await withTable(async (backend, table) => {
-        await backend.transaction(async (tx) => {
-          const inserted = await tx.execute(
-            `INSERT INTO ${table} (id, name) VALUES ($1, $2)`,
-            [1, name] as const,
-          );
-          expect(inserted).toBeUndefined();
-          await tx.execute(`INSERT INTO ${table} (id, name) VALUES ($1, $2)`, [
-            2,
-            'second',
-          ]);
-        });
-        await backend.transaction(async (tx) => {
-          expect(
-            await tx.query<{ id: number; name: string }>(
-              `SELECT id, name FROM ${table} ORDER BY id`,
-            ),
-          ).toEqual([
-            { id: 1, name },
-            { id: 2, name: 'second' },
-          ]);
-          for (const row of [
-            { id: 1, name },
-            { id: 2, name: 'second' },
-          ]) {
-            expect(
-              await tx.query<{ id: number; name: string }>(
-                `SELECT id, name FROM ${table} WHERE id = $1 AND name = $2`,
-                [row.id, row.name],
-              ),
-            ).toEqual([row]);
-          }
-        });
-      });
-    });
+    storageBackendContract(
+      'PostgresBackend',
+      (table) => ({
+        backend: PostgresBackend.open({ url: postgresUrl, max: 2 }),
+        cleanup: () => dropTable(table),
+      }),
+      {
+        capabilities: {
+          transactions: 'full',
+          concurrency: 'pooled',
+          snapshotRead: false,
+          uniqueConstraint: true,
+          maxTransactionDurationMs: Number.POSITIVE_INFINITY,
+        },
+        placeholder: (position) => `$${position}`,
+        closing: 'reject-handles',
+        closeReturnsSamePromise: true,
+        snapshotReadVerification: 'concurrent-writer',
+        isUniqueViolation: (error) =>
+          error instanceof SQL.PostgresError && error.errno === '23505',
+        closeTimeoutMs: 1000,
+      },
+    );
 
     test('commits only after the handler returns, using READ COMMITTED', async () => {
       await withTable(async (backend, table) => {
@@ -234,27 +227,6 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
         expect(error).toMatchObject({
           code: 'ERR_POSTGRES_COMMIT_ROLLED_BACK',
         });
-        expect(
-          await backend.transaction((tx) =>
-            tx.query(`SELECT id FROM ${table}`),
-          ),
-        ).toEqual([]);
-      });
-    });
-
-    test('rolls back writes and propagates the original handler Error', async () => {
-      await withTable(async (backend, table) => {
-        const failure = new Error('handler failed');
-        const error = await rejectionOf(
-          backend.transaction(async (tx) => {
-            await tx.execute(
-              `INSERT INTO ${table} (id, name) VALUES ($1, $2)`,
-              [1, 'rolled back'],
-            );
-            throw failure;
-          }),
-        );
-        expect(error).toBe(failure);
         expect(
           await backend.transaction((tx) =>
             tx.query(`SELECT id FROM ${table}`),
@@ -375,53 +347,6 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
         { logger },
       );
     });
-
-    test.each(['commit', 'rollback'])(
-      'a %s handle promptly rejects reads and writes without side effects',
-      async (outcome) => {
-        await withTable(async (backend, table) => {
-          const saved = deferred<StorageTransaction>();
-          const failure = new Error('first handler failed');
-          const first = backend.transaction(async (tx) => {
-            saved.resolve(tx);
-            if (outcome === 'rollback') {
-              throw failure;
-            }
-          });
-          if (outcome === 'rollback') {
-            expect(await rejectionOf(first)).toBe(failure);
-          } else {
-            await first;
-          }
-          const stale = await saved.promise;
-          await backend.transaction(async (tx) => {
-            await tx.execute(
-              `INSERT INTO ${table} (id, name) VALUES ($1, $2)`,
-              [1, 'current'],
-            );
-            const attempts = await withDeadline(
-              Promise.allSettled([
-                Promise.resolve().then(() =>
-                  stale.execute(`INSERT INTO ${table} (id) VALUES ($1)`, [2]),
-                ),
-                Promise.resolve().then(() =>
-                  stale.query(`SELECT id FROM ${table}`),
-                ),
-              ]),
-              500,
-              'stale handle calls must settle',
-            );
-            expect(attempts.map((attempt) => attempt.status)).toEqual([
-              'rejected',
-              'rejected',
-            ]);
-            expect(await tx.query(`SELECT id, name FROM ${table}`)).toEqual([
-              { id: 1, name: 'current' },
-            ]);
-          });
-        });
-      },
-    );
 
     test.each(['query', 'execute'] as const)(
       '%s propagates a unique violation unchanged with errno 23505',
@@ -565,10 +490,7 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
             withDeadline(
               Promise.allSettled([
                 tx.execute(`INSERT INTO ${table} (id) VALUES ($1)`, [1]),
-                tx.query(
-                  `INSERT INTO ${table} (id) VALUES ($1) RETURNING id`,
-                  [2],
-                ),
+                tx.query(`SELECT id FROM ${table}`),
               ]),
               500,
               'acquired handles must reject promptly',
