@@ -36,7 +36,7 @@ process.once('SIGTERM', () => {
 
 Portal 不碰存储：这里没有任何 backend。`layer.start()` 会先拉起 Server，等它回 `prepared` 后自动发 `activate`，再等到 `ready` 才开始接受连接（SPEC 6.2，两阶段见 ADR-0007）。端口从部署环境读取；`timeoutMs` 必填，示例给了可运行的缺省值，取值语义见 `IpcExecutorOptions`，按部署调整。
 
-### Server
+### Server（SQLite）
 
 ```ts
 import { runServerProcess } from 'mud-framework-core';
@@ -79,6 +79,19 @@ try {
 ```
 
 片段的前置条件是 `./data` 目录已存在，且数据库已有业务表 `players (name TEXT NOT NULL)`。`SqliteBackend.open` 既不创建父目录，也不创建业务 schema；目录缺失会导致打开失败，表缺失会让 `player.create` 返回 `INTERNAL_ERROR`。schema 初始化与迁移属于应用，必须在接受业务请求前完成；可放在 `createBackend` 中，但不得提前到 Portal 或 prepared 阶段。`examples/minimal/` 是可直接运行的版本，会在 `createBackend` 中建目录并用 `CREATE TABLE IF NOT EXISTS` 建表。
+
+### Server（PostgreSQL）
+
+PostgreSQL 后端只在 Server 的 `createBackend` 中打开；连接配置由部署环境注入，不进入框架代码。Portal 不直接访问存储。业务 schema 的初始化与迁移由应用负责，并须在接受业务请求前完成。PostgreSQL 业务 SQL 使用 `$1`、`$2` 等参数占位符，不能沿用 SQLite 的 `?`。
+
+部署差异与边界如下：
+
+- **事务并行度**：池大小 `max` 是事务并行度的上限，不是吞吐承诺；`max: 1` 等价于串行，不会获得并行收益。
+- **关闭语义**：`close()` 开始即拒绝新的 `capabilities()`、`transaction()` 入口和已有句柄的后续读写。池关闭不代表非合作的 JS Handler 已停止，也不代表在途数据库操作未生效。
+- **隔离级别**：实现不设置隔离级别，使用数据库会话默认值；`snapshotRead: false` 与此一致。部署方修改默认隔离级别会改变实际保证，需自行评估。
+- **原生错误**：SQLSTATE 位于驱动错误的 `errno`，`code` 是驱动码；框架不将它们映射为业务错误码。
+
+后端测试需要 `MUD_TEST_POSTGRES_URL`，测试默认使用 `READ COMMITTED`。故障注入测试需要 PostgreSQL 14+；测试角色须能创建表、删除表，并终止自己创建的连接。
 
 ## 访问声明与登录装配
 

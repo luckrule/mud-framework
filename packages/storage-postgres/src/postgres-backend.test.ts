@@ -1,0 +1,622 @@
+import { describe, expect, test } from 'bun:test';
+import { SQL } from 'bun';
+
+import { createJsonLogger } from 'mud-framework-core';
+import type { StorageTransaction } from 'mud-framework-core';
+import {
+  deferred,
+  parseJsonLine,
+  rejectionOf,
+  sleep,
+  withDeadline,
+} from 'mud-framework-test-support';
+
+import { PostgresBackend } from './index.ts';
+import type { PostgresBackendOptions } from './index.ts';
+
+const postgresUrl = process.env.MUD_TEST_POSTGRES_URL;
+
+async function withTable<T>(
+  run: (backend: PostgresBackend, table: string) => Promise<T>,
+  options: PostgresBackendOptions = {},
+): Promise<T> {
+  const backend = PostgresBackend.open({ url: postgresUrl, ...options });
+  const table = `mud_pg_${crypto.randomUUID().replaceAll('-', '')}`;
+  let created = false;
+  try {
+    await backend.transaction((tx) =>
+      tx.execute(`CREATE TABLE ${table} (id INTEGER PRIMARY KEY, name TEXT)`),
+    );
+    created = true;
+    return await run(backend, table);
+  } finally {
+    try {
+      if (created) {
+        const cleanup = PostgresBackend.open({ url: postgresUrl });
+        try {
+          await cleanup.transaction((tx) => tx.execute(`DROP TABLE ${table}`));
+        } finally {
+          await cleanup.close();
+        }
+      }
+    } finally {
+      await backend.close();
+    }
+  }
+}
+
+function captureLogger(): {
+  logger: ReturnType<typeof createJsonLogger>;
+  entries: () => Record<string, unknown>[];
+} {
+  const lines: string[] = [];
+  return {
+    logger: createJsonLogger({ sink: (line) => lines.push(line) }),
+    entries: () => lines.map((line) => parseJsonLine(line, 'log line')),
+  };
+}
+
+async function waitForSleep(
+  monitor: PostgresBackend,
+  pid: number,
+): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const [activity] = await monitor.transaction((tx) =>
+      tx.query<{ state: string; wait_event: string | null }>(
+        'SELECT state, wait_event FROM pg_stat_activity WHERE pid = $1',
+        [pid],
+      ),
+    );
+    if (activity?.state === 'active' && activity.wait_event === 'PgSleep') {
+      return;
+    }
+    await sleep(10);
+  }
+  throw new Error('the test query did not enter pg_sleep');
+}
+
+describe('PostgresBackend without a database', () => {
+  const url = 'postgresql://test@127.0.0.1:1/test';
+
+  test('declares the five PostgreSQL capabilities exactly', async () => {
+    const backend = PostgresBackend.open({ url });
+    try {
+      expect(backend.capabilities()).toEqual({
+        transactions: 'full',
+        concurrency: 'pooled',
+        snapshotRead: false,
+        uniqueConstraint: true,
+        maxTransactionDurationMs: Number.POSITIVE_INFINITY,
+      });
+    } finally {
+      await backend.close();
+    }
+  });
+
+  test('rejects unsupported close timeouts before opening a pool', async () => {
+    for (const closeTimeoutSeconds of [
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      2 ** 31,
+      Number.MAX_VALUE,
+    ]) {
+      let backend: PostgresBackend | undefined;
+      try {
+        expect(() => {
+          backend = PostgresBackend.open({ url, closeTimeoutSeconds });
+        }).toThrow(RangeError);
+      } finally {
+        // Cleanup must not mask a missing open() validation.
+        await Promise.allSettled([
+          Promise.resolve().then(() => backend?.close()),
+        ]);
+      }
+    }
+  });
+
+  test('accepts supported close timeout boundaries without connecting', async () => {
+    for (const closeTimeoutSeconds of [0, 2 ** 31 - 1]) {
+      const backend = PostgresBackend.open({ url, closeTimeoutSeconds });
+      expect(await backend.close()).toBeUndefined();
+    }
+  });
+
+  test('close is idempotent and every caller receives the same Promise', async () => {
+    const backend = PostgresBackend.open({ url });
+    const first = backend.close();
+    const second = backend.close();
+    try {
+      expect(second).toBe(first);
+      await first;
+      expect(backend.close()).toBe(first);
+    } finally {
+      await Promise.allSettled([first, second]);
+    }
+  });
+});
+
+describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
+  'PostgresBackend',
+  () => {
+    test('creates, binds, writes and reads rows through query and execute', async () => {
+      const name = "O'Reilly'); SELECT 'not SQL'; --";
+      await withTable(async (backend, table) => {
+        await backend.transaction(async (tx) => {
+          const inserted = await tx.execute(
+            `INSERT INTO ${table} (id, name) VALUES ($1, $2)`,
+            [1, name] as const,
+          );
+          expect(inserted).toBeUndefined();
+          await tx.execute(`INSERT INTO ${table} (id, name) VALUES ($1, $2)`, [
+            2,
+            'second',
+          ]);
+        });
+        await backend.transaction(async (tx) => {
+          expect(
+            await tx.query<{ id: number; name: string }>(
+              `SELECT id, name FROM ${table} ORDER BY id`,
+            ),
+          ).toEqual([
+            { id: 1, name },
+            { id: 2, name: 'second' },
+          ]);
+          for (const row of [
+            { id: 1, name },
+            { id: 2, name: 'second' },
+          ]) {
+            expect(
+              await tx.query<{ id: number; name: string }>(
+                `SELECT id, name FROM ${table} WHERE id = $1 AND name = $2`,
+                [row.id, row.name],
+              ),
+            ).toEqual([row]);
+          }
+        });
+      });
+    });
+
+    test('commits only after the handler returns, using READ COMMITTED', async () => {
+      await withTable(async (backend, table) => {
+        const observer = PostgresBackend.open({ url: postgresUrl });
+        try {
+          const result = await backend.transaction(async (tx) => {
+            await tx.execute(
+              `INSERT INTO ${table} (id, name) VALUES ($1, $2)`,
+              [1, 'committed'],
+            );
+            const visible = await observer.transaction((other) =>
+              other.query(`SELECT id FROM ${table}`),
+            );
+            expect(visible).toEqual([]);
+            expect(
+              await tx.query<{ transaction_isolation: string }>(
+                'SHOW transaction_isolation',
+              ),
+            ).toEqual([{ transaction_isolation: 'read committed' }]);
+            return 'handler result';
+          });
+          expect(result).toBe('handler result');
+          expect(
+            await observer.transaction((tx) =>
+              tx.query(`SELECT id, name FROM ${table}`),
+            ),
+          ).toEqual([{ id: 1, name: 'committed' }]);
+        } finally {
+          await observer.close();
+        }
+      });
+    });
+
+    test('rolls back writes and propagates the original handler Error', async () => {
+      await withTable(async (backend, table) => {
+        const failure = new Error('handler failed');
+        const error = await rejectionOf(
+          backend.transaction(async (tx) => {
+            await tx.execute(
+              `INSERT INTO ${table} (id, name) VALUES ($1, $2)`,
+              [1, 'rolled back'],
+            );
+            throw failure;
+          }),
+        );
+        expect(error).toBe(failure);
+        expect(
+          await backend.transaction((tx) =>
+            tx.query(`SELECT id FROM ${table}`),
+          ),
+        ).toEqual([]);
+      });
+    });
+
+    test('logs a failed rollback, preserves the original Error and rejects new transactions', async () => {
+      const { logger, entries } = captureLogger();
+      const credentialSentinel = `test-secret-${crypto.randomUUID()}`;
+      const connectionStringSentinel = `host=example.invalid user=test password=${credentialSentinel} dbname=test`;
+      const urlSentinel = `postgresql://test:${credentialSentinel}@example.invalid/test`;
+      const failure = Object.assign(
+        new Error(
+          `handler failed after connection loss: ${connectionStringSentinel} ${urlSentinel}`,
+        ),
+        {
+          password: credentialSentinel,
+          connectionString: connectionStringSentinel,
+          url: urlSentinel,
+        },
+      );
+      await withTable(
+        async (backend, table) => {
+          const terminator = PostgresBackend.open({ url: postgresUrl });
+          try {
+            const error = await rejectionOf(
+              backend.transaction(async (tx) => {
+                await tx.execute(
+                  `INSERT INTO ${table} (id, name) VALUES ($1, $2)`,
+                  [1, 'not committed'],
+                );
+                const [row] = await tx.query<{ pid: number }>(
+                  'SELECT pg_backend_pid() AS pid',
+                );
+                expect(
+                  await terminator.transaction((other) =>
+                    other.query(
+                      'SELECT pg_terminate_backend($1, 1000) AS terminated',
+                      [row.pid],
+                    ),
+                  ),
+                ).toEqual([{ terminated: true }]);
+                throw failure;
+              }),
+            );
+            expect(error).toBe(failure);
+            const failures = entries().filter(
+              (entry) =>
+                entry.msg === 'ROLLBACK failed; new transactions disabled',
+            );
+            expect(failures).toHaveLength(1);
+            expect(failures[0]).toMatchObject({
+              level: 'error',
+              backend: 'postgres',
+              code: 'ERR_POSTGRES_SERVER_ERROR',
+              errno: '57P01',
+            });
+            expect(String(failures[0]?.unusableReason)).toMatch(
+              /rollback failed/,
+            );
+            const serializedEntries = JSON.stringify(entries());
+            for (const sensitiveValue of [
+              credentialSentinel,
+              connectionStringSentinel,
+              urlSentinel,
+              postgresUrl,
+            ]) {
+              if (sensitiveValue !== undefined && sensitiveValue !== '') {
+                expect(serializedEntries.includes(sensitiveValue)).toBe(false);
+              }
+            }
+            const unusableError = await rejectionOf(
+              backend.transaction(async () => undefined),
+            );
+            expect(unusableError.message).toMatch(/unusable/);
+            expect(
+              await terminator.transaction((tx) =>
+                tx.query(`SELECT id FROM ${table}`),
+              ),
+            ).toEqual([]);
+          } finally {
+            await terminator.close();
+          }
+        },
+        { logger },
+      );
+    });
+
+    test.each(['commit', 'rollback'])(
+      'a %s handle promptly rejects reads and writes without side effects',
+      async (outcome) => {
+        await withTable(async (backend, table) => {
+          const saved = deferred<StorageTransaction>();
+          const failure = new Error('first handler failed');
+          const first = backend.transaction(async (tx) => {
+            saved.resolve(tx);
+            if (outcome === 'rollback') {
+              throw failure;
+            }
+          });
+          if (outcome === 'rollback') {
+            expect(await rejectionOf(first)).toBe(failure);
+          } else {
+            await first;
+          }
+          const stale = await saved.promise;
+          await backend.transaction(async (tx) => {
+            await tx.execute(
+              `INSERT INTO ${table} (id, name) VALUES ($1, $2)`,
+              [1, 'current'],
+            );
+            const attempts = await withDeadline(
+              Promise.allSettled([
+                Promise.resolve().then(() =>
+                  stale.execute(`INSERT INTO ${table} (id) VALUES ($1)`, [2]),
+                ),
+                Promise.resolve().then(() =>
+                  stale.query(`SELECT id FROM ${table}`),
+                ),
+              ]),
+              500,
+              'stale handle calls must settle',
+            );
+            expect(attempts.map((attempt) => attempt.status)).toEqual([
+              'rejected',
+              'rejected',
+            ]);
+            expect(await tx.query(`SELECT id, name FROM ${table}`)).toEqual([
+              { id: 1, name: 'current' },
+            ]);
+          });
+        });
+      },
+    );
+
+    test.each(['query', 'execute'] as const)(
+      '%s propagates a unique violation unchanged with errno 23505',
+      async (operation) => {
+        await withTable(async (backend, table) => {
+          await backend.transaction((tx) =>
+            tx.execute(`INSERT INTO ${table} (id, name) VALUES ($1, $2)`, [
+              1,
+              'kept',
+            ]),
+          );
+          let original: unknown;
+          const error = await rejectionOf(
+            backend.transaction(async (tx) => {
+              try {
+                await tx[operation](
+                  `INSERT INTO ${table} (id, name) VALUES ($1, $2)`,
+                  [1, 'duplicate'],
+                );
+              } catch (failure) {
+                original = failure;
+                throw failure;
+              }
+            }),
+          );
+          expect(error === original).toBe(true);
+          expect(error).toBeInstanceOf(SQL.PostgresError);
+          if (!(error instanceof SQL.PostgresError)) {
+            throw new TypeError('expected a PostgreSQL error');
+          }
+          expect(error.errno).toBe('23505');
+          expect(error.code).toBe('ERR_POSTGRES_SERVER_ERROR');
+          expect(error.constraint).toBe(`${table}_pkey`);
+          expect(
+            await backend.transaction((tx) =>
+              tx.query(`SELECT id, name FROM ${table}`),
+            ),
+          ).toEqual([{ id: 1, name: 'kept' }]);
+        });
+      },
+    );
+
+    test('runs two transactions concurrently on different PostgreSQL connections', async () => {
+      await withTable(
+        async (backend, table) => {
+          const release = deferred<void>();
+          const started = [deferred<number>(), deferred<number>()];
+          const transactions = started.map((entered, index) =>
+            backend.transaction(async (tx) => {
+              const [row] = await tx.query<{ pid: number }>(
+                'SELECT pg_backend_pid() AS pid',
+              );
+              entered.resolve(row.pid);
+              await release.promise;
+              await tx.execute(
+                `INSERT INTO ${table} (id, name) VALUES ($1, $2)`,
+                [index, 'parallel'],
+              );
+            }),
+          );
+          try {
+            const pids = await withDeadline(
+              Promise.all(started.map((entered) => entered.promise)),
+              2000,
+              'both transactions must start in parallel',
+            );
+            expect(new Set(pids).size).toBe(2);
+            release.resolve();
+            await Promise.all(transactions);
+            expect(
+              await backend.transaction((tx) =>
+                tx.query(`SELECT id FROM ${table} ORDER BY id`),
+              ),
+            ).toEqual([{ id: 0 }, { id: 1 }]);
+          } finally {
+            release.resolve();
+            await Promise.allSettled(transactions);
+          }
+        },
+        { max: 2 },
+      );
+    });
+
+    test('close respects its timeout while a PostgreSQL query is running', async () => {
+      await withTable(
+        async (backend) => {
+          const started = deferred<number>();
+          const running = backend.transaction(async (tx) => {
+            const [row] = await tx.query<{ pid: number }>(
+              'SELECT pg_backend_pid() AS pid',
+            );
+            started.resolve(row.pid);
+            await tx.query('SELECT pg_sleep(2)');
+          });
+          const settled = Promise.allSettled([running]);
+          const monitor = PostgresBackend.open({ url: postgresUrl });
+          try {
+            const pid = await withDeadline(
+              started.promise,
+              2000,
+              'the transaction must start',
+            );
+            await waitForSleep(monitor, pid);
+            const before = performance.now();
+            expect(
+              await withDeadline(
+                backend.close(),
+                750,
+                'close must honor its timeout',
+              ),
+            ).toBeUndefined();
+            expect(performance.now() - before).toBeLessThan(750);
+            const [outcome] = await settled;
+            expect(outcome.status).toBe('rejected');
+          } finally {
+            await settled;
+            await monitor.close();
+          }
+        },
+        { closeTimeoutSeconds: 0.05 },
+      );
+    }, 10000);
+
+    test('closing immediately rejects acquired transaction handles without side effects', async () => {
+      await withTable(async (backend, table) => {
+        const saved = deferred<StorageTransaction>();
+        const release = deferred<void>();
+        const running = backend.transaction(async (tx) => {
+          saved.resolve(tx);
+          await release.promise;
+        });
+        const settled = Promise.allSettled([running]);
+        let closing: Promise<void> | undefined;
+        try {
+          const tx = await withDeadline(
+            saved.promise,
+            2000,
+            'the transaction must start',
+          );
+          const attempts = () =>
+            withDeadline(
+              Promise.allSettled([
+                tx.execute(`INSERT INTO ${table} (id) VALUES ($1)`, [1]),
+                tx.query(
+                  `INSERT INTO ${table} (id) VALUES ($1) RETURNING id`,
+                  [2],
+                ),
+              ]),
+              500,
+              'acquired handles must reject promptly',
+            );
+          closing = backend.close();
+          expect((await attempts()).map((attempt) => attempt.status)).toEqual([
+            'rejected',
+            'rejected',
+          ]);
+          release.resolve();
+          await closing;
+          expect((await attempts()).map((attempt) => attempt.status)).toEqual([
+            'rejected',
+            'rejected',
+          ]);
+        } finally {
+          release.resolve();
+          await settled;
+          await closing;
+        }
+        const observer = PostgresBackend.open({ url: postgresUrl });
+        try {
+          expect(
+            await observer.transaction((tx) =>
+              tx.query(`SELECT id FROM ${table}`),
+            ),
+          ).toEqual([]);
+        } finally {
+          await observer.close();
+        }
+      });
+    });
+
+    test('rejects new operations during confirmed closing and after close completes', async () => {
+      await withTable(async (backend) => {
+        const started = deferred<number>();
+        const running = backend.transaction(async (tx) => {
+          const [row] = await tx.query<{ pid: number }>(
+            'SELECT pg_backend_pid() AS pid',
+          );
+          started.resolve(row.pid);
+          await tx.query('SELECT pg_sleep(30)');
+        });
+        const settled = Promise.allSettled([running]);
+        const monitor = PostgresBackend.open({ url: postgresUrl });
+        let pid: number | undefined;
+        let closeSettled = false;
+        const noteCloseSettled = () => {
+          closeSettled = true;
+        };
+        const expectNewOperationsRejected = async () => {
+          expect(() => backend.capabilities()).toThrow(/closing or closed/);
+          let invoked = false;
+          const error = await withDeadline(
+            rejectionOf(
+              backend.transaction(async () => {
+                invoked = true;
+              }),
+            ),
+            500,
+            'new transactions must be rejected',
+          );
+          expect(error.message).toMatch(/closing or closed/);
+          expect(invoked).toBe(false);
+        };
+        try {
+          pid = await withDeadline(
+            started.promise,
+            2000,
+            'the transaction must start',
+          );
+          await waitForSleep(monitor, pid);
+          const closing = backend.close();
+          void closing.then(noteCloseSettled, noteCloseSettled);
+          await waitForSleep(monitor, pid);
+          expect(closeSettled).toBe(false);
+          expect(backend.close()).toBe(closing);
+          await expectNewOperationsRejected();
+          expect(closeSettled).toBe(false);
+          expect(
+            await monitor.transaction((tx) =>
+              tx.query('SELECT pg_cancel_backend($1) AS cancelled', [pid]),
+            ),
+          ).toEqual([{ cancelled: true }]);
+          pid = undefined;
+          await withDeadline(
+            closing,
+            2000,
+            'close must finish after cancellation',
+          );
+          expect(closeSettled).toBe(true);
+          await expectNewOperationsRejected();
+          const [outcome] = await withDeadline(
+            settled,
+            2000,
+            'the cancelled transaction must settle',
+          );
+          expect(outcome.status).toBe('rejected');
+        } finally {
+          try {
+            if (pid !== undefined) {
+              await monitor.transaction((tx) =>
+                tx.query('SELECT pg_cancel_backend($1)', [pid]),
+              );
+            }
+          } finally {
+            await Promise.allSettled([backend.close(), running]);
+            await monitor.close();
+          }
+        }
+      });
+    }, 10000);
+  },
+);

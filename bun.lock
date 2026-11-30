@@ -33,6 +33,16 @@
         "mud-framework-test-support": "workspace:*",
       },
     },
+    "packages/storage-postgres": {
+      "name": "mud-framework-storage-postgres",
+      "version": "0.0.0",
+      "dependencies": {
+        "mud-framework-core": "workspace:*",
+      },
+      "devDependencies": {
+        "mud-framework-test-support": "workspace:*",
+      },
+    },
     "packages/storage-sqlite": {
       "name": "mud-framework-storage-sqlite",
       "version": "0.0.0",
@@ -186,6 +196,8 @@
     "mud-framework-connector-ws": ["mud-framework-connector-ws@workspace:packages/connector-ws"],
 
     "mud-framework-core": ["mud-framework-core@workspace:packages/core"],
+
+    "mud-framework-storage-postgres": ["mud-framework-storage-postgres@workspace:packages/storage-postgres"],
 
     "mud-framework-storage-sqlite": ["mud-framework-storage-sqlite@workspace:packages/storage-sqlite"],
 
