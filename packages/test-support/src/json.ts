@@ -57,7 +57,6 @@ export class LineReader {
   async nextLine(): Promise<string | undefined> {
     let index = this.buffer.indexOf('\n');
     while (index < 0) {
-      // oxlint-disable-next-line eslint/no-await-in-loop -- a stream yields chunks over time; reading the next one is the operation itself
       const chunk = await this.reader.read();
       if (chunk.done) {
         const rest = this.buffer;

@@ -67,7 +67,6 @@ export function messageTypes(messages: readonly unknown[]): string[] {
 }
 
 export function sendRaw(portal: IpcChannel, raw: unknown): void {
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the fake peer must be able to put a non-message on the wire; that is the case under test
   portal.send(raw as IpcMessage);
 }
 

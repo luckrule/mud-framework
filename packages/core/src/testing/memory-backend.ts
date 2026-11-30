@@ -89,7 +89,6 @@ export class MemoryStorageBackend implements StorageBackend {
         params: readonly unknown[] = [],
       ): Promise<T[]> => {
         // Nothing is persisted, so no row shape exists to narrow against.
-        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- untyped test double
         const rows = this.handler(sql, params) as T[];
         return Promise.resolve(rows);
       },
