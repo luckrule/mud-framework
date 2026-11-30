@@ -1,197 +1,69 @@
 # 双进程装配
 
-框架分成两个进程（ADR-0002）：Portal 持有连接，Server 执行 Handler 并独占存储写入。框架提供两端的函数，不提供进程管理器，两个进程必须由使用者自己装配。本文只写装配决策与边界；协议与恢复语义见 ADR-0004。
+框架由两个进程组成（ADR-0002）：Portal 持有连接，Server 执行 Handler 并独占存储写入。框架提供两端的函数，不提供进程管理器；两个进程的启动、监督与退出由消费方负责。本文只记录集成决策、前提与边界，不替代对外契约；冲突时以 `docs/SPEC.md` 与 `docs/INVARIANTS.md` 为准，协议与恢复设计见 ADR-0004。框架、消费方与部署方的职责划分见 `docs/RESPONSIBILITY.md`。
 
-本文是操作文档，不是契约：可复制的代码与部署检查清单属于这里，承诺与不变量属于 SPEC 与 INVARIANTS。与它们冲突时以它们为准。框架、消费方与部署方的职责分工见 `docs/RESPONSIBILITY.md`；本文只写装配与部署操作。
+## 进程、存储与 schema
 
-## 最小可运行装配
+Portal 不访问存储；所有后端只能由 Server 打开。Server 是唯一写者，Portal 与 Server 的进程管理属于消费方。存储连接配置由部署环境提供，不进入框架代码。
 
-### Portal
+业务 schema 的创建与迁移由应用负责，必须在 Server 就绪并接受业务请求前完成。应用可在 Server 的 `createBackend` 初始化过程中完成此工作，不得由 Portal 或 prepared 阶段承担。
 
-```ts
-import { WsTransport } from 'mud-framework-connector-ws';
-import {
-  ConnectionLayer,
-  IpcExecutor,
-  spawnBunServer,
-} from 'mud-framework-core';
+SQLite 后端不创建数据库文件的父目录，也不创建业务 schema。文件数据库的父目录必须预先存在；业务表及其约束由应用创建。SQLite 声明的能力为：`transactions: 'full'`、`concurrency: 'single'`、`snapshotRead: true`、`uniqueConstraint: true`。`maxTransactionDurationMs` 可设为正的有限数值或 `Infinity`，默认是 `Infinity`；这表示后端默认不另设事务时长上限，框架请求时限仍然生效。事务在后端内串行执行，因此框架的跨连接并发不会转化为 SQLite 上的并行事务；长事务会阻塞后续事务。需要唯一性的业务字段仍须由应用在 schema 中声明约束。SQLite 参数占位符使用 `?`。
 
-const requestTimeoutMs = Number(process.env.REQUEST_TIMEOUT_MS ?? 5_000); // 示例值，按部署调整
+PostgreSQL 后端同样只由 Server 打开。其能力声明为 `transactions: 'full'`、`concurrency: 'pooled'`、`snapshotRead: false`、`uniqueConstraint: true`、`maxTransactionDurationMs: Infinity`。连接池的 `max` 是事务并行度上限，不是吞吐承诺；池大小设为单连接时不会获得并行收益。后端不设置隔离级别，实际使用数据库会话默认值；能力声明仍不承诺事务内快照读，部署方变更会话默认隔离级别时须自行评估语义影响。PostgreSQL 参数占位符使用 `$1`、`$2` 等，不能沿用 SQLite 的 `?`。驱动错误中的 SQLSTATE 位于 `errno`，`code` 是驱动码；框架不把它们映射为业务错误码。
 
-const executor = new IpcExecutor({
-  spawn: () => spawnBunServer({ command: ['bun', 'run', './server/main.ts'] }),
-  timeoutMs: requestTimeoutMs,
-});
-const layer = new ConnectionLayer({
-  transport: new WsTransport({ port: Number(process.env.PORTAL_PORT) }),
-  executor,
-});
+两种后端的关闭边界不同。SQLite 的 `close()` 一开始就拒绝新的 `capabilities()` 与 `transaction()` 调用，但会排空关闭前已准入的事务队列；正在执行的事务句柄在回调结束前仍可读写，回调结束后句柄失效，随后才关闭数据库。PostgreSQL 的 `close()` 一开始就拒绝新的入口以及现有句柄的后续读写。PostgreSQL 连接池关闭不代表非合作的 JavaScript Handler 已停止，也不证明已开始的数据库操作没有生效。
 
-await layer.start();
+PostgreSQL 后端测试需要 `MUD_TEST_POSTGRES_URL`，测试依赖 `READ COMMITTED` 会话默认值。故障注入要求 PostgreSQL 14+，因为测试使用带超时参数的 `pg_terminate_backend`；测试角色还须能创建、删除测试表并终止自己创建的连接。这些是测试环境要求，不代表生产环境的版本支持声明。
 
-process.once('SIGTERM', () => {
-  void layer.stop().then(() => process.exit(0));
-});
-```
+## 访问检查与登录
 
-Portal 不碰存储：这里没有任何 backend。`layer.start()` 会先拉起 Server，等它回 `prepared` 后自动发 `activate`，再等到 `ready` 才开始接受连接（SPEC 6.2，两阶段见 ADR-0007）。端口从部署环境读取；`timeoutMs` 必填，示例给了可运行的缺省值，取值语义见 `IpcExecutorOptions`，按部署调整。
+Handler 默认使用 `access: 'session'`。缺少 Session 的请求以 `AUTH_REQUIRED` 拒绝，且不会打开事务或执行 Handler。登录、注册等入口使用 `access: 'public'` 并显式设置 `mayChangeSession: true`；`ctx.bindSession(id)` 与 `ctx.unbindSession()` 只在请求成功后生效，因此失败的登录不会留下路由，失败的登出也不会移除现有路由。
 
-### Server（SQLite）
+凭据校验、用户数据、Session ID 的生成与保留策略均由消费方负责；框架不提供用户库或登录协议。注入的 `authorize(ctx, method, payload)` 在 Session 检查之后、事务之前运行，并受请求 deadline 约束；返回 false 时请求以 `FORBIDDEN` 拒绝，抛错时按 `INTERNAL_ERROR` 处理。授权策略不获得存储或 Session 变更能力。
 
-```ts
-import { runServerProcess } from 'mud-framework-core';
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
-
-try {
-  await runServerProcess({
-    createBackend: () =>
-      SqliteBackend.open({ filename: './data/world.sqlite' }),
-    extensions: [
-      {
-        name: 'players',
-        requires: { transactions: 'full', uniqueConstraint: true },
-        register: (registrar) => {
-          registrar.register(
-            'player.create',
-            async (ctx, payload) => {
-              const { name } = payload as { name: string };
-              await ctx.storage.execute(
-                'INSERT INTO players (name) VALUES (?)',
-                [name],
-              );
-              return { created: name };
-            },
-            { access: 'public' },
-          );
-        },
-      },
-    ],
-    timeoutMs: Number(process.env.REQUEST_TIMEOUT_MS ?? 5_000),
-  });
-} catch (error) {
-  // 启动或链路失败映射为非零退出，供进程管理与诊断识别。
-  console.error(
-    'server stopped abnormally:',
-    error instanceof Error ? error.message : String(error),
-  );
-  process.exitCode = 1;
-}
-```
-
-片段的前置条件是 `./data` 目录已存在，且数据库已有业务表 `players (name TEXT NOT NULL)`。`SqliteBackend.open` 既不创建父目录，也不创建业务 schema；目录缺失会导致打开失败，表缺失会让 `player.create` 返回 `INTERNAL_ERROR`。schema 初始化与迁移属于应用，必须在接受业务请求前完成；可放在 `createBackend` 中，但不得提前到 Portal 或 prepared 阶段。`examples/minimal/` 是可直接运行的版本，会在 `createBackend` 中建目录并用 `CREATE TABLE IF NOT EXISTS` 建表。
-
-### Server（PostgreSQL）
-
-PostgreSQL 后端只在 Server 的 `createBackend` 中打开；连接配置由部署环境注入，不进入框架代码。Portal 不直接访问存储。业务 schema 的初始化与迁移由应用负责，并须在接受业务请求前完成。PostgreSQL 业务 SQL 使用 `$1`、`$2` 等参数占位符，不能沿用 SQLite 的 `?`。
-
-部署差异与边界如下：
-
-- **事务并行度**：池大小 `max` 是事务并行度的上限，不是吞吐承诺；`max: 1` 等价于串行，不会获得并行收益。
-- **关闭语义**：`close()` 开始即拒绝新的 `capabilities()`、`transaction()` 入口和已有句柄的后续读写。池关闭不代表非合作的 JS Handler 已停止，也不代表在途数据库操作未生效。
-- **隔离级别**：实现不设置隔离级别，使用数据库会话默认值；`snapshotRead: false` 与此一致。部署方修改默认隔离级别会改变实际保证，需自行评估。
-- **原生错误**：SQLSTATE 位于驱动错误的 `errno`，`code` 是驱动码；框架不将它们映射为业务错误码。
-
-后端测试需要 `MUD_TEST_POSTGRES_URL`，测试默认使用 `READ COMMITTED`。故障注入测试需要 PostgreSQL 14+；测试角色须能创建表、删除表，并终止自己创建的连接。
-
-## 访问声明与登录装配
-
-Handler 默认 `access: 'session'`：请求没有 Session 时以 `AUTH_REQUIRED` 拒绝，且不会打开事务或执行 Handler。登录/注册这类入口声明 `access: 'public'` 并加 `mayChangeSession: true`，在 handler 内校验凭据后调用 `ctx.bindSession(id)`；绑定只在请求成功后生效。退出登录同理：public + `mayChangeSession: true` 的 handler 调 `ctx.unbindSession()`，成功后路由被移除，失败时保留。
-
-凭据校验、用户数据、Session ID 的生成与保留策略属于消费方，框架不提供用户库或登录协议。需要更细的授权判断时，把 `authorize(ctx, method, payload)` 传给 `runServerProcess`：它在 Session 检查之后、事务之前执行，只看到请求身份、`AbortSignal` 与日志器；返回 false 得到 `FORBIDDEN`，抛错按 `INTERNAL_ERROR` 处理，决策受请求 deadline 约束。
-
-`runServerProcess` 返回的 Promise 就是退出信号：收到 `shutdown` 并正常收尾时 resolve，启动失败或链路断开时 reject。入口脚本应把失败映射为非零退出码；Portal 也通过 IPC 断开与退出事件发现 Server 丢失。
+`runServerProcess` 返回的 Promise 表示 Server 的退出结果：正常关闭时 resolve，启动失败或 IPC 链路断开时 reject。消费方负责将异常退出映射为非零进程退出码；Portal 也会通过 IPC 断开与退出事件发现 Server 丢失。
 
 ## Server 主动事件
 
-Handler 可以在请求内声明事件，框架在请求成功提交后发送（ADR-0008）。`ctx.emit` 发给当前请求的连接；`ctx.emitToSession` 发给该 Session 当前的持有连接；`ctx.emitToSessions`（ADR-0009）一次把同一条事件投递给列表中的每个 Session——列表是业务维护的成员名单，框架不做事件授权：
+事件只在请求成功提交后发送，且响应先于该请求的事件。请求失败、超时、取消或回滚时，已声明事件全部丢弃。事件是 best-effort：不为离线目标排队、不因投递失败重试，也不改变请求结果。`eventId` 为 `${requestId}:${index}`，同一请求相同发射顺序的重放可能产生相同 ID；同一发射面向多个连接时也共享该 ID，因此去重只能在单个连接流内判断。
 
-```ts
-registrar.register('room.enter', async (ctx, payload) => {
-  const { roomId, sessionIds } = payload as {
-    roomId: string;
-    sessionIds: readonly string[];
-  };
-  // 成员与可见性由业务校验：框架不做事件授权。
-  ctx.emitToSessions(sessionIds, 'room.entered', { roomId });
-  ctx.emit('room.joined', { roomId });
-  return { roomId };
-});
-```
+`ctx.emit` 面向当前请求的连接，`ctx.emitToSession` 面向写出时该 Session 的当前持有连接，`ctx.emitToSessions` 面向业务提供的 Session 列表；空列表是 no-op，重复 Session ID 会重复投递。列表成员资格、可见性与事件授权均由业务负责，框架不做事件授权。事件帧使用 `{kind:'event', eventId, event, payload}`，不携带请求的 `id`，也不替代 `{id, ok, ...}` 响应帧；客户端必须容忍未知事件名与事件帧，不能因此断开连接。
 
-广播计入 `maxEventsPerRequest` 时按一次发射计 1 条，与目标数无关（ADR-0009）；每个 Session 的投递语义与 `emitToSession` 相同，重复 id 投递两次。
+`ServerProcessOptions.maxEventsPerRequest` 限制单请求的事件声明数量；三种发射方式共用额度，按请求重置，广播按一次发射计数，不按目标数计数。该配置必须是正的安全整数，非法值在启动期拒绝；未捕获的额度溢出会使请求以 `INTERNAL_ERROR` 失败，错误信息带实际配置值。上限增大会增加单请求事件量、IPC 传输量与缓冲占用，部署方须依据广播扇出、请求延迟与容器内存决定取值，而不能只按默认值推算容量。连接层的事件缓冲另有帧数与字节数上限，按各缓冲分别生效；新事件因帧数或字节数容量不足而无法入队时，以 `1013` 断开相应持有连接。Session 当前没有持有连接时，目标事件会被丢弃。客户端应重连并从业务权威状态恢复，不能继续依赖已经不完整的事件流。
 
-事件在 handler 内只进入缓冲：请求失败、超时、取消或回滚时全部丢弃，成功提交后才在响应之后发送。目标 Session 在实际写出前解析当前持有者，所以排队期间的重连会把事件改投新持有者；写出时没有持有者则丢弃。投递是 best-effort，不为离线目标排队、不因失败重试、不保证不重复；事件失败不会改变请求结果。
+## 健康与版本选择
 
-客户端收到两类下行帧。响应帧保持 `{id, ok, ...}`，事件帧是 `{kind:'event', eventId, event, payload}`：
+core 只提供同步健康快照，不提供 HTTP 端点或监控后端。快照返回后可能立即过期，只表达检查时刻的状态，不能替代请求准入判断，也不能证明关闭后的资源已释放。应用负责将快照接入自己的探针与监控；部署方负责日志收集、告警和探针暴露面。
 
-```ts
-socket.addEventListener('message', (event) => {
-  const frame = JSON.parse(event.data) as Record<string, unknown>;
-  if (frame.kind === 'event') {
-    // eventId 为 `${requestId}:${index}`；重放可能重复，可据此去重。
-    // 同一发射发给多个连接的帧携带同一 eventId，去重只在单个连接流内判断。
-    handleServerEvent(frame);
-    return;
-  }
-  handleResponse(frame);
-});
-```
+应用通过 `spawn` 选择 Server 入口，框架不识别、不传递或记录版本标识。蓝绿发布、热修与回滚策略由应用负责；`switchTo({ spawn })` 只编排进程替换，不解释入口间的兼容性。替换顺序与失败边界见 SPEC 6.2 与 ADR-0007。
 
-事件帧不携带请求的 `id`，也不替代响应：同一个请求先到响应、再到事件。客户端不得因为不认识的事件名或事件帧而断开连接。
+## 运行与关闭约束
 
-## 健康探针（应用层）
+**子进程必须是 Bun 进程。** `spawnBunServer` 使用 Bun IPC 序列化，只兼容其他 Bun 进程。用 Node 启动 Server 时，Portal 收不到预期 IPC 回调，最终会因启动等待超时失败。命令首项若使用裸命令名 `bun`，部署环境必须能通过 `PATH` 找到它；也可直接使用 Bun 可执行文件的明确路径。
 
-core 只提供同步快照，不提供 HTTP 端点（SPEC 6.6）。应用在自己的 HTTP 服务里把 `layer.health()` 映射为探针：`ready === true` 返回 200，否则 503；需要区分原因时把 `state` 与 `executor.state` 写进响应。快照会立即过期，只表达“此刻可以接活”，不能替代请求准入或 deadline。端点属于应用，`examples/minimal/src/portal.ts` 给出了完整实现。
+**子进程输出会进入 Portal 的输出流。** stdout 与 stderr 默认继承 Portal 对应流，Server 的框架日志默认写 stdout。若下游假设每行都是结构化日志，裸输出会导致解析失败；生产装配必须让 `runServerProcess` 的 logger sink 写 stderr，或确保下游能容忍非结构化行。应用诊断信息应写入 stderr。
 
-## 入口选择（应用层）
+**子进程诊断捕获是可选的。** 默认 stderr 直接继承，启动失败的细节只会出现在 Portal 控制台。需要从切换失败中读取子进程诊断时，部署方可启用 `stderrTailLines`；捕获的尾部会附在 `ServerExitInfo.stderrTail` 上，但不参与退出判定。捕获模式会把 stderr 原样转发到 Portal 的 stderr，并增加一条管道及有界的退出前排空等待。
 
-应用通过 `spawn` 闭包选择入口，框架不感知版本：`IpcExecutor` 与 `runServerProcess` 都不接受、不转发、不记录任何版本标识。发布策略（蓝绿、热修、回滚）由应用决定；`switchTo({ spawn })` 只编排进程替换，不解释入口之间的兼容性。替换顺序与失败边界见 SPEC 6.2 与 ADR-0007。
+**每个进程只能调用一次 `runServerProcess`。** `process.send` 及 IPC 生命周期事件是进程级资源；重复实例会争用同一条 IPC 链路，破坏单写者边界。需要多个 Server 时，每个实例必须使用独立 OS 进程。
 
-## 硬约束
+**Portal 的 `IpcExecutor.timeoutMs` 是请求结算的权威时限。** 发给 Server 的剩余预算只能收紧，不能放宽。Server 配置更大不能延长 Portal 请求时限；配置更小则 Server 先行超时。因此 Server 的 `timeoutMs` 不应小于 Portal 的配置。
 
-**子进程必须是 Bun 进程。** `spawnBunServer` 使用 `Bun.spawn` 的 `ipc` 选项，其序列化格式只与其他 Bun 进程兼容。用 `node` 启动 Server 不会报错：`process.send` 存在，消息被写入，但 Portal 收不到 IPC 回调，表现为启动一直等到 `startTimeoutMs` 才失败。`command` 的第一个元素按 `PATH` 解析，部署环境里 `bun` 必须在 `PATH` 上。
+**关闭不等于资源已确认释放。** Portal 的 `stop()` 停止接收输入并排空已接受工作；仍在 Session 屏障前、尚未调用 executor 的请求可能以 `FRAMEWORK_SHUTDOWN` 结束，排空超时后也可能以 `TRANSPORT_CLOSED` 结算。`FRAMEWORK_SHUTDOWN` 不携带阶段信息，不能仅凭该错误码安全重试。随后执行器在有界预算内关闭 Server；Server 排空工作并关闭后端，Portal 再有界等待进程退出，必要时终止并再次等待。执行器或传输关闭失败、超时会传播；两者都失败时以 `AggregateError` 报告。`stopped` 状态不证明资源已释放。外部停止时限必须覆盖连接层排空、执行器关闭与传输关闭的完整上界，`IpcExecutor.closeBudgetMs` 只覆盖其中的执行器阶段。
 
-**子进程的 stdout 默认混入框架日志。** `spawnBunServer` 让子进程的 stdout/stderr 继承 Portal 的对应流（stdin 被忽略），IPC 走独立通道。往 stdout 写不会破坏消息，但会把裸行混进 Portal 的输出流；若下游按行解析结构化日志，混入的裸行会让解析失败。框架自身的 Server 日志默认写 stdout，因此**生产装配 MUST 给 `runServerProcess` 传一个 `sink` 写 stderr 的 logger，或保证下游不假设每行都合法**；应用自己的诊断信息用 `console.error`。
+Portal 崩溃会断开 Server 的 IPC 链路。Server 会在共享的中止预算内尝试排空在途请求并关闭后端；失败仍会导致入口 Promise reject，且不代表后端已确认关闭。未确认输入随 Portal 丢失。只有已观测到旧 Server 退出，框架才会解除写者屏障；退出未确认或结果为 `observed: false` 时不得启动新的写者，部署方须处理无法自动恢复的情况。
 
-**启动失败时想从代码里拿到子进程的诊断，给 spawn 传 `stderrTailLines`。** 默认不捕获：stderr 直接继承，Server 因语法错误或模块缺失起不来时，真正的原因只在 Portal 控制台上，`switchTo` 只能 reject 一句没有细节的消息。传 `stderrTailLines: 20` 后 `spawnBunServer` 改为 pipe stderr，保留末尾 20 行并通过 `ServerExitInfo.stderrTail` 暴露；`switchTo` 的失败消息会附带这段文本。为了不改变运维的可见性，捕获模式会把每一块 stderr 原样转发回 Portal 的 stderr（不是经 logger，因此不会被日志级别或自定义 sink 吞掉），所以两种模式在控制台上看到的内容一致。代价是多一条管道与一次最多 `STDERR_DRAIN_GRACE_MS` 的退出前排空等待（默认值见常量定义）；尾部只是诊断，不参与退出判定。
+## 部署边界
 
-**一个进程只能有一个 `runServerProcess`。** `process.send` 与 `message`/`disconnect` 事件是进程级的，一个进程只有一条到父进程的 IPC 链路。第二次调用会同步抛出以 `a process channel already exists` 开头的错误，而不是让两个实例把同一条消息处理两遍——那等于两个存储写者（INV-002）。需要多个 Server 就启动多个 OS 进程，每个 Portal 只拉起一个。
+**TLS 与认证各自独立。** 明文 WebSocket 不得暴露在不可信网络；部署方必须在不可信网络前终止 TLS，可由反向代理完成，也可由具体传输实现完成。证书、密钥与监听暴露面由选定的 TLS 终止方负责；反向代理应转发到回环地址，健康端点只应置于受保护网络或 TLS 之后。反向代理必须支持并正确转发 WebSocket Upgrade；仅完成 TLS 终止和普通 HTTP 转发不足以建立 WebSocket 连接。core 与 `WsTransport` 不承担 TLS，TLS 也不替代消费方的认证与授权策略。
 
-**Portal 的 `timeoutMs` 是权威。** Portal 侧 `IpcExecutor` 的 `timeoutMs` 决定请求何时在 Portal 结算；发给 Server 的 `timeoutMs` 是“从发送那一刻起还剩多少预算”，Server 只会在自身配置与后端声明之上再收紧，不会放宽。Server 侧配得比 Portal 大没有意义，配得小则先于 Portal 生效；部署时应让 Server 的 `timeoutMs` 不小于 Portal 的。
+**连接数与请求缓冲是准入上限。** `ConnectionLayerOptions.maxConnections` 限制活跃连接数；达到上限的新连接以 `1013` 关闭，不进入请求处理。它不限制业务 Session 生命周期。`IpcExecutorOptions.maxPending` 限制 Portal 未确认请求总数，超限请求以 `FRAMEWORK_QUEUE_FULL` 拒绝；Server 未就绪时，每个请求仍受自己的 deadline 限制。
 
-## 部署检查清单
+**重启退避必须在计时器可表示范围内。** 显式 `maxRestartBackoffMs` 必须是安全整数，且不小于 `restartBackoffMs`，上限为 `2^31−1` 毫秒。Bun 会把超出该上限的定时器延时钳制为 1 毫秒，因此更大的值会颠倒等待意图。显式 `stableResetMs` 由调用方保证不小于 `timeoutMs` 与 `maxRestartBackoffMs`。
 
-- **TLS 终止**：不得把明文 WS 直接暴露到不可信网络。部署方必须在不可信网络前终止 TLS（对外 WSS）：推荐由反向代理前置终止，或由具体传输实现自行终止。core 与 `WsTransport` 都不承担 TLS，`WsTransport` 没有 `tls` 选项；TLS 落点见 SPEC 5.2。
-- **回环转发**：反向代理转发到 `WsTransport` 时指向 `127.0.0.1`；健康端点同样只放在受保护网络或 TLS 之后，不要单独暴露明文端口。
-- **TLS 不是鉴权**：TLS 只保护链路，访问检查与 `authorize` 策略仍由消费方注入（SPEC 3.7）。终止 TLS 不改变 `AUTH_REQUIRED` / `FORBIDDEN` 的语义，也不改变 Envelope 线格式（SPEC 5.4）。
-- **Portal 崩溃**：Server 的 IPC 链路断开，日志出现 `IPC_CHANNEL_CLOSED`（`reason: process disconnected`）；Server 在共享的中止预算内尝试排空在途请求并关闭后端，超时或失败会记录日志，随后 `runServerProcess` 仍以 `ServerChannelClosedError` reject；该 rejection 不代表后端已确认关闭。入口脚本应把它映射为非零退出码，让 Portal 看见“异常结束”而不是“正常关闭”。未确认输入随 Portal 一起丢失，这是 SPEC 6.1 允许的。
-- **`stop()` 的语义**：Portal 停止接受输入，排空已接受的输入；仍在 Session 屏障前、尚未调用 executor 的请求以 `FRAMEWORK_SHUTDOWN` 结束，排空等待超时后清空连接表时可能落 `TRANSPORT_CLOSED`（SPEC §6.3、§7.1）。随后执行器关闭 Server：声明 `shutdown` 预算，Server 在该预算内排空并关闭存储、回 `closed`，Portal 再有界等待实际退出，必要时 kill 后再等。所有关闭等待都有界；执行器或传输的关闭失败、超时都会被传播（两者同时失败为 `AggregateError`），`stopped` 状态不代表资源已确认释放，重复 `stop()` 返回同一结果。退出仍未确认时保留写者屏障并拒绝关闭，`ConnectionLayer` 在尽力关闭传输后传播失败。`FRAMEWORK_SHUTDOWN` 本身没有阶段信息，不能仅凭它安全重试。外部停止时限必须覆盖连接层排空、执行器关闭、传输关闭三段完整上界，公式见 ADR-0004；`IpcExecutor.closeBudgetMs` 只是中间一段的预算。
-- **确认没有孤儿进程**：`process.kill(pid, 0)` 抛 `ESRCH` 可用于检查该 pid 已消失。`pid` 来自 `prepared`/`ready` 消息。框架内部只有 `observed: true` 的退出确认才解除写者屏障；等待超时说明尚未确认，不能仅凭日志诊断进程不可中断。迟到确认只允许在执行器尚可恢复时解除屏障；一次性 `observed: false` 不保证自动恢复，需要部署方处理。
-- **`maxPending`**：Portal 未确认缓冲的硬上限（默认值见 `IpcExecutorOptions`），超出后请求以 `FRAMEWORK_QUEUE_FULL` 拒绝。deadline 在 Server 未就绪或不可用时仍会结算请求，只限制单条请求的驻留时间；总数上限控制同时在途的数量，不能用来延长 deadline。
-- **`maxRestartBackoffMs`**：崩溃重启退避的上限，默认 5000ms（见 `IpcExecutorOptions`）。显式值必须是 1 到 2^31−1 的安全整数，且不小于 `restartBackoffMs`；超过 2^31−1 的值在构造期抛错（Bun 会把更大的延时钳制为 1ms），不能用来延长等待。调高上限时默认稳定窗口随之取 `max(30_000, timeoutMs, maxRestartBackoffMs)`，显式 `stableResetMs` 则需调用方自行保证不小于 `timeoutMs` 与该上限（ADR-0004）。
-- **`maxConnections`**：连接层同时接纳的活跃连接上限（默认值见 `ConnectionLayerOptions`）。达到上限后，新连接以 WebSocket close code `1013`（Try Again Later）关闭，不进入请求处理；连接断开才释放名额。它是准入上限，不是业务 Session 的生命周期限制。
-- **`eventSendTimeoutMs`**：所有下行帧写出的上界——事件帧与响应帧共用同一个界（取值顺序与余量理由见 SPEC §3.8、§5.2；默认值见 `ConnectionLayerOptions`）。它约束的是写出，不是断线：帧已开始写出后，断线不会提前释放串行位，因为字节可能已经写出（SPEC §3.8）。显式配置不得超过 Bun `setTimeout` 可接受的最大延时（2^31−1 ms，内部上限），否则构造时抛错——超过该值时 Bun 会把定时器钳制为 1ms，最长与最短的界会互换。
-- **`maxQueuedEvents` / `maxQueuedEventBytes`**：每一处事件缓冲的上界（帧数与编码后的字节数，默认值见 `ConnectionLayerOptions`），上界语义、溢出断开、无 holder 时的丢弃与请求终态见 SPEC §3.8。客户端看到 `1013` 应重连并从权威状态恢复，而不是在原连接上继续操作一个已经失真的事件流。
-- **`ServerProcessOptions.maxEventsPerRequest`**：`runServerProcess` 的单请求事件上限，默认 1024；`ctx.emit`、`ctx.emitToSession` 与 `ctx.emitToSessions` 共用这个额度，按请求重置。必须是大于等于 1 的安全整数，非法值在启动期拒绝。Handler 未捕获溢出错误时请求以 `INTERNAL_ERROR` 失败，错误信息带实际配置值；一条广播无论目标多少都只占 1 个额度（ADR-0009），扇出的投递放大由连接层事件缓冲的上界约束（上面的 `maxQueuedEvents` / `maxQueuedEventBytes`）。调高前先测量：上限会放大单请求的事件帧数、Portal 与 Server 之间的 IPC 传输量以及连接层事件缓冲的占用，进而影响请求延迟与进程 RSS。依据实际广播扇出和容器内存验证后再调整，不要只按默认值推算容量。
-- **事件内存包络**：框架只保证每处缓冲各自有界，进程总量要部署方自己算。量级估算 ≈ `maxConnections × maxQueuedEventBytes × 2`：两处缓冲可同时攒满——该 Connection 的事件队列一份，它那个 Session 的待投递队列一份；两处装的是不同的帧，同一帧不会被重复计数。这是量级估算而非严格上界。部署时必须按实际连接数与容器内存下调这两个选项之一，不能假设默认值安全。
-- **事件积压告警**：聚合事件缓冲总字节达到或超过 `eventBacklogWarnBytes`（默认值见 `DEFAULT_EVENT_BACKLOG_WARN_BYTES`）时记一条 `EVENT_BACKLOG_HIGH` warn，带 `bytes`、`frames`、`activeConnections` 与 `warnBytes`。同一段积压只报一次，聚合总量回落到零才重新武装。这是观测信号，不拒绝、不丢弃、不延迟任何事件；按容器内存的几分之一设置它，让它早于 OOM 触发。单连接积压由上面的 `1013` 断开处理，这条告警看的是所有连接加起来的内存占用。
-- **出站队列有界**：传输实现必须限制每个连接的出站缓冲；慢客户端积压到上限时会被关闭，而不是无限占用 Portal 内存（SPEC 5.2）。
-- **WS 传输容量配置**：`maxMessageBytes`（单条消息上限，双向）、`idleTimeoutSeconds`（空闲超时）、`maxQueuedFrames` 与 `maxQueuedBytes`（每连接出站队列的帧数与字节数上限，溢出时失败并断开该连接，SPEC 5.2）。默认值见 `WsTransportOptions` 及 `resolveWsTransportSettings` 的默认常量；`maxQueuedBytes` 不得小于 `maxMessageBytes`。
+**下行帧写出必须有界。** `eventSendTimeoutMs` 同时约束事件帧与响应帧写出，不表示断线检测；帧开始写出后，连接断开不能提前释放串行写出位，因为数据可能已经写出。显式值必须是不小于 1 的有限数，且不超过 `2^31−1` 毫秒；超过时构造失败，避免 Bun 将长延时钳制为 1 毫秒。
 
-### TLS 终止配置要点
+**每处事件缓冲必须有界，进程总量由部署方控制。** `maxQueuedEvents` 与 `maxQueuedEventBytes` 分别限制各事件缓冲的帧数与编码后字节数；上限不是进程级汇总值。Session 待投递队列没有 holder 时无法断开连接，目标按缺失丢弃。聚合积压达到 `eventBacklogWarnBytes` 时只记录 `EVENT_BACKLOG_HIGH`，不拒绝、不丢弃也不延迟事件；阈值应由部署方按容器内存设置，并早于 OOM 触发。进程事件内存的量级估算为 `maxConnections × maxQueuedEventBytes × 2`，其中 2 表示 Connection 事件队列与 Session 待投递队列可能同时积压不同帧；同一帧不会在两个缓冲中重复计数。这是估算而非严格上界，默认配置不保证适合任意容器。
 
-反向代理终止 TLS 只需要三件事：对外只监听 TLS 端口、转发 WebSocket upgrade 头、后端只监听回环地址。把下列配置中的 `<portal-port>` 换成 Portal 实际监听端口。
-
-- nginx：`listen 443 ssl;` 配 `ssl_certificate` / `ssl_certificate_key`；`location /` 使用 `proxy_http_version 1.1;`、`proxy_set_header Upgrade $http_upgrade;`、`proxy_set_header Connection "upgrade";`，转发到 `http://127.0.0.1:<portal-port>`。
-- Caddy：`example.com { reverse_proxy 127.0.0.1:<portal-port> }`；证书申请与续期由 Caddy 负责。
-
-具体传输实现自行终止 TLS 时，证书、密钥与监听暴露面由该实现负责；core 不读取任何 TLS 配置。
-
-## 常见错误
-
-| 现象                                                                         | 原因与处理                                                                                                          |
-| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| 启动很慢然后失败，日志有 `ipc channel disconnected` 与 `server process lost` | 入口脚本路径写错，子进程以 `Module not found` 退出。检查 `spawn` 的 `command`。                                     |
-| Server 反复重启，同一条请求反复失败                                          | Server 起来后崩溃，退避在稳定窗口前不会重置。修掉崩溃原因；重放预算耗尽后请求以 `FRAMEWORK_REPLAY_EXHAUSTED` 结束。 |
-| 恢复语义失效，Portal 崩溃后已写入数据无法重放                                | Portal 里直接开了存储。存储只能出现在 Server 的 `createBackend` 里（INV-002）。                                     |
-| `start()` 一直等到 `startTimeoutMs` 才失败                                   | 用 Node 启动了 Server。IPC 只在 Bun 进程之间兼容。                                                                  |
+**传输自身也必须限制出站容量。** WebSocket 的 `maxMessageBytes` 限制单条消息大小，`idleTimeoutSeconds` 限制空闲时长，`maxQueuedFrames` 与 `maxQueuedBytes` 限制每连接出站队列。慢客户端达到容量上限时必须失败并断开，而不能无限占用 Portal 内存；`maxQueuedBytes` 不得小于 `maxMessageBytes`。具体值由部署方按消息规模与资源预算决定。
