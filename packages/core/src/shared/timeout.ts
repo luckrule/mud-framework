@@ -57,7 +57,7 @@ interface Flight {
 }
 
 /**
- * A lazily-armed single deadline for bounded writes (SPEC 3.8), shared by every
+ * A lazily-armed single deadline for bounded writes, shared by every
  * write one serialized writer performs. It replaces a fresh `setTimeout` +
  * `Promise.race` per write: the timer is armed when the first bounded write of
  * a busy stretch needs it and stays armed across the writes that follow, whose
@@ -69,7 +69,7 @@ interface Flight {
  * while writes that settle need no timer work at all.
  *
  * `wait` MUST have at most one caller at a time: the bound is per serialized
- * writer (a connection's single writer, SPEC 3.8), whose drain turn awaits
+ * writer (a connection's single writer), whose drain turn awaits
  * each request's reply and each event frame to completion before starting the
  * next one. The writer disarms the timer when its drain ends, so an idle
  * writer leaves no timer behind that could hold the process open.
@@ -169,7 +169,7 @@ export function elapsedMs(startedAt: number): number {
  * Caps `overrideMs` by `ceilingMs`. Only a smaller usable value wins: the
  * ceiling is the promise already made — the dispatcher's configured timeout or
  * this executor's established portal deadline — so a caller-supplied override
- * may tighten it but never relax it (SPEC 3.4).
+ * may tighten it but never relax it.
  *
  * An unusable override (NaN, zero, negative, Infinity) is ignored rather than
  * propagated: `setTimeout(NaN)` fires on the next tick, so a bad override would
@@ -190,7 +190,7 @@ export function tightenTimeout(
 }
 
 /**
- * SPEC 3.4: the shorter of the Portal ceiling and the backend's declaration
+ * The shorter of the Portal ceiling and the backend's declaration
  * wins. The protocol requires a positive finite `timeoutMs`, so a backend that
  * declares 0 or a negative ceiling degrades to the shortest expressible
  * timeout instead of producing an invalid request message.

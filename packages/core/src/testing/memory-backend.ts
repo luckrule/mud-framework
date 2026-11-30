@@ -23,7 +23,7 @@ const DEFAULT_CAPABILITIES: StorageCapabilities = {
   transactions: 'full',
   concurrency: 'pooled',
   snapshotRead: true,
-  // Nothing enforces constraints here; claiming true would overstate (SPEC 4.5).
+  // Nothing enforces constraints here; claiming true would overstate.
   uniqueConstraint: false,
   maxTransactionDurationMs: Number.POSITIVE_INFINITY,
 };
@@ -31,7 +31,7 @@ const DEFAULT_CAPABILITIES: StorageCapabilities = {
 /**
  * Test double for the execution model: it reports transaction outcomes but
  * stores nothing, so `query`/`execute` delegate to an injected handler instead
- * of pretending to parse SQL (SPEC 4.5 requires framework tests to use it).
+ * of pretending to parse SQL.
  */
 export class MemoryStorageBackend implements StorageBackend {
   private readonly declared: StorageCapabilities;
@@ -56,7 +56,7 @@ export class MemoryStorageBackend implements StorageBackend {
     if (this.declared.concurrency !== 'single') {
       return this.run(fn);
     }
-    // A 'single' backend must never interleave transactions (INV-017).
+    // A 'single' backend must never interleave transactions.
     const result = this.queue.then(() => this.run(fn));
     this.queue = result.catch(() => undefined);
     return result;

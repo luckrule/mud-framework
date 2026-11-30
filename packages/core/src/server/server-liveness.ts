@@ -16,8 +16,8 @@ export interface ParentWatchOptions {
  * Watches for the Portal dying without closing the link. `process.ppid` is
  * read on an interval because an abrupt parent death (SIGKILL) reparents this
  * process without firing `disconnect`; without the poll the orphan would keep
- * running and, worse, keep writing to storage beside the next Server
- * (INV-002). The timer is unref'd so it never keeps the process alive.
+ * running and, worse, keep writing to storage beside the next Server.
+ * The timer is unref'd so it never keeps the process alive.
  */
 export class ParentWatch {
   private timer: ReturnType<typeof setInterval> | undefined;

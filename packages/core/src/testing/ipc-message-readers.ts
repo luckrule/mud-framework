@@ -36,7 +36,7 @@ export function expectOnlyHello(server: FakeServerProcess): void {
 
 /**
  * Asserts the completed two-phase handshake and nothing else: `hello` followed
- * by `activate` (ADR-0007). A request at this point would mean the Portal
+ * by `activate`. A request at this point would mean the Portal
  * delivered before `ready`.
  */
 export function expectHandshake(server: FakeServerProcess): void {

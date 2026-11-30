@@ -24,7 +24,7 @@ import {
   upsertPlayerLogin,
 } from './world.ts';
 
-/** Wire payloads of the Server events this Extension emits (ADR-0008). */
+/** Wire payloads of the Server events this Extension emits. */
 export interface RoomMoveEvent {
   readonly player: string;
   readonly direction: string;
@@ -69,7 +69,7 @@ export function gameExtension(version: GameVersion = 'v1'): Extension {
           const name = readName(payload);
           // Stable per name: the same player logging in on a new connection
           // rebinds this Session, and the Portal takes the route over from the
-          // previous connection (SPEC 3.2). Replay is an upsert.
+          // previous connection. Replay is an upsert.
           const sessionId = `player:${name}`;
           const player = await upsertPlayerLogin(
             ctx.storage,

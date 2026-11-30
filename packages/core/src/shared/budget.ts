@@ -1,7 +1,7 @@
 /**
  * The time budgets the Portal spends on a Server, kept apart from the state
  * machine that spends them: the defaults, the constants the close formula is
- * built from, and the formula itself (ADR-0004).
+ * built from, and the formula itself.
  */
 
 /** Max replays of one request before it reaches a terminal state. */
@@ -59,7 +59,7 @@ export const SHUTDOWN_ACK_SLACK_MS = 250;
 export const DEFAULT_MAX_PENDING = 10_000;
 
 /**
- * The sequential waits a close performs, summed. See ADR-0004.
+ * The sequential waits a close performs, summed.
  *
  * 1. interrupt a `switchTo` in flight and wait for it to release its staged
  *    process — `shutdownTimeoutMs` (see `abortSwitchForClose`);

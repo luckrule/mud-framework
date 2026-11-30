@@ -37,8 +37,8 @@ export function report(
     // The outcome already has the shape of the message's payload half, so it
     // is spread rather than copied field by field. An unchanged success
     // carries `sessionChange: undefined` as an own property, which every
-    // channel either drops (JSON) or keeps with the same meaning as absence
-    // (SPEC 2). Events are not part of the result message (ADR-0008): they
+    // channel either drops (JSON) or keeps with the same meaning as absence.
+    // Events are not part of the result message: they
     // follow it as separate messages, so the field is removed here.
     const { events: _events, ...wireOutcome } = outcome;
     return deps.send({ ...resultEnvelope(message), ...wireOutcome }, 'result');
@@ -56,9 +56,9 @@ export function report(
 }
 
 /**
- * Sends one request's events, in order, after its result (ADR-0008). Each
+ * Sends one request's events, in order, after its result. Each
  * buffered emission crosses as one message no matter how many targets it
- * carries (ADR-0009): a broadcast costs one `send`, and the Portal expands it.
+ * carries: a broadcast costs one `send`, and the Portal expands it.
  *
  * Best effort: a failed result drops every event because the caller that
  * would interpret them never saw the request succeed; a single failed event
@@ -92,8 +92,7 @@ export function sendEvents(
     if (!deps.send(eventMessage(eventId, event), 'event')) {
       // The entry identity's `sessionId` names the Session the request
       // entered with, not the event's delivery target; the target fields
-      // carry a `target` prefix so the two cannot be read as the same thing
-      // (SPEC 7.1).
+      // carry a `target` prefix so the two cannot be read as the same thing.
       deps.logger.warn(
         {
           ...fields,
@@ -110,7 +109,7 @@ export function sendEvents(
 }
 
 /**
- * The delivery targets of one event as log fields (SPEC 7.1). A single-target
+ * The delivery targets of one event as log fields. A single-target
  * emission names that target; a broadcast names the first target plus
  * `targetCount`, because the whole message — every target on it — was lost
  * together. `EVENT_SEND_FAILED` lines also carry the request's entry

@@ -11,7 +11,7 @@ const QUIET_RESET_MS = 60_000;
 
 /**
  * Buckets held at once. One bucket per (reason, target kind, id) keeps a line's
- * `connectionId`/`sessionId` truthful (SPEC 7.1), so the table is bounded by
+ * `connectionId`/`sessionId` truthful, so the table is bounded by
  * distinct targets rather than by drop count — and `emitToSession` accepts any
  * id, so it needs a cap of its own. 4096 covers a room-sized fan-out with room
  * to spare while staying a few hundred KiB of state.
@@ -42,7 +42,7 @@ interface DropBucket {
 }
 
 /**
- * Aggregates `EVENT_DROPPED` per reason, target kind and id (SPEC 7.1).
+ * Aggregates `EVENT_DROPPED` per reason, target kind and id.
  *
  * A missing target or a closed connection can recur at emission rate when a
  * room keeps broadcasting to Sessions nobody holds, so one line per drop turns
@@ -60,7 +60,7 @@ interface DropBucket {
  * attribute the whole batch to a single event id.
  *
  * Aggregation is logging only. The disconnect an overflow causes is one
- * `EVENT_BACKLOG_DISCONNECTED` line (SPEC 3.8) and does not go through this log;
+ * `EVENT_BACKLOG_DISCONNECTED` line and does not go through this log;
  * the frames still queued on the closed connection do, because each of them is
  * an unwritten event whose loss the operator has to see. Their count is bounded
  * by the queue bound, so the aggregation turns them into a handful of lines.

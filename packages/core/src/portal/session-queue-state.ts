@@ -9,7 +9,7 @@ import type { EventWrite } from './event-write.ts';
 /**
  * One Session-addressed frame waiting for that Session's serial slot.
  * `bytes` is charged against the Session queue's own bound from acceptance
- * until the frame is handed to a connection queue (SPEC 3.8).
+ * until the frame is handed to a connection queue.
  */
 export interface SessionQueuedEvent {
   readonly event: ServerEvent;
@@ -34,7 +34,7 @@ export interface SessionEventQueue {
   /**
    * The frame the pump holds right now: shifted out of `entries`, so no longer
    * counted by `frames`/`bytes`, and either waiting in a connection queue or
-   * between buffers during a takeover redelivery (SPEC 3.8).
+   * between buffers during a takeover redelivery.
    */
   inHand: InHandFrame | undefined;
 }

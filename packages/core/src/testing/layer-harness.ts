@@ -47,7 +47,7 @@ export async function harness(
     maxQueuedPerConnection?: number;
     shutdownTimeoutMs?: number;
     maxConnections?: number;
-    /** Access policy handed to the dispatcher (SPEC 3.7). */
+    /** Access policy handed to the dispatcher. */
     authorize?: ConstructorParameters<typeof Dispatcher>[0]['authorize'];
   } = {},
 ): Promise<Harness> {

@@ -34,7 +34,7 @@ export interface ShutdownHost {
    * The recovery barrier's terminal transition. A confirmed close releases it,
    * so health converges to `closed`; a close that could not confirm every
    * exit must keep reporting `blocked`, because it is the only observable
-   * signal that a writer may still be alive (INV-002).
+   * signal that a writer may still be alive.
    */
   readonly recovery: { clear(): void; block(): void };
   /**
@@ -61,7 +61,7 @@ export interface ShutdownHost {
  * first so nothing new is accepted, the switch is interrupted before the drain
  * so it cannot spawn beside the process being closed, undelivered requests fail
  * before the drain (they cannot complete), and the status only becomes `closed`
- * after the process exit was confirmed (INV-002). Callers memoise this, so it
+ * after the process exit was confirmed. Callers memoise this, so it
  * runs once per executor.
  */
 export async function doClose(host: ShutdownHost): Promise<void> {
@@ -71,11 +71,11 @@ export async function doClose(host: ShutdownHost): Promise<void> {
   host.waiters.clearStartTimer();
   // A switch in flight must not keep spawning, activating or restarting: it is
   // interrupted here and its staged process abandoned, so `close()` ends with
-  // at most one Server to shut down and no orphan writer (INV-002).
+  // at most one Server to shut down and no orphan writer.
   await host.versionSwitch.abortSwitchForClose();
   // A Request that never reached a live Server cannot complete, so it fails
   // now instead of burning its whole deadline. Delivered ones are given
-  // until their deadline to settle (SPEC 6.3 step 3).
+  // until their deadline to settle.
   host.ledger.failUndelivered('executor closing before delivery');
   // Bounded by the same budget as the rest of the shutdown. An unbounded wait
   // here used to mean "as long as the longest request deadline", so a
@@ -119,7 +119,7 @@ export async function doClose(host: ShutdownHost): Promise<void> {
   );
   if (!currentExited || !abandonedExited) {
     // An unconfirmed exit leaves a possible writer behind: the executor must
-    // keep reporting `blocked` rather than converge to `closed` (INV-002).
+    // keep reporting `blocked` rather than converge to `closed`.
     host.recovery.block();
     throw new Error('ipc executor close could not confirm all server exits');
   }
@@ -210,8 +210,8 @@ async function shutdownServer(host: ShutdownHost): Promise<boolean> {
     }
   }
   // A `closed` message says the Server finished its work, not that the
-  // process is gone; the storage must not be reopened while it lingers
-  // (INV-002). This also covers a process that was already killed from the
+  // process is gone; the storage must not be reopened while it lingers.
+  // This also covers a process that was already killed from the
   // channel-loss path. Waiting is bounded, and a lingering process is logged.
   //
   // `close()` must not return while the Server may still be writing: a caller

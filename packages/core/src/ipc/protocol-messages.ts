@@ -1,5 +1,5 @@
 /**
- * Portal <-> Server IPC protocol (ADR-0002).
+ * Portal <-> Server IPC protocol.
  *
  * This is a different protocol from the client wire format in
  * `shared/codec.ts`: that one is JSON over a Transport, this one is an object
@@ -18,7 +18,7 @@ export interface HelloMessage {
 
 /**
  * Server -> Portal: the handshake was accepted and the Server is waiting for
- * activation (ADR-0007).
+ * activation.
  *
  * Nothing that can write storage exists yet: no backend, no Extension, no
  * handler. `pid` names the process so a Portal can observe the restart.
@@ -29,10 +29,10 @@ export interface PreparedMessage {
 }
 
 /**
- * Portal -> Server: open storage and become ready (ADR-0007).
+ * Portal -> Server: open storage and become ready.
  *
  * Sent only after the previous Server process is known to be gone, so the
- * storage never has two writers (INV-002). The Server answers with `ready`.
+ * storage never has two writers. The Server answers with `ready`.
  */
 export interface ActivateMessage {
   readonly type: 'activate';
@@ -48,19 +48,19 @@ export interface RequestMessage extends RequestIdentity {
    */
   readonly payload: unknown;
   readonly timeoutMs: number;
-  /** 0 on first delivery; incremented by Portal on each replay (SPEC 7.3). */
+  /** 0 on first delivery; incremented by Portal on each replay. */
   readonly replayCount: number;
 }
 
 /**
  * Portal -> Server: the Request was disconnected or timed out, stop work.
- * Carries no acknowledgement of its own: only `result` confirms a Request
- * (SPEC §2), so Portal drops its own bookkeeping when it sends this.
+ * Carries no acknowledgement of its own: only `result` confirms a Request,
+ * so Portal drops its own bookkeeping when it sends this.
  */
 export interface CancelMessage {
   readonly type: 'cancel';
   readonly requestId: string;
-  /** Framework error code, e.g. `FRAMEWORK_TIMEOUT` (SPEC 7.2). */
+  /** Framework error code, e.g. `FRAMEWORK_TIMEOUT`. */
   readonly code: string;
 }
 
@@ -121,7 +121,7 @@ export interface ClosedMessage {
 }
 
 /**
- * Server -> Portal: one event a committed request emitted (ADR-0008).
+ * Server -> Portal: one event a committed request emitted.
  *
  * A separate message rather than a field on `result` because the two have
  * different delivery rules: a result is owed to a waiting caller, an event is
@@ -129,7 +129,7 @@ export interface ClosedMessage {
  * request. `eventId` is `${requestId}:${index}`; a replay that emits in the
  * same order produces the same ids, so clients can dedupe.
  *
- * One emission is one message regardless of its width (ADR-0009): `targets`
+ * One emission is one message regardless of its width: `targets`
  * lists every address it goes to, so a broadcast crosses once and the Portal
  * expands it. A single-target emission is a one-element list. Every delivery
  * of the emission shares the one `eventId`; dedupe is judged within one

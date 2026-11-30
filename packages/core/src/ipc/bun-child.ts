@@ -16,7 +16,7 @@ export interface ProcessChannelOptions {
  * The one channel this process owns, if any. `process.send` and the
  * `message`/`disconnect` events are process-global, so a second channel would
  * add a second listener and deliver every inbound message to both — the
- * two-writer defect INV-002 exists to prevent. A process therefore has at most
+ * two-writer defect. A process therefore has at most
  * one channel, and a second construction is a modelling error, not a case to
  * support.
  */
@@ -24,7 +24,7 @@ let processChannel: IpcChannel | undefined;
 
 /**
  * The Server side of the real Portal <-> Server link: `process.send` plus the
- * `message`/`disconnect` events of a Bun child process (ADR-0002).
+ * `message`/`disconnect` events of a Bun child process.
  *
  * At most one per process: a second call throws, because a process has exactly
  * one IPC link to its parent (`process.send` is process-global). Two Server

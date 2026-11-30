@@ -7,7 +7,7 @@ export type DegradationCapability =
   | 'uniqueConstraint';
 
 export interface Degradation {
-  /** The capability that is weaker than its strongest level (SPEC 4.2). */
+  /** The capability that is weaker than its strongest level. */
   readonly capability: DegradationCapability;
   /** What the backend declares. */
   readonly declared: string | boolean;
@@ -16,8 +16,8 @@ export interface Degradation {
 }
 
 /**
- * Lists the capabilities `declared` falls short of, one entry per dimension
- * (SPEC 4.3). Empty means the backend offers every capability at full strength,
+ * Lists the capabilities `declared` falls short of, one entry per dimension.
+ * Empty means the backend offers every capability at full strength,
  * so nothing is degraded and nothing needs warning about.
  */
 export function degradations(declared: StorageCapabilities): Degradation[] {

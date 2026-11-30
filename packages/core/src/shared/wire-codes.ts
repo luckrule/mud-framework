@@ -1,40 +1,40 @@
 import { messageOf } from './validation.ts';
 
 /*
- * The wire codes (SPEC 7.2). `CODES` is the only place a code string is
+ * The wire codes. `CODES` is the only place a code string is
  * written: the named exports and `WIRE_CODES` both derive from it, so adding a
  * code is one edit and the classification follows without a second list.
  *
- * The key order is SPEC 7.2 order, and it is also `WIRE_CODES` order: JS
+ * The key order is also `WIRE_CODES` order: JS
  * preserves insertion order for string keys, so `Object.values` yields the
  * documented order without a separate ordered list to keep in sync.
  *
  * The values themselves are the contract: renaming one is a breaking change
  * for every downstream that keys on it, and a new meaning needs a new name
- * rather than a reused one (INV-014, SPEC 7.2).
+ * rather than a reused one.
  */
 const CODES = {
-  /** SPEC 7.2: the request exceeded its deadline. */
+  /** The request exceeded its deadline. */
   FRAMEWORK_TIMEOUT: 'FRAMEWORK_TIMEOUT',
-  /** SPEC 7.2/3.5: the input queue was full, so the request was refused. */
+  /** The input queue was full, so the request was refused. */
   FRAMEWORK_QUEUE_FULL: 'FRAMEWORK_QUEUE_FULL',
-  /** SPEC 7.2/6.3: the framework is stopping; execution outcome is not guaranteed. */
+  /** The framework is stopping; execution outcome is not guaranteed. */
   FRAMEWORK_SHUTDOWN: 'FRAMEWORK_SHUTDOWN',
-  /** SPEC 7.2/6.5: the replay budget ran out; the request reached a terminal state. */
+  /** The replay budget ran out; the request reached a terminal state. */
   FRAMEWORK_REPLAY_EXHAUSTED: 'FRAMEWORK_REPLAY_EXHAUSTED',
-  /** SPEC 7.2: the transport closed before the request finished. */
+  /** The transport closed before the request finished. */
   TRANSPORT_CLOSED: 'TRANSPORT_CLOSED',
-  /** SPEC 7.2: the result could not be written back to the transport. */
+  /** The result could not be written back to the transport. */
   TRANSPORT_SEND_FAILED: 'TRANSPORT_SEND_FAILED',
-  /** SPEC 7.2: an inbound frame could not be decoded. */
+  /** An inbound frame could not be decoded. */
   INVALID_ENVELOPE: 'INVALID_ENVELOPE',
-  /** SPEC 7.2: no handler is registered for the method. */
+  /** No handler is registered for the method. */
   UNKNOWN_METHOD: 'UNKNOWN_METHOD',
-  /** SPEC 7.2: a framework-internal failure, including an undeclared business error. */
+  /** A framework-internal failure, including an undeclared business error. */
   INTERNAL_ERROR: 'INTERNAL_ERROR',
-  /** SPEC 7.2/3.7: the handler requires a Session the request did not carry. */
+  /** The handler requires a Session the request did not carry. */
   AUTH_REQUIRED: 'AUTH_REQUIRED',
-  /** SPEC 7.2/3.7: the injected access policy refused the request. */
+  /** The injected access policy refused the request. */
   FORBIDDEN: 'FORBIDDEN',
 } as const;
 
@@ -53,7 +53,7 @@ export const {
 } = CODES;
 
 /**
- * Every wire code, in SPEC 7.2 order (`CODES` key order). What tests and the
+ * Every wire code, in `CODES` key order. What tests and the
  * classification set iterate over.
  */
 export const WIRE_CODES: readonly string[] = Object.values(CODES);
@@ -62,7 +62,7 @@ export const WIRE_CODES: readonly string[] = Object.values(CODES);
  * A handler failure whose code is part of the Extension's own contract. Only
  * errors of this type (and the framework's own) decide the wire code: a driver
  * error such as `ENOENT` or `SQLITE_CONSTRAINT_UNIQUE` must not leak into it,
- * because downstream alerts key on those codes (INV-014, SPEC 7.2).
+ * because downstream alerts key on those codes.
  */
 export class BusinessError extends Error {
   readonly code: string;
@@ -91,7 +91,7 @@ export class FrameworkTimeoutError extends Error {
  * A request ended because someone asked it to, not because it ran out of time.
  * A distinct type so the code stays the caller's (a connection layer sends
  * `TRANSPORT_CLOSED`, a Portal sends `FRAMEWORK_TIMEOUT`), rather than being
- * flattened into the timeout code (SPEC 7.2).
+ * flattened into the timeout code.
  */
 export class RequestCancelledError extends Error {
   readonly code: string;
@@ -108,7 +108,7 @@ export class RequestCancelledError extends Error {
 /**
  * A distinct type rather than a bare Error: the connection layer maps it to a
  * stable wire code, and callers must not have to match on message text to tell
- * "no such method" apart from a handler that failed (INV-014).
+ * "no such method" apart from a handler that failed.
  */
 export class UnknownHandlerError extends Error {
   readonly code = UNKNOWN_METHOD;
@@ -123,8 +123,8 @@ export class UnknownHandlerError extends Error {
 
 /**
  * The handler's declared access requires a Session, but the request entered
- * without one (SPEC 3.7). A distinct type so the wire code does not depend on
- * matching message text (INV-014).
+ * without one. A distinct type so the wire code does not depend on
+ * matching message text.
  */
 export class AuthenticationRequiredError extends Error {
   readonly code = AUTH_REQUIRED;
@@ -138,7 +138,7 @@ export class AuthenticationRequiredError extends Error {
 }
 
 /**
- * The injected access policy refused this request (SPEC 3.7). A framework code
+ * The injected access policy refused this request. A framework code
  * rather than a business one: the policy belongs to the consumer, but the
  * refusal semantics and the wire code are the framework's.
  */
@@ -165,8 +165,8 @@ export class ForbiddenError extends Error {
 const FRAMEWORK_CODES: ReadonlySet<string> = new Set(WIRE_CODES);
 
 /**
- * Framework codes that are expected refusals rather than failures (SPEC 7.1,
- * 7.2). They stay framework codes for classification, but a logged request
+ * Framework codes that are expected refusals rather than failures.
+ * They stay framework codes for classification, but a logged request
  * ending in one of them must not be recorded at error level.
  */
 const EXPECTED_REFUSALS: ReadonlySet<string> = new Set([
@@ -180,12 +180,12 @@ export function isFrameworkCode(code: string): boolean {
 }
 
 /**
- * The log level a failed request deserves (SPEC 7.1): a business refusal is an
+ * The log level a failed request deserves: a business refusal is an
  * expected outcome and belongs at warn, everything else is a failure at error.
  *
  * Used by both processes so they cannot disagree. The list is the judgement:
  * an unrecognised code came from `BusinessError` (the only path that puts a
- * non-framework code on the wire, SPEC 7.2), so it is a business refusal.
+ * non-framework code on the wire), so it is a business refusal.
  * `AUTH_REQUIRED` and `FORBIDDEN` are framework codes but expected refusals, so
  * they need the explicit set above rather than the framework/business split.
  */

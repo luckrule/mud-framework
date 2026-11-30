@@ -10,7 +10,7 @@ import type { Runtime } from './server-startup.ts';
  * Budget for each step of an abort (Portal died, nobody can read a result).
  * Deliberately a fixed value unrelated to `timeoutMs`: nobody is waiting for
  * this process, and every second of a long wait is a second this orphaned
- * process keeps writing to storage beside the next Server (INV-002). A short
+ * process keeps writing to storage beside the next Server. A short
  * cap is the right trade: a handler that cannot finish in 5s is abandoned
  * rather than honoured.
  */
@@ -33,7 +33,7 @@ export interface ServerShutdownDeps {
 
 /**
  * Owns the closing half of a Server process: the orderly drain that ends in
- * `closed`, and the abort used when nobody is left to receive one (SPEC 6.3).
+ * `closed`, and the abort used when nobody is left to receive one.
  * The facade owns the phase, the channel lifecycle and the completion promise.
  */
 export class ServerShutdown {
@@ -51,7 +51,7 @@ export class ServerShutdown {
   ): void {
     this.deps.markShuttingDown();
     // Stop accepting before draining, so the drain below has a closed set of
-    // requests and nothing new can enter the backend (SPEC 6.3 step 1).
+    // requests and nothing new can enter the backend.
     const budgetMs = message.timeoutMs;
     this.deps.logger.info(
       { pendingRequests: runner.running, budgetMs },
@@ -109,7 +109,7 @@ export class ServerShutdown {
   }
 
   /**
-   * Closes the backend, which is mandatory (SPEC 6.3 step 3), but bounded: a
+   * Closes the backend, which is mandatory, but bounded: a
    * backend that waits for its queue would otherwise keep `closed` from ever
    * being sent when a handler never returns. The wait is abandoned, not the
    * close: the call is still made and its own failure is still logged.
@@ -157,7 +157,7 @@ export class ServerShutdown {
     // The budget is fixed and short (ABORT_TIMEOUT_MS), not derived from
     // `timeoutMs`: Portal is gone, so nobody is waiting for this process, and a
     // long wait only extends the window in which this orphan and the next
-    // Server both hold the storage (INV-002). It is one deadline shared by both
+    // Server both hold the storage. It is one deadline shared by both
     // steps, not one per step, so the total is what the constant promises.
     const limitMs = this.deps.readAbortBudgetMs();
     try {
@@ -172,7 +172,7 @@ export class ServerShutdown {
     }
     // On the parent-gone path the link is still open, and an open IPC channel
     // keeps the event loop alive: the whole point is that an orphaned process
-    // goes away rather than lingering as a second writer (INV-002). The
+    // goes away rather than lingering as a second writer. The
     // injected channel is outside code, so a close that throws must not keep
     // `completion` from rejecting: the failure is logged for diagnosis and the
     // process still ends.

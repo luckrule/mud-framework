@@ -4,7 +4,7 @@ import type {
 } from '../../shared/executor.ts';
 
 /**
- * A Request that has been accepted but not acknowledged (SPEC §2: only a
+ * A Request that has been accepted but not acknowledged (only a
  * `result` acknowledges). It stays here across crashes and is removed only by a
  * result or by a Portal-decided terminal state.
  */
@@ -12,13 +12,13 @@ export interface PendingRequest {
   readonly request: ExecutorRequest;
   /**
    * Ordering key for replay. Comes from one global counter, so it is strictly
-   * ascending within any connection (all SPEC 6.5 needs) without a
+   * ascending within any connection without a
    * per-connection map that would never shrink.
    */
   readonly globalSeq: number;
   /**
    * When the Portal accepted the request; the deadline is measured from here.
-   * Also the replay log's `receivedAt` (SPEC 7.3).
+   * Also the replay log's `receivedAt`.
    */
   readonly startedAt: number;
   readonly resolve: (outcome: ExecutorOutcome) => void;
@@ -42,7 +42,7 @@ interface PendingBufferOptions {
 
 /**
  * The unacknowledged-request buffer: registration, lookup, the capacity limit
- * and the SPEC 6.5 order, and nothing else.
+ * and the replay order, and nothing else.
  *
  * Delivery, deadlines and settlement are not here because each of them reads
  * or drives the executor's state machine: `flush` needs Server readiness and
@@ -130,7 +130,7 @@ export class PendingBuffer {
   }
 
   /**
-   * The requests not yet sent on `generation`, in delivery order (SPEC 6.5).
+   * The requests not yet sent on `generation`, in delivery order.
    *
    * Ordered per connection by `globalSeq`. Replays and never-sent
    * requests share that one ordering: a request enqueued during a restart

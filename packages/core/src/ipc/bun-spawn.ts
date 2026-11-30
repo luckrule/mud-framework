@@ -36,7 +36,7 @@ const LOCAL_CLOSE_REASON = 'closed by portal';
 const DISCONNECTED_REASON = 'ipc channel disconnected';
 
 /**
- * `Bun.spawn` as a `SpawnedServer` (ADR-0002). The IPC callbacks are the only
+ * `Bun.spawn` as a `SpawnedServer`. The IPC callbacks are the only
  * bridge between the two processes, so this file exists to keep `Bun.*` out of
  * the executor, which must stay testable against the in-memory pair.
  *
@@ -101,7 +101,7 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
    * Records how the process ended and reports it exactly once. `observed` is
    * false when the exit could not be determined: the executor must then assume
    * the process may still be running rather than report a fake exit with a null
-   * code, which would skip its defensive kill (INV-002).
+   * code, which would skip its defensive kill.
    *
    * The record itself is taken immediately — `lastExit()` must stay synchronous
    * for the channel-close path — while `exited` waits (bounded) for the stderr

@@ -1,7 +1,7 @@
 import type { StorageCapabilities } from './types.ts';
 
 /**
- * What an Extension cannot work without (SPEC 4.3). Each field is a minimum,
+ * What an Extension cannot work without. Each field is a minimum,
  * not a full description: an Extension that omits a dimension runs anywhere,
  * and one that names a level refuses to run below it.
  */
@@ -28,7 +28,7 @@ const TRANSACTION_STRENGTH: Record<
 
 /**
  * Also weakest to strongest as a *capability*: `pooled` is the stronger one,
- * even though `single` is the safer execution model (SPEC 4.4). An Extension
+ * even though `single` is the safer execution model. An Extension
  * that needs parallel writes cannot reach its throughput on a backend that
  * serialises, so requiring `pooled` on a `single` backend is unmet. Inverting
  * this comparison would let that downgrade pass silently.

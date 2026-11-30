@@ -38,14 +38,14 @@ export interface EventDeliveryHost {
   readonly logger: Logger;
   /** Read-only: delivery resolves holders, it never admits or removes one. */
   readonly connections: ReadonlyMap<string, ConnectionState>;
-  /** Frame bound of each event buffer (SPEC 3.8). */
+  /** Frame bound of each event buffer. */
   readonly maxQueuedEvents: number;
-  /** Byte bound of each event buffer (SPEC 3.8). */
+  /** Byte bound of each event buffer. */
   readonly maxQueuedEventBytes: number;
-  /** Layer-wide event totals every buffer reports to (SPEC 6.6). */
+  /** Layer-wide event totals every buffer reports to. */
   readonly backlog: EventBacklog;
   /**
-   * Aggregates repeated `EVENT_DROPPED` lines per reason and target (SPEC 7.1).
+   * Aggregates repeated `EVENT_DROPPED` lines per reason and target.
    * A missing target or a closed connection can recur at emission rate — a room
    * broadcasting to Sessions nobody holds — so one line per drop would make the
    * diagnostic channel a second unbounded stream.
@@ -55,7 +55,7 @@ export interface EventDeliveryHost {
   /**
    * Queues one encoded frame on the target connection's event queue. The queue
    * belongs to the connection's single writer, so the frame is written after
-   * any request work already waiting (SPEC 3.8). Closing the connection
+   * any request work already waiting. Closing the connection
    * cancels the frames still waiting in that queue, which is the writer's own
    * abort path — delivery only watches the outcome.
    */
@@ -65,7 +65,7 @@ export interface EventDeliveryHost {
   ) => QueueEventResult;
   /**
    * Closes the connection owning an overflowing event buffer with the
-   * `event-backlog` reason (SPEC 3.8). Passed in rather than implemented here
+   * `event-backlog` reason. Passed in rather than implemented here
    * because the close must mark the state before the transport reports the
    * disconnect, so `onDisconnect` can tell a backlog close from a client leaving.
    * Returns false when this connection is already being closed for backlog.
@@ -76,8 +76,7 @@ export interface EventDeliveryHost {
   ) => boolean;
   /**
    * False once the layer started stopping. Events are best-effort and the
-   * buffers are discarded at that point, so a late event is not accepted
-   * (SPEC 3.8).
+   * buffers are discarded at that point, so a late event is not accepted.
    */
   readonly acceptingEvents: () => boolean;
   /**
@@ -89,7 +88,7 @@ export interface EventDeliveryHost {
   readonly sessionQueues: Map<string, SessionEventQueue>;
   /**
    * Upper bound on one downlink write: a Server event frame and a response
-   * frame alike (SPEC 3.8). A transport bounds its own sends, but the layer
+   * frame alike. A transport bounds its own sends, but the layer
    * cannot assume every implementation does: without this bound a send that
    * never settles would pin the Session's serial slot — or the connection's
    * single writer, and with it the Session's terminal barrier — forever.
@@ -112,7 +111,7 @@ export function warnDropped(
   reason: string,
 ): void {
   // Per-drop lines turn a slow reader into a second unbounded stream; the log
-  // aggregates by reason, target kind and id (SPEC 7.1). A line keeps the
+  // aggregates by reason, target kind and id. A line keeps the
   // batch's first event for identification and adds `count`/`droppedTotal`.
   host.dropLog.record(
     {
@@ -136,7 +135,7 @@ function dropTargetId(target: DropTarget): string {
 }
 
 /**
- * The targets of one emission as log fields (SPEC 7.1). A single-target
+ * The targets of one emission as log fields. A single-target
  * emission names that target; a broadcast names the first target plus
  * `targetCount`, because the failure it reports — an encode, or a message no
  * one received — covers every target at once. Portal-side event logs have no
@@ -170,13 +169,13 @@ export interface EncodedEvent {
 }
 
 /**
- * Encodes the one frame an emission shares across all its targets (ADR-0009),
+ * Encodes the one frame an emission shares across all its targets,
  * when the emission is accepted, so the byte bound is charged for the frame
  * that will actually be written and a redelivery reuses it. The cost is that
  * an unencodable event is reported here rather than at write time; the code
  * is the same and `stage` distinguishes `encode` from `send`, so the
  * diagnosis does not change. `diagnosis` carries the log fields naming the
- * emission's targets (SPEC 7.1).
+ * emission's targets.
  */
 export function encodeEvent(
   host: EventDeliveryHost,
@@ -284,7 +283,7 @@ function logSendFailure(
 }
 
 /**
- * Why a closed connection can no longer take a frame (SPEC 3.8). A backlog
+ * Why a closed connection can no longer take a frame. A backlog
  * close is this layer's decision, so it is named as such: otherwise its drops
  * would be indistinguishable from a client that disconnected on its own, and
  * the two need different responses from whoever reads the log.
@@ -298,7 +297,7 @@ export function closedReason(state: ConnectionState): string {
 /**
  * Reports how a queued write ended. Both target kinds share this, so a
  * connection-addressed event and a Session-addressed one obey the same
- * queued/writing rule (SPEC 3.8): a frame that has not started writing is
+ * queued/writing rule: a frame that has not started writing is
  * dropped with `EVENT_DROPPED`, while one already handed to the transport waits
  * for its own result and a failure there stays a `TRANSPORT_SEND_FAILED`.
  *
@@ -319,7 +318,7 @@ export async function watchQueuedWrite(
   const outcome = await write.outcome;
   if (outcome === 'aborted') {
     // The connection closed while the frame waited behind earlier work, so
-    // nothing was written: the target is gone, which SPEC 3.8 says is a drop.
+    // nothing was written: the target is gone, so this is a drop.
     warnDropped(
       host,
       event,

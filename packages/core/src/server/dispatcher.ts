@@ -63,7 +63,7 @@ export interface DispatcherOptions {
   timeoutMs: number;
   /**
    * Optional access policy, called for every registered handler after the
-   * Session check and before the transaction (SPEC 3.7). Returning false
+   * Session check and before the transaction. Returning false
    * refuses the request with `FORBIDDEN`; throwing is an internal failure.
    * Runs under the request deadline, so it cannot outlive the request.
    */
@@ -74,11 +74,11 @@ export interface DispatcherOptions {
   ) => boolean | Promise<boolean>;
   /**
    * How many events one request may buffer across `emit`, `emitToSession` and
-   * `emitToSessions` (SPEC 3.8). Defaults to 1024. Must be a safe integer of
+   * `emitToSessions`. Defaults to 1024. Must be a safe integer of
    * at least 1, validated here at construction rather than per request; the
    * cap is copied into each request's buffer, so it cannot change while a
    * request is in flight. A broadcast is one buffered event however wide its
-   * target list is (ADR-0009).
+   * target list is.
    */
   maxEventsPerRequest?: number;
   /** Defaults to `randomUUID`; injectable so tests get deterministic ids. */
@@ -90,7 +90,7 @@ export interface DispatcherOptions {
 /** What `register` remembers about a handler: the function and its contract. */
 interface HandlerEntry {
   readonly handler: Handler;
-  /** The owning Extension, if any, for request logs (SPEC 7.1). */
+  /** The owning Extension, if any, for request logs. */
   readonly extension?: string;
   readonly access: HandlerAccess;
   readonly mayChangeSession: boolean;
@@ -110,7 +110,7 @@ export class Dispatcher {
   private closePromise: Promise<void> | undefined;
 
   constructor(options: DispatcherOptions) {
-    // SPEC 3.4 makes a per-request timeout mandatory; Infinity would also make
+    // A per-request timeout is mandatory; Infinity would also make
     // setTimeout fire on the next tick rather than never.
     if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
       throw new Error(
@@ -118,7 +118,7 @@ export class Dispatcher {
       );
     }
     if (options.timeoutMs > MAX_TIMER_DELAY_MS) {
-      // Bun clamps a timer delay above 2^31-1 to 1ms (SPEC 3.8): the longest
+      // Bun clamps a timer delay above 2^31-1 to 1ms: the longest
       // request deadline would become the shortest.
       throw new Error(
         `timeoutMs must not exceed ${MAX_TIMER_DELAY_MS}ms (the largest setTimeout delay), got ${options.timeoutMs}`,
@@ -167,7 +167,7 @@ export class Dispatcher {
   }
 
   /**
-   * The Extension that registered `method`, when one did (SPEC 7.1). Used by the
+   * The Extension that registered `method`, when one did. Used by the
    * caller that reports request completion, which logs outside this class.
    */
   extensionOf(method: string): string | undefined {
@@ -182,10 +182,10 @@ export class Dispatcher {
     this.assertOpen();
     // Absence means "the caller supplied none"; an empty string cannot mean
     // the same thing without making a present-but-empty id indistinguishable
-    // from a missing one (SPEC 7.3).
+    // from a missing one.
     assertClientRequestId(meta.clientRequestId);
     // The supplied id wins: a replay must keep the id the original request
-    // got on entry (SPEC 7.3), and generating a fresh one would split one
+    // got on entry, and generating a fresh one would split one
     // player input across two unrelated log trails.
     const requestId = meta.requestId ?? this.createRequestId();
     const connectionId = meta.connectionId ?? '';
@@ -199,7 +199,7 @@ export class Dispatcher {
       bindings.sessionId = meta.sessionId;
     }
     // Only when a handler has one: a request no Extension owns must not carry
-    // the field at all (SPEC 7.1).
+    // the field at all.
     if (registered?.extension !== undefined) {
       bindings.extension = registered.extension;
     }
@@ -210,7 +210,7 @@ export class Dispatcher {
       throw new UnknownHandlerError(name);
     }
 
-    // SPEC 3.7: the Session gate runs before any request state is created, so
+    // The Session gate runs before any request state is created, so
     // a refusal cannot open a transaction, execute the handler or affect the
     // routing table. Unknown methods were already answered above: adding a
     // Session must not turn "no such method" into AUTH_REQUIRED.
@@ -236,7 +236,7 @@ export class Dispatcher {
     };
     const storageScope: StorageScope = { active: true, writeFailed: false };
     // Both the timer and `cancel` settle this, and only the first settles it:
-    // a request has exactly one terminal state (SPEC 2).
+    // a request has exactly one terminal state.
     const terminal = Promise.withResolvers<never>();
     const startedAt = performance.now();
     const entry: InFlight = {
@@ -247,7 +247,7 @@ export class Dispatcher {
       fail: (error) => terminal.reject(error),
     };
     // Registered before the handler can run so a cancel in the same batch finds
-    // it. Ids are unique per request (SPEC 7.3) and the callers that can
+    // it. Ids are unique per request and the callers that can
     // duplicate one drop the duplicate before dispatching, so a same-id
     // overwrite would mean the caller broke that contract.
     this.inFlight.set(requestId, entry);
@@ -299,11 +299,11 @@ export class Dispatcher {
     };
 
     // Recorded, not applied: the change is committed only when the handler
-    // succeeds, so a failed request leaves the route untouched (SPEC 2). A
+    // succeeds, so a failed request leaves the route untouched. A
     // holder object rather than a `let`, because the handler closure assigns it
     // and control-flow narrowing would otherwise treat it as still undefined.
     const change: SessionChangeHolder = {};
-    // Same rule for events (ADR-0008): buffered here, handed back only with a
+    // Same rule for events: buffered here, handed back only with a
     // committed result. A rejected dispatch drops the array with its frame.
     const eventBuffer: EventBuffer = {
       events: [],
@@ -349,7 +349,7 @@ export class Dispatcher {
             assertActive(storageScope);
             if (typeof sessionId !== 'string' || sessionId.length === 0) {
               // An empty id cannot be routed, and the framework does not
-              // invent one: the business owns what a session is (SPEC 2).
+              // invent one: the business owns what a session is.
               throw new Error('bindSession requires a non-empty session id');
             }
             recordSessionChange(change, { type: 'bind', sessionId });
@@ -402,8 +402,8 @@ export class Dispatcher {
             throw error;
           }
           // The handler outlived its terminal state: force the backend to roll
-          // back instead of committing effects nobody is waiting for
-          // (SPEC 3.3, 3.4). Checked before this callback returns, so the
+          // back instead of committing effects nobody is waiting for.
+          // Checked before this callback returns, so the
           // backend has not started its COMMIT yet; a synchronous handler that
           // blocked the timer is caught here as well.
           assertNotExpired();
@@ -442,7 +442,7 @@ export class Dispatcher {
       // then report success for a request that already outlived its deadline.
       // The COMMIT cannot be aborted, but the request must still terminate as
       // a timeout: no result, session change or event may reach a caller that
-      // stopped waiting (SPEC 3.4).
+      // stopped waiting.
       if (
         !expiry.expired &&
         committedAt !== undefined &&
@@ -450,7 +450,7 @@ export class Dispatcher {
       ) {
         expire();
         // The transaction already committed, so the timeout terminal state must
-        // not be read as a rollback (ADR-0004).
+        // not be read as a rollback.
         logLostCommit(logger, entry.startedAt);
         throw new FrameworkTimeoutError(requestId, effectiveTimeoutMs);
       }
@@ -482,7 +482,7 @@ export class Dispatcher {
   }
 
   /**
-   * Runs the injected access policy under the request deadline (SPEC 3.7). The
+   * Runs the injected access policy under the request deadline. The
    * decision is raced against the terminal promise rather than given its own
    * timer: the request timer already started, so timeout and cancellation end
    * the request through the same path as any other terminal transition. The
@@ -519,8 +519,7 @@ export class Dispatcher {
     }
     if (raced.type === 'policy-error') {
       // A policy failure is an internal failure, not a business refusal: its
-      // code must not reach the wire even when it looks like a `BusinessError`
-      // (SPEC 3.7, 7.2).
+      // code must not reach the wire even when it looks like a `BusinessError`.
       throw new Error(
         `access policy failed for "${method}": ${messageOf(raced.error)}`,
         { cause: raced.error },
@@ -546,8 +545,8 @@ export class Dispatcher {
   /**
    * Invalidates a request's transaction and settles it as cancelled. The
    * handler keeps running (JS cannot preempt it) but every later write is
-   * rejected, and the transaction rolls back when the handler returns
-   * (SPEC 3.3, 3.6). `ctx.signal` also aborts with `code` as its reason, so a
+   * rejected, and the transaction rolls back when the handler returns.
+   * `ctx.signal` also aborts with `code` as its reason, so a
    * handler that listens can stop early instead of only discovering the
    * terminal state at its next write. Returns false when the request already
    * reached a terminal state, or never existed here.
@@ -570,12 +569,11 @@ export class Dispatcher {
     entry.storageScope.active = false;
     // The caller's code is the reason: the handler sees the same value the
     // cancel carried (`TRANSPORT_CLOSED`, `FRAMEWORK_TIMEOUT`, ...), so a
-    // disconnect and a Portal-side timeout stay distinguishable (SPEC 3.6).
+    // disconnect and a Portal-side timeout stay distinguishable.
     entry.expiry.controller.abort(code);
     entry.fail(new RequestCancelledError(requestId, code));
     // warn, not error: the framework kept running and nothing failed
-    // internally, but someone should know a request was dropped mid-flight
-    // (SPEC 7.1).
+    // internally, but someone should know a request was dropped mid-flight.
     entry.logger.warn(
       { code, durationMs: elapsedMs(entry.startedAt) },
       'request cancelled',

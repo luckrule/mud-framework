@@ -34,13 +34,13 @@ export interface RequestRunnerDeps {
    * implementation must log a send failure (`IPC_SEND_FAILED`) rather than
    * propagate it: the link is gone, and Portal's replay buffer still holds
    * whatever it never acknowledged. The return value says whether the write
-   * happened: a failed result means the request's events must be dropped too
-   * (ADR-0008), so "sent" cannot be inferred from the call alone.
+   * happened: a failed result means the request's events must be dropped too,
+   * so "sent" cannot be inferred from the call alone.
    */
   readonly send: (message: IpcMessage, what: string) => boolean;
   /**
    * Whether the process still takes new work. A refused request is answered
-   * with `FRAMEWORK_SHUTDOWN` rather than dropped (SPEC 3.5).
+   * with `FRAMEWORK_SHUTDOWN` rather than dropped.
    */
   readonly accepting: () => boolean;
 }
@@ -48,7 +48,7 @@ export interface RequestRunnerDeps {
 /**
  * Owns the request half of the Server process: which requests are in flight,
  * which handlers are still running, and every log line and result that follows
- * from one of them (SPEC 3.6, 7.3).
+ * from one of them.
  *
  * `drain` is here because it is the one consumer that needs both collections at
  * once. What the process itself reports about them — a count in a `hello` or
@@ -81,7 +81,7 @@ export class RequestRunner {
     return [...this.inFlight.keys()];
   }
 
-  /** Accepts one request: duplicate check, then execution (SPEC 7.3). */
+  /** Accepts one request: duplicate check, then execution. */
   accept(message: RequestMessage): void {
     // The duplicate check comes first: an id already in flight is owed its
     // real result even during shutdown, so answering it with a refusal would
@@ -89,7 +89,7 @@ export class RequestRunner {
     const existing = this.inFlight.get(message.requestId);
     if (existing !== undefined) {
       // Running the same id twice at once would split one input across two
-      // transactions and two log trails (SPEC 7.3). The execution already in
+      // transactions and two log trails. The execution already in
       // flight still owes Portal a result for this id, so the duplicate is
       // dropped rather than queued behind it; Portal keeps it unacknowledged
       // until that result arrives. If that result cannot be sent, the channel
@@ -110,7 +110,7 @@ export class RequestRunner {
       return;
     }
     if (!this.deps.accepting()) {
-      // SPEC 3.5: a refused input gets a stable code rather than silence.
+      // A refused input gets a stable code rather than silence.
       // Portal may already have the request on the wire and will not settle it
       // until a result or its own deadline arrives, so dropping it here would
       // spend the whole timeout budget to learn what this line already knows.
@@ -166,7 +166,7 @@ export class RequestRunner {
     });
   }
 
-  /** Cancels an in-flight request; no-op for unknown or finished ids (SPEC 3.6). */
+  /** Cancels an in-flight request; no-op for unknown or finished ids. */
   cancel(message: CancelMessage): void {
     const entry = this.inFlight.get(message.requestId);
     if (entry === undefined) {
@@ -184,7 +184,7 @@ export class RequestRunner {
       return;
     }
     if (entry.started) {
-      // SPEC 3.3/3.6: a running handler cannot be preempted, but its
+      // A running handler cannot be preempted, but its
       // transaction can be invalidated. Every later write is rejected and the
       // transaction rolls back when the handler returns, so a cancel really
       // cancels instead of merely muting the answer. A `false` return means the
@@ -248,7 +248,7 @@ export class RequestRunner {
 
   /**
    * Log fields for one request: its ids, plus the Extension that registered the
-   * handler when one did (SPEC 7.1). The registration metadata lives in the
+   * handler when one did. The registration metadata lives in the
    * dispatcher, so the lookup goes through it; a method no Extension owns gets
    * no `extension` key at all rather than an `undefined` one.
    */
@@ -274,7 +274,7 @@ export class RequestRunner {
       // registration) lands here and saves the handler from running at all.
       // Over real IPC each message is its own event-loop turn, so a cancel
       // usually arrives after `started` — that window is the only cancel that
-      // can actually stop work (SPEC 3.4: JS cannot preempt a running handler),
+      // can actually stop work (JS cannot preempt a running handler),
       // and widening it would delay every request on the hot path.
       await Promise.resolve();
       if (entry.preStartCancel !== undefined) {
@@ -298,12 +298,12 @@ export class RequestRunner {
       ) {
         // Cancelling invalidates the transaction context: the transaction
         // rolls back on the handler's return only when it never entered (or
-        // never finished) COMMIT, and only to the extent the backend declares
-        // (SPEC 3.4, 4.3). A COMMIT that already started may still commit, so
+        // never finished) COMMIT, and only to the extent the backend declares.
+        // A COMMIT that already started may still commit, so
         // the outcome is not proof that nothing was written. Portal settled
         // this id when it sent the cancel, so a result now would be a late
         // answer nobody can match and is dropped; the rollback is the visible
-        // outcome (SPEC 3.3, 3.6). The outcome code is checked, not just the
+        // outcome. The outcome code is checked, not just the
         // flag: a cancel that lost the race to the commit left a real success
         // behind, and suppressing that would hide it.
         this.deps.logger.warn(
@@ -342,7 +342,7 @@ export class RequestRunner {
       // only matter to the wire and the excess-property check does not apply
       // to a non-literal argument. Portal's deadline stays authoritative: it
       // settles this id at that instant, so a Server that ran longer would
-      // commit writes nobody is waiting for (SPEC 3.4, INV-007).
+      // commit writes nobody is waiting for.
       return await this.deps.runtime.executor.execute(message);
     } catch (error) {
       // The executor contract forbids throwing, but an escaping throw still

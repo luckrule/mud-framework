@@ -69,7 +69,7 @@ export class SqliteBackend implements StorageBackend {
   // Row type `never`: the caller picks the row type per call, and `never[]`
   // is assignable to any `T[]` without an unchecked assertion. Statements
   // stay compiled across transactions — the queue serializes every call
-  // (INV-017) and `.all()` exhausts its cursor synchronously, so a shared
+  // and `.all()` exhausts its cursor synchronously, so a shared
   // statement never serves two callers at once. The cache is capped because
   // the storage contract lets callers pass arbitrary SQL; uncapped, a caller
   // building SQL at runtime would accumulate native handles on a long-lived
@@ -325,7 +325,7 @@ export class SqliteBackend implements StorageBackend {
       // further statement may run on it.
       this.unusableReason = `rollback failed: ${messageOf(error)}`;
       // error, not warn: the backend is now unusable and every later request
-      // fails, which is a failure rather than a degradation (SPEC 7.1).
+      // fails, which is a failure rather than a degradation.
       this.logger?.error(
         { unusableReason: this.unusableReason },
         'ROLLBACK failed; backend marked unusable',

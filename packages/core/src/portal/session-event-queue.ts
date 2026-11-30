@@ -34,7 +34,7 @@ const MAX_SESSION_REDELIVERIES = 1;
 
 /**
  * True when this in-hand frame was released by a connection queue for a
- * takeover redelivery and no buffer holds it now (SPEC 3.8).
+ * takeover redelivery and no buffer holds it now.
  *
  * This is the only state that needs shutdown's attention, and it is why the
  * predicate is narrow. The pump shifts a frame out of the Session queue before
@@ -54,7 +54,7 @@ function isUnaccountedInHand(frame: InHandFrame): boolean {
 
 /**
  * Discards every frame still waiting in a Session's own queue at shutdown, plus
- * the one frame the pump holds while it is in no buffer at all (SPEC 3.8).
+ * the one frame the pump holds while it is in no buffer at all.
  *
  * The in-hand frame is the gap this closes: the pump shifts a frame out of the
  * Session queue before delivering it, so the Session queue stops counting it,
@@ -102,7 +102,7 @@ export function discardSessionQueues(
  * arrival order; the later one waits until the earlier finished writing or was
  * dropped. Without this, a takeover would let a later event overtake an
  * earlier one still waiting on the old holder's connection queue, and the new
- * holder would receive them out of order (SPEC 3.8).
+ * holder would receive them out of order.
  */
 export function enqueueSessionEvent(
   host: EventDeliveryHost,
@@ -118,7 +118,7 @@ export function enqueueSessionEvent(
     queuedEventBytes + encoded.bytes > host.maxQueuedEventBytes
   ) {
     // The Session queue is full, so the Session's current holder is the
-    // connection to disconnect (SPEC 3.8). Without a holder there is no
+    // connection to disconnect. Without a holder there is no
     // connection to close, and the event is a target-missing drop.
     const holder = holderState(host, sessionId, event);
     if (holder !== undefined) {
@@ -201,7 +201,7 @@ async function pumpSession(
       queue.bytes -= entry.bytes;
       host.backlog.sessionFrameRemoved(entry.bytes);
       // The frame now belongs to the holder's connection queue, so the Session
-      // queue's bound no longer covers it (SPEC 3.8). `inHand` keeps it visible
+      // queue's bound no longer covers it. `inHand` keeps it visible
       // to shutdown while it is between buffers, which is the only state no
       // queue accounts for: shifted out here, not yet queued there.
       const inHand: InHandFrame = { bytes: entry.bytes, write: undefined };
@@ -222,7 +222,7 @@ async function pumpSession(
     // maps every outcome and `EventWrite.run` consumes a write failure. If one
     // escapes, the Session's serial slot is the only thing that must not stay
     // held with promises unresolved, so the queue is discarded rather than
-    // retried — events are best-effort (ADR-0008).
+    // retried — events are best-effort.
     host.logger.error(
       {
         code: 'EVENT_DELIVERY_FAILED',
@@ -328,7 +328,7 @@ async function deliverSessionEntry(
  *   frame may already be on the wire, so the write's own bound (the host's
  *   `sendTimeoutMs`) decides when it ends, and a failure is a transport
  *   failure, not a drop. Releasing on abort here would let the next event
- *   overtake one that is still being written (SPEC 3.8).
+ *   overtake one that is still being written.
  */
 async function deliverToHolder(
   host: EventDeliveryHost,

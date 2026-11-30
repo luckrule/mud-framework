@@ -9,7 +9,7 @@ export interface ServerState {
   /**
    * Resolves when the child process is known to be gone. Awaited before a
    * replacement is spawned, because SIGKILL returning does not mean the process
-   * released its storage yet (INV-002).
+   * released its storage yet.
    */
   readonly exitPromise: Promise<ServerExitInfo>;
   /** Synchronous view of the exit, for the channel-close path. */
@@ -41,7 +41,7 @@ export interface ServerState {
 }
 
 /**
- * What the slot needs from an in-flight switch to enforce INV-002: the process
+ * What the slot needs from an in-flight switch to prevent two writers: the process
  * it is promoting and the one it is retiring. `SwitchOperation` is the only
  * implementation.
  */
@@ -95,7 +95,7 @@ export class ServerSlot<Op extends SwitchOwner = SwitchOwner> {
   /**
    * True once the executor can neither restart a Server nor accept new work.
    *
-   * Kept in one place because the invariant it guards is INV-002: a restart is
+   * Kept in one place because a restart is
    * only safe when no other Server process can still hold storage. The decision
    * "may I restart / deliver" is made at several points, and a new state (say
    * `draining`) added to all but `onServerLost` would let a `close()` restart
@@ -181,7 +181,7 @@ export class ServerSlot<Op extends SwitchOwner = SwitchOwner> {
   }
 
   /**
-   * INV-002: no launch or activation may pass an unconfirmed process retained
+   * No launch or activation may pass an unconfirmed process retained
    * from a loss or failed switch. `except` permits the current process while
    * staging a replacement, or the replacement that is about to be activated.
    * Channel closure and a sent kill never release this gate.

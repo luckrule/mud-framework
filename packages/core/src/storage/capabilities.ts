@@ -13,10 +13,10 @@
 import { describeValue, isRecord } from '../shared/validation.ts';
 import type { StorageCapabilities } from './types.ts';
 
-/** Transaction modes a backend may declare (SPEC 4.2). */
+/** Transaction modes a backend may declare. */
 export const TRANSACTION_MODES = ['full', 'limited', 'none'] as const;
 
-/** Concurrency modes a backend may declare (SPEC 4.2). */
+/** Concurrency modes a backend may declare. */
 export const CONCURRENCY_MODES = ['single', 'pooled'] as const;
 
 export type CapabilityCheck =
@@ -27,8 +27,8 @@ export type CapabilityCheck =
 const DURATION_EXPECTED = 'a positive finite number or Infinity';
 
 /**
- * Validates a backend's own declaration before it is trusted (SPEC 4.2,
- * INV-009). Every field is required: a missing or malformed one would turn a
+ * Validates a backend's own declaration before it is trusted.
+ * Every field is required: a missing or malformed one would turn a
  * capability check into an `undefined` comparison that silently passes.
  */
 export function checkBackendCapabilities(
@@ -119,7 +119,7 @@ function readBoolean(value: unknown, path: string): boolean {
 
 /**
  * Zero, negatives and NaN are rejected because they would clamp the effective
- * timeout to a millisecond or make every later comparison false (SPEC 3.4).
+ * timeout to a millisecond or make every later comparison false.
  */
 function readDuration(value: unknown, path: string): number {
   if (

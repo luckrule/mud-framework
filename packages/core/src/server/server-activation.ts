@@ -31,8 +31,8 @@ export interface ActivationDeps {
 }
 
 /**
- * Runs once `activate` arrives: opens the runtime through `startServer`
- * (SPEC 6.2), attaches the runner, marks the process active and only then sends
+ * Runs once `activate` arrives: opens the runtime through `startServer`,
+ * attaches the runner, marks the process active and only then sends
  * `ready`. The existing IPC handlers route through the current runner and phase.
  */
 export async function startAndServe(deps: ActivationDeps): Promise<void> {
@@ -84,7 +84,7 @@ export async function startAndServe(deps: ActivationDeps): Promise<void> {
     deps.shutdown.begin(runtime, runner, pendingShutdown);
     return;
   }
-  // SPEC 6.2 step 3, in this order and no other: the runner is attached, the
+  // In this order and no other: the runner is attached, the
   // phase says requests may run, and only then is the barrier crossed. A
   // Portal is entitled to deliver the instant it sees `ready`, so anything
   // sent before this point would arrive with nowhere to go and be dropped.
@@ -94,7 +94,7 @@ export async function startAndServe(deps: ActivationDeps): Promise<void> {
   } catch (error) {
     // The barrier was never crossed, so this process is not a Server anyone
     // can use: leaving the backend open would keep a writer alive beside the
-    // replacement (INV-002), and leaving the phase `active` would promise work
+    // replacement, and leaving the phase `active` would promise work
     // this process cannot deliver. Rejecting the activation is what makes
     // `run()` end as a startup failure instead of parking forever.
     //

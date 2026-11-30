@@ -28,14 +28,14 @@ interface IpcHealthFacts {
   readonly handshakeCompleted: boolean;
   /** The current generation can serve now. */
   readonly serverReady: boolean;
-  /** Recovery is stopped by an unconfirmed writer exit (INV-002). */
+  /** Recovery is stopped by an unconfirmed writer exit. */
   readonly recoveryBlocked: boolean;
 }
 
 export function ipcExecutorHealth(facts: IpcHealthFacts): ExecutorHealth {
   if (facts.recoveryBlocked) {
-    // The old writer's exit is unconfirmed, so no replacement may start
-    // (INV-002). No timeout turns this into readiness.
+    // The old writer's exit is unconfirmed, so no replacement may start.
+    // No timeout turns this into readiness.
     return { state: 'blocked', ready: false };
   }
   switch (facts.status) {

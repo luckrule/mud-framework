@@ -19,7 +19,7 @@ export interface StorageScope {
   /**
    * Set after a write fails on a backend that declares `transactions: 'none'`.
    * Such a backend cannot roll back, so later writes would land on top of a
-   * half-applied request (SPEC 4.3). Scoped per request, never shared.
+   * half-applied request. Scoped per request, never shared.
    */
   writeFailed: boolean;
 }
@@ -41,7 +41,7 @@ export interface SessionChangeHolder {
 }
 
 /**
- * Default number of events one request may buffer (ADR-0008), overridable per
+ * Default number of events one request may buffer, overridable per
  * Server via `ServerProcessOptions.maxEventsPerRequest`. Buffered events are
  * bounded like every other per-request accumulation: an unbounded buffer would
  * let one handler pin memory until the request ends, and a flood of events is
@@ -82,7 +82,7 @@ export interface EventBuffer {
 /**
  * The bound error, worded once so every emit path fails with the same line.
  * The count is the number of buffered emissions, not targets: one broadcast
- * costs one entry however wide it is (ADR-0009).
+ * costs one entry however wide it is.
  */
 function limitError(limit: number): Error {
   const noun = limit === 1 ? 'event' : 'events';
@@ -101,7 +101,7 @@ export function recordEvent(
   payload: unknown,
 ): void {
   // The same gate as bindSession/storage: a request past its terminal state
-  // must not enqueue anything, because no result will carry it (ADR-0008).
+  // must not enqueue anything, because no result will carry it.
   assertActive(scope);
   if (typeof event !== 'string' || event.length === 0) {
     throw new Error('emit requires a non-empty event name');
@@ -119,10 +119,10 @@ export function recordEvent(
 }
 
 /**
- * Records one broadcast addressed to every named Session (ADR-0009). The
+ * Records one broadcast addressed to every named Session. The
  * whole list is one buffered entry — one IPC message, one Portal-side encode,
  * one shared `eventId` — so the cap counts emissions, not recipients; fanning
- * out is bounded by each receiving buffer's own bound instead (INV-020). An
+ * out is bounded by each receiving buffer's own bound instead. An
  * empty list records nothing: there is no address to buffer, and the caller
  * said so deliberately. Duplicate ids are kept as given and deliver twice,
  * matching repeated `emitToSession` calls with the same id.
@@ -197,7 +197,7 @@ export function guard(
     },
     async execute(sql: string, params?: readonly unknown[]): Promise<void> {
       // The terminal state wins: an ended request reports expiry whatever its
-      // earlier writes did (SPEC 3.3, 3.4).
+      // earlier writes did.
       assertActive(scope);
       if (abortOnWriteFailure && scope.writeFailed) {
         throw new Error(WRITE_ABORTED_MESSAGE);

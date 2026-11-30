@@ -11,7 +11,7 @@ export interface FakeServerOptions {
   /** Record the exit right after `closed`. False models a process that lingers. */
   exitOnShutdown?: boolean;
   /**
-   * Answer `hello` with `prepared` (ADR-0007). On by default: the two-phase
+   * Answer `hello` with `prepared`. On by default: the two-phase
    * handshake is the only startup path, so a fake that stayed silent on `hello`
    * would model a Server that can never start.
    */

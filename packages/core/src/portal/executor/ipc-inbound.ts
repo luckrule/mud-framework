@@ -103,8 +103,8 @@ function onClosed(
   server.closedSignal.resolve();
   if (server.retiring) {
     // The previous process finished its graceful close; the switch waits on
-    // its own signal for this before it may activate the replacement
-    // (INV-002). A `close()` that took over may also be waiting, so wake it.
+    // its own signal for this before it may activate the replacement.
+    // A `close()` that took over may also be waiting, so wake it.
     server.shutdownAcknowledged = true;
     context.resolveClosed(server);
     return;
@@ -134,7 +134,7 @@ function onClosed(
 }
 
 /**
- * The Server accepted the handshake and is waiting for activation (ADR-0007):
+ * The Server accepted the handshake and is waiting for activation:
  * it holds no storage yet, so the only thing that can happen now is opening
  * it. Sending `activate` at once is the ordinary-start path; a `switchTo` owns
  * its staged process instead and activates it only after the previous one has

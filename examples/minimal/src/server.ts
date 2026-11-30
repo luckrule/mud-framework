@@ -25,8 +25,8 @@ function readPlayerName(payload: unknown): string {
 }
 
 /**
- * The whole business example. It demonstrates assembly and the access gate
- * (SPEC 3.7), not authentication: any non-empty name logs in, and nothing
+ * The whole business example. It demonstrates assembly and the access gate,
+ * not authentication: any non-empty name logs in, and nothing
  * checks a password or a role.
  */
 function playersExtension(): Extension {
@@ -82,7 +82,7 @@ function playersExtension(): Extension {
 }
 
 async function openBackend(): Promise<SqliteBackend> {
-  // Runs after `activate` and before `ready` (ADR-0007), so no business
+  // Runs after `activate` and before `ready`, so no business
   // request can arrive before the directory and schema exist.
   mkdirSync(DATA_DIRECTORY, { recursive: true });
   const backend = SqliteBackend.open({ filename: DATABASE_PATH });

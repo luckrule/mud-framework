@@ -49,7 +49,7 @@ export interface HeldSends {
 }
 
 /**
- * Test double for transports (SPEC 5.3): no socket, no framing. Tests drive the
+ * Test double for transports: no socket, no framing. Tests drive the
  * inbound side and read back what the framework wrote.
  *
  * Handler errors are not swallowed: a synchronous throw propagates out of the
@@ -94,7 +94,7 @@ export class FakeTransport implements Transport {
     this.status = 'stopped';
     // In-flight handler work is awaited so `stop` means no callback starts
     // afterwards. Connections are not reported as disconnected: shutdown
-    // ordering belongs to the connection layer (SPEC 6.3).
+    // ordering belongs to the connection layer.
     await this.events;
   }
 

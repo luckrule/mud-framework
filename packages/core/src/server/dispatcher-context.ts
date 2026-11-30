@@ -7,7 +7,7 @@ import type { StorageTransaction } from '../storage/types.ts';
 /**
  * What the caller knows about a request before it is dispatched. All optional:
  * a direct `dispatch` has no connection, and a replayed request supplies the
- * original `requestId` so the id survives the replay (SPEC 7.3).
+ * original `requestId` so the id survives the replay.
  *
  * `sessionId` here means "this request already belongs to a Session", which is
  * not the same thing as the `SessionChange` a successful dispatch may report
@@ -19,8 +19,7 @@ export type DispatchMeta = Partial<RequestIdentity> & {
    * never extend one: the effective timeout is still
    * `min(this, configured timeoutMs, backend max)`, because the configured
    * value is the promise this dispatcher made to the rest of the framework and
-   * a caller (or a Portal relaying its own budget) must not be able to relax it
-   * (SPEC 3.4).
+   * a caller (or a Portal relaying its own budget) must not be able to relax it.
    */
   timeoutMs?: number;
 };
@@ -28,16 +27,16 @@ export type DispatchMeta = Partial<RequestIdentity> & {
 export interface RequestContext extends RequestIdentity {
   /**
    * Aborts when the request reaches a terminal state before the handler
-   * returns: timeout, cancellation, or disconnect (SPEC 3.6). It is a
+   * returns: timeout, cancellation, or disconnect. It is a
    * notification, not a preemption — JS cannot stop running code, so a handler
-   * that ignores it keeps running and only loses its transaction (SPEC 3.4).
+   * that ignores it keeps running and only loses its transaction.
    * Pass it to `fetch`, `Bun.sleep`, or anything else that accepts one.
    */
   readonly signal: AbortSignal;
   /**
    * Binds the current connection to a Session. The framework stores the mapping
    * and routes by it; it does not validate the id — who a player is, and when a
-   * session starts or ends, belongs to the business (SPEC 2).
+   * session starts or ends, belongs to the business.
    *
    * Only a successful request commits the binding: a handler that throws or
    * times out leaves the connection unbound, so a failed login cannot leave a
@@ -53,8 +52,8 @@ export interface RequestContext extends RequestIdentity {
    */
   unbindSession(): void;
   /**
-   * Buffers one Server-initiated event for this request's Connection
-   * (ADR-0008). The event is sent only after this request commits; a failed,
+   * Buffers one Server-initiated event for this request's Connection.
+   * The event is sent only after this request commits; a failed,
    * timed-out, cancelled or rolled-back request discards it. Delivery is
    * best-effort: it may be lost, and a replay may send it again with the same
    * `eventId`; a client that cares can dedupe on that id.
@@ -65,18 +64,18 @@ export interface RequestContext extends RequestIdentity {
    */
   emit(event: string, payload: unknown): void;
   /**
-   * Buffers one event for the current holder of `sessionId` (ADR-0008). The
+   * Buffers one event for the current holder of `sessionId`. The
    * Portal resolves the holder when it delivers, so an event sent during a
    * reconnect follows the Session rather than a stale connection. No holder
    * at delivery time means the event is dropped and logged, never buffered for
    * later. `sessionId` must be non-empty.
    *
    * The framework does not authorize this: a handler may address any Session,
-   * and membership/visibility rules belong to the business (ADR-0008).
+   * and membership/visibility rules belong to the business.
    */
   emitToSession(sessionId: string, event: string, payload: unknown): void;
   /**
-   * Buffers one broadcast addressed to every named Session (ADR-0009). The
+   * Buffers one broadcast addressed to every named Session. The
    * list is one buffered entry costing one slot of the same cap as `emit`,
    * crossing IPC as one message and encoding once on the Portal, while each
    * Session still receives its own delivery. Per-Session semantics are the
@@ -95,7 +94,7 @@ export interface RequestContext extends RequestIdentity {
     event: string,
     payload: unknown,
   ): void;
-  /** The Extension that registered this handler, when one did (SPEC 7.1). */
+  /** The Extension that registered this handler, when one did. */
   readonly extension?: string;
   /** Already bound to the request's ids; handlers never build one. */
   logger: Logger;
@@ -110,16 +109,16 @@ export interface RequestContext extends RequestIdentity {
  * place that turns them into the cross-process `ExecutorOutcome` union.
  *
  * The change was recorded, not applied: the caller owns the routing table and
- * commits it only after this result arrives (SPEC 2).
+ * commits it only after this result arrives.
  */
 export interface DispatchResult {
   /** The handler's return value. */
   result: unknown;
-  /** Set when the handler bound or unbound a Session (SPEC 2). */
+  /** Set when the handler bound or unbound a Session. */
   sessionChange?: SessionChange;
   /**
    * Events the handler emitted, in order, present only on a success and only
-   * when at least one was emitted (ADR-0008). The caller sends them after the
+   * when at least one was emitted. The caller sends them after the
    * result; a failed request has none because there is no committed state to
    * announce.
    */
@@ -131,15 +130,15 @@ export type Handler = (
   payload: unknown,
 ) => Promise<unknown>;
 
-/** Whether a handler needs a Session on entry (SPEC 3.7). */
+/** Whether a handler needs a Session on entry. */
 export type HandlerAccess = 'public' | 'session';
 
 export interface HandlerOptions {
-  /** The Extension that owns this handler, for request logs (SPEC 7.1). */
+  /** The Extension that owns this handler, for request logs. */
   readonly extension?: string;
   /**
    * Defaults to `'session'`: a handler is assumed to need an authenticated
-   * Session unless it explicitly opts out with `'public'` (SPEC 3.7). Must be
+   * Session unless it explicitly opts out with `'public'`. Must be
    * exactly one of those two values.
    */
   readonly access?: HandlerAccess;
@@ -155,10 +154,10 @@ export interface HandlerOptions {
 /**
  * What an access policy sees. Deliberately narrower than `RequestContext`: the
  * policy runs before the transaction exists, so it has no storage to write and
- * no Session change to declare (SPEC 3.7).
+ * no Session change to declare.
  */
 export interface AccessContext extends RequestIdentity {
-  /** The Extension that registered the handler, when one did (SPEC 7.1). */
+  /** The Extension that registered the handler, when one did. */
   readonly extension?: string;
   /** Aborts at the request deadline, so a slow policy can stop early. */
   readonly signal: AbortSignal;

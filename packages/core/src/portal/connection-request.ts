@@ -32,7 +32,7 @@ export function onMessage(
   payload: string | Uint8Array,
 ): Promise<void> {
   if (status === 'stopping' || status === 'stopped') {
-    // SPEC 6.3 step 1: the layer no longer accepts input. A stable code beats
+    // The layer no longer accepts input. A stable code beats
     // silence, because the client is still waiting for an answer.
     return refuseAfterShutdown(host, connection, payload);
   }
@@ -68,7 +68,7 @@ export function onMessage(
   // Assigned when the decoded request enters the framework, before the queue
   // cap decides whether it gets a seat: a refusal is still a Request whose log
   // line must be correlatable, while a malformed frame is not and never reaches
-  // this point (SPEC 7.3).
+  // this point.
   const requestId = host.createRequestId();
   if (state.queued >= host.maxQueuedPerConnection) {
     return refuseQueue(host, state, envelope.id, envelope.method, requestId);
@@ -94,7 +94,7 @@ export function onMessage(
  * The default codec rejects an empty id, but a replacement is outside code and
  * may not. A frame without an id cannot be correlated, so it takes the same
  * rejection path as a frame that failed to decode instead of becoming a request
- * whose log line would carry `clientRequestId: ''` (SPEC 5.4, 7.3).
+ * whose log line would carry `clientRequestId: ''`.
  */
 function decodeEnvelope(
   host: RequestHost,
@@ -125,7 +125,7 @@ async function startAfterGate(
   if (!ran) {
     seat.release();
     if (state.backlogClosed) {
-      // The layer closed this connection itself (SPEC 3.8), so no reply is
+      // The layer closed this connection itself, so no reply is
       // written: a shutdown refusal would tell the client this layer is
       // shutting down when it is not, and the socket is on its way out anyway.
       logDroppedBeforeStart(
@@ -186,12 +186,12 @@ async function handle(
   const clientRequestId = envelope.id;
   const requestPayload = envelope.payload;
 
-  // The id was minted when the request entered the framework (SPEC 7.3), so
+  // The id was minted when the request entered the framework, so
   // every line about it — including the executor's and the replay's — shares
   // it. The Session this connection already holds is read before the request
   // runs: a request that binds a Session still runs as unbound, and the binding
   // it declares is applied only after it succeeds. Every request line carries
-  // it (SPEC 7.1), which is why the logger is built after this lookup.
+  // it, which is why the logger is built after this lookup.
   const logger = host.logger.child({
     requestId,
     connectionId: connection.id,
@@ -203,17 +203,17 @@ async function handle(
   // The ConnectionState captured when the request took its queue seat is the
   // only identity it may act under: looking the id up again would let a request
   // that waited behind another one run as the replacement that reused the id
-  // after this connection closed (SPEC 5.2). Executing it would commit writes
+  // after this connection closed. Executing it would commit writes
   // for a player who is gone — the same defect as running a cancelled request
-  // (SPEC 3.6) — so it ends here, before it acquires a transaction. Shutdown
-  // keeps its states tracked while it drains accepted work (SPEC 6.3), so this
+  // — so it ends here, before it acquires a transaction. Shutdown
+  // keeps its states tracked while it drains accepted work, so this
   // check rejects only the disconnect/replacement case. Boundary: when the
   // drain wait times out, `doStop` clears the table, so a request still parked
   // behind the Session barrier at that point sees the same mismatch and is
   // logged as TRANSPORT_CLOSED instead of FRAMEWORK_SHUTDOWN; it still does not
   // run.
   //
-  // `backlogClosed` is the second half of the same fence (SPEC 3.8): the layer
+  // `backlogClosed` is the second half of the same fence: the layer
   // closed this connection itself, and the state stays in the table until the
   // transport reports the close, so the identity check alone would let a queued
   // request start in that window. The Session gate is not enough either: with
@@ -243,8 +243,8 @@ async function handle(
       connectionId: connection.id,
       clientRequestId,
       // The Session this connection already holds: the only source of
-      // `RequestContext.sessionId` (SPEC 2) and of the Session ID on every
-      // request line (SPEC 7.1). Read before the call, so a request that binds
+      // `RequestContext.sessionId` and of the Session ID on every
+      // request line. Read before the call, so a request that binds
       // a Session still runs as unbound — the binding it declares is applied
       // only after it succeeds.
       sessionId,
@@ -252,8 +252,8 @@ async function handle(
       payload: requestPayload,
     });
     // The guard exists because the executor is outside code: an outcome
-    // without `error` would otherwise produce no frame at all, which is the
-    // silent drop SPEC 3.5 forbids. A valid outcome is passed through as is;
+    // without `error` would otherwise produce no frame at all, silently
+    // dropping the request. A valid outcome is passed through as is;
     // the guard only checks the shape and rewrites no field.
     outcome = isExecutorOutcome(raw)
       ? raw
@@ -261,14 +261,14 @@ async function handle(
   } catch (error) {
     // The interface forbids throwing, but an executor is outside code. An
     // escaping throw would reject `handle` and leave the client unanswered,
-    // which is the silent drop SPEC 3.5 forbids, so it is mapped to the same
+    // silently dropping the request, so it is mapped to the same
     // failure path as a returned `{ok:false}`.
     outcome = toFailure(error);
   } finally {
     state.inFlight.delete(requestId);
   }
   if (outcome.ok) {
-    // SPEC 2: a Session change a handler declared takes effect only when the
+    // A Session change a handler declared takes effect only when the
     // request succeeded, so a failed login leaves no route behind. Applied
     // before the reply so a reconnect sees the new holder as soon as the client
     // can, and so the reply itself is part of the request work a later handoff
@@ -287,9 +287,9 @@ async function handle(
       } else {
         // Deliberately behind the same success check: a failed unbind keeps the
         // existing route. `unbind` leaves the Session's unfinished barrier in
-        // place (INV-004). A Session this connection no longer holds belongs to
+        // place. A Session this connection no longer holds belongs to
         // its successor, so the late unbind is dropped instead of silently
-        // detaching the new holder (SPEC 3.2).
+        // detaching the new holder.
         const unbound = host.router.unbind(connection.id, sessionId, logger);
         if (unbound === 'held-by-other' && sessionId !== undefined) {
           logger.warn(
@@ -318,7 +318,7 @@ async function handle(
   // An untracked (or replaced) connection means `onDisconnect` already ran: the
   // request ended because the client left, which is expected, and nobody can
   // read a reply. Writing one would only add a TRANSPORT_SEND_FAILED error on
-  // top of the cancel the executor already logged (SPEC 7.1).
+  // top of the cancel the executor already logged.
   if (host.connections.get(connection.id) !== state) {
     logger.debug(
       {
@@ -331,7 +331,7 @@ async function handle(
     return;
   }
   // warn for a business refusal: it is an expected outcome the Extension decided
-  // on, and SPEC 7.1 forbids recording those at error level. The IPC protocol
+  // on, so it must not be recorded at error level. The IPC protocol
   // carries no category, so the shared framework-code list is the only judgement
   // both processes can apply (wire-codes.ts).
   logger[failureLogLevel(outcome.error)](
@@ -349,7 +349,7 @@ async function handle(
     {
       id: clientRequestId,
       ok: false,
-      // The wire contract is `{code, message}` (SPEC 7.2); the category is
+      // The wire contract is `{code, message}`; the category is
       // internal and must not become a client-visible field.
       error: { code: outcome.error.code, message: outcome.error.message },
     },

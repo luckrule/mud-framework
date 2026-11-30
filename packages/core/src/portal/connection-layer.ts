@@ -52,12 +52,12 @@ import { SessionRouter } from './session-router.ts';
 
 /**
  * Wires a transport to an executor. It owns only what sits between the two:
- * decode, per-connection ordering, Session routing, error mapping and encode
- * (SPEC 5.2). The routing table and its ordering gate live in `SessionRouter`;
+ * decode, per-connection ordering, Session routing, error mapping and encode.
+ * The routing table and its ordering gate live in `SessionRouter`;
  * this layer applies the gate at the head of the connection's request queue and
- * carries no business state, which belongs to the business process (SPEC 6.1).
- * Replay is `IpcExecutor`'s (SPEC 6.4) and input buffering is the `queued`
- * counter itself (SPEC 3.5).
+ * carries no business state, which belongs to the business process.
+ * Replay is `IpcExecutor`'s and input buffering is the `queued`
+ * counter itself.
  */
 export class ConnectionLayer implements TransportHandlers {
   private readonly transport: Transport;
@@ -66,19 +66,19 @@ export class ConnectionLayer implements TransportHandlers {
   private readonly logger: Logger;
   private readonly createRequestId: () => string;
   private readonly shutdownTimeoutMs: number;
-  /** Bound on every downlink write: event frames and response frames (SPEC 3.8). */
+  /** Bound on every downlink write: event frames and response frames. */
   private readonly sendTimeoutMs: number;
   private readonly connections = new Map<string, ConnectionState>();
-  /** Per-Session serialization and bounds for Server events (ADR-0008). */
+  /** Per-Session serialization and bounds for Server events. */
   private readonly sessionQueues = new Map<string, SessionEventQueue>();
   /** Every event buffer reports here, so health sees detached queues too. */
   private readonly backlog: EventBacklog;
   /**
-   * Aggregates `EVENT_DROPPED` lines (SPEC 7.1). Stateless across shutdown: a
+   * Aggregates `EVENT_DROPPED` lines. Stateless across shutdown: a
    * restart is a new layer with a fresh log.
    */
   private readonly dropLog: EventDropLog;
-  /** Which connection holds which Session, and the reconnect gate (SPEC 3.2). */
+  /** Which connection holds which Session, and the reconnect gate. */
   private readonly router: SessionRouter;
   /** One host object; each module takes the narrow `Pick` it declares. */
   private readonly host: LayerHost;
@@ -162,11 +162,11 @@ export class ConnectionLayer implements TransportHandlers {
     }
     this.status = 'starting';
     this.executorStart = Promise.resolve().then(() => this.executor.start());
-    // SPEC 6.2: readiness must precede listener startup.
+    // Readiness must precede listener startup.
     try {
       // Subscribed before the transport accepts input, so no request can
       // commit an event that arrives before the sink exists. Best-effort:
-      // delivery failures are the delivery module's to log (ADR-0008).
+      // delivery failures are the delivery module's to log.
       this.unsubscribeEvents = this.executor.onEvent((event) => {
         // Delivery already contains its own failures; this keeps an unexpected
         // rejection out of the process's unhandled-rejection path.
@@ -233,7 +233,7 @@ export class ConnectionLayer implements TransportHandlers {
   }
 
   /**
-   * Memoised transport stop, whether the start succeeded or failed (SPEC 6.3).
+   * Memoised transport stop, whether the start succeeded or failed.
    * A start that rejected after registering listeners still holds resources,
    * and `stop` is the only thing that releases them, so the failure branch
    * calls it too. One memoised promise means the failed-start cleanup and a
@@ -299,17 +299,17 @@ export class ConnectionLayer implements TransportHandlers {
   }
 
   private async doStop(): Promise<void> {
-    // SPEC 6.3 step 1: stop accepting input. Synchronous so a message that
+    // Stop accepting input. Synchronous so a message that
     // arrives while the drain is running is refused rather than queued.
     this.status = 'stopping';
-    // Events are additional, not owed (ADR-0008): once the layer stops, an
+    // Events are additional, not owed: once the layer stops, an
     // event that would be delivered mid-shutdown is dropped by the executor
     // instead of racing the transport close.
     this.eventsOpen = false;
     this.unsubscribeEvents?.();
     this.unsubscribeEvents = undefined;
     // Queued frames cannot be written any more, and shutdown does not wait for
-    // the unreliable event path to drain (SPEC 3.8). A frame already handed to
+    // the unreliable event path to drain. A frame already handed to
     // the transport is left to its own send bound.
     const discarded = this.discardEventBacklogs();
     if (discarded.count > 0) {
@@ -331,7 +331,7 @@ export class ConnectionLayer implements TransportHandlers {
       state.closed.abort();
     }
 
-    // SPEC 6.3 step 2: drain what was already accepted. New input is refused,
+    // Drain what was already accepted. New input is refused,
     // so the accepted request work can only shrink. Bounded because a handler
     // that never returns would otherwise keep the process alive forever, which
     // is worse than the leak the wait is meant to avoid.
@@ -358,12 +358,12 @@ export class ConnectionLayer implements TransportHandlers {
     }
     // Requests still waiting for their turn cannot start within what is left of
     // the drain budget: a started event frame can occupy the writer for its own
-    // send bound, which exceeds the shutdown budget (SPEC 3.8). Dropping them
+    // send bound, which exceeds the shutdown budget. Dropping them
     // here, by name, replaces the silent drop that `connections.clear()` used to
     // cause when they woke up on a gone connection. Started work is untouched.
     this.discardQueuedRequests();
     this.connections.clear();
-    // SPEC 6.1: routes outlive neither their connections nor the layer. Leaving
+    // Routes outlive neither their connections nor the layer. Leaving
     // them behind would make a restarted layer route a reconnect to a
     // connection id that no longer exists. The Session event queues are cleared
     // with them: a delivery still parked on a dropped queue can never write,
@@ -371,7 +371,7 @@ export class ConnectionLayer implements TransportHandlers {
     this.router.clear();
     this.sessionQueues.clear();
 
-    // SPEC 6.3 step 3: close the executor (and with it the Server and storage)
+    // Close the executor (and with it the Server and storage)
     // before the transport, so no write can land after the connection that
     // would report it is gone. Closing storage while a request still held a
     // transaction is why the drain above comes first.
@@ -395,12 +395,12 @@ export class ConnectionLayer implements TransportHandlers {
     }
 
     let transportFailure: Error | undefined;
-    // SPEC 6.3 step 4: best-effort transport close, propagated even when the
+    // Best-effort transport close, propagated even when the
     // executor step already failed.
     const stopped = await settleWithin(this.stopTransport(), timeoutMs);
     this.status = 'stopped';
     if (stopped.status === 'timeout') {
-      // SPEC 6.3: an unconfirmed transport close is a failed close, not a
+      // An unconfirmed transport close is a failed close, not a
       // logged footnote. Reporting success would tell the caller the listener
       // was released when it may still be running.
       transportFailure = new Error(
@@ -430,8 +430,8 @@ export class ConnectionLayer implements TransportHandlers {
   }
 
   /**
-   * Drops every accepted request that never started, one warn line each
-   * (SPEC 3.8, 6.3). Without this the request would wake up on a cleared table
+   * Drops every accepted request that never started, one warn line each.
+   * Without this the request would wake up on a cleared table
    * and be reported as `TRANSPORT_CLOSED` — the wrong reason, since the client
    * is still connected and it was shutdown that ended it. Work that already
    * started keeps the existing drain and timeout path.
@@ -458,7 +458,7 @@ export class ConnectionLayer implements TransportHandlers {
   }
 
   /**
-   * Drops every accepted event that has not started writing (SPEC 3.8). Frames
+   * Drops every accepted event that has not started writing. Frames
    * already handed to the transport are left alone; their send bound ends them.
    * The totals describe what was discarded, so shutdown can report it once.
    */
@@ -489,7 +489,7 @@ export class ConnectionLayer implements TransportHandlers {
   }
 
   /**
-   * Synchronous snapshot for deployment probes (SPEC 6.6). It has no side
+   * Synchronous snapshot for deployment probes. It has no side
    * effects: it reads the layer's status and admission count and asks the
    * executor once, turning a failing self-report into `unknown` rather than
    * letting it escape the probe.

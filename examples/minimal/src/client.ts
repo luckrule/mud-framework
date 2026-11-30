@@ -190,7 +190,7 @@ async function main(): Promise<void> {
     const logout = requireOk(await request('player.logout'), 'player.logout');
     write(`client: logout -> ${show(logout.result)}`);
 
-    // The Session gate is in the business process (SPEC 3.7): after a
+    // The Session gate is in the business process: after a
     // successful logout the connection is unbound and this must be refused.
     const anonymous = await request('player.whoami');
     if (anonymous.ok) {

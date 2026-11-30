@@ -74,7 +74,7 @@ export interface HarnessOptions {
   extensions?: readonly Extension[];
   backend?: StorageBackend;
   timeoutMs?: number;
-  /** Per-request event cap forwarded to the Server's dispatcher (SPEC 3.8). */
+  /** Per-request event cap forwarded to the Server's dispatcher. */
   maxEventsPerRequest?: number;
   /** Replaces the collecting logger: `logs()` then stays empty. */
   logger?: Logger;
@@ -86,7 +86,7 @@ export interface HarnessOptions {
   parentCheckIntervalMs?: number;
   /** Lets a test pretend the process was reparented. */
   readParentPid?: () => number;
-  /** Access policy forwarded to the Server's dispatcher (SPEC 3.7). */
+  /** Access policy forwarded to the Server's dispatcher. */
   authorize?: DispatcherOptions['authorize'];
   /**
    * Drives `hello` and, once `prepared` arrives, `activate`. On by default so a
@@ -192,7 +192,7 @@ export async function startupFailure(
   return error;
 }
 
-/** SPEC 4.3 lines only, so unrelated warns do not change the counts. */
+/** Degradation lines only, so unrelated warns do not change the counts. */
 export function degradationWarnings(
   logs: readonly Record<string, unknown>[],
 ): Record<string, unknown>[] {

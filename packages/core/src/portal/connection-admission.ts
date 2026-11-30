@@ -12,7 +12,7 @@ import type { BacklogOverflow } from './event-write.ts';
 import type { ConnectionLayerStatus } from './health.ts';
 
 /**
- * SPEC 3.5 requires a hard per-connection cap. 1000 absorbs a legitimate burst
+ * A hard per-connection cap is required. 1000 absorbs a legitimate burst
  * (a client replaying its backlog after a reconnect) while bounding the memory
  * one connection can pin; a deeper backlog means the client is flooding or the
  * handler is badly behind, and either way a human should hear about it.
@@ -20,7 +20,7 @@ import type { ConnectionLayerStatus } from './health.ts';
 export const DEFAULT_MAX_QUEUED_PER_CONNECTION = 1000;
 
 /**
- * SPEC 6.1: a cap on live connections, not on business Session lifetime. A
+ * A cap on live connections, not on business Session lifetime. A
  * route is held by a connection, so bounding admissions also bounds the
  * routing table without refusing a binding after its handler succeeded.
  * 10k leaves room for a large deployment; an operator with more concurrent
@@ -29,7 +29,7 @@ export const DEFAULT_MAX_QUEUED_PER_CONNECTION = 1000;
 export const DEFAULT_MAX_CONNECTIONS = 10_000;
 
 /**
- * SPEC 3.8: events allowed to wait in one buffer before the connection owning
+ * Events allowed to wait in one buffer before the connection owning
  * it is closed. The same bound applies to each connection's event queue and each
  * Session's pending queue. 1024 covers a burst a healthy transport is still
  * draining while capping the memory one slow reader can pin; a deeper backlog
@@ -39,14 +39,14 @@ export const DEFAULT_MAX_CONNECTIONS = 10_000;
 export const DEFAULT_MAX_QUEUED_EVENTS = 1024;
 
 /**
- * SPEC 3.8: byte side of the same bound. 4 MiB matches the frame cap's order of
+ * Byte side of the same bound. 4 MiB matches the frame cap's order of
  * magnitude: a client that cannot drain a few MiB of events is not going to
- * catch up, and unbounded growth is exactly the failure INV-020 forbids.
+ * catch up, and unbounded growth is exactly the failure this bound prevents.
  */
 export const DEFAULT_MAX_QUEUED_EVENT_BYTES = 4 * 1024 * 1024;
 
 /**
- * Aggregate event bytes above which the layer warns once (SPEC 3.8, 6.6). The
+ * Aggregate event bytes above which the layer warns once. The
  * per-queue bounds only cap one slow reader; many slow readers add up to a
  * number no single bound sees, and the default envelope (connection cap times
  * per-queue bytes) is far larger than any machine. 1 GiB is two orders of
@@ -83,7 +83,7 @@ export function onConnect(
   connection: TransportConnection,
 ): Promise<void> {
   if (status === 'stopping' || status === 'stopped') {
-    // SPEC 6.3 step 1: no new connection is admitted once shutdown started.
+    // No new connection is admitted once shutdown started.
     // Not registering it is enough: `onMessage` refuses on status before it
     // ever looks the connection up, so nothing is silently dropped.
     return Promise.resolve();
@@ -137,7 +137,7 @@ async function closeRefused(
 }
 
 /**
- * Closes the connection that owns an overflowing event buffer (SPEC 3.8).
+ * Closes the connection that owns an overflowing event buffer.
  *
  * A close with the `event-backlog` reason is issued at once: waiting for the
  * queue to drain waits for the non-reading client that caused the overflow.
@@ -152,7 +152,7 @@ async function closeRefused(
  * window the table still holds the state, so a queued request would start and
  * commit writes for a player this layer has already decided to disconnect.
  * Aborting releases a waiter on the Session barrier at once and marks the fence
- * `handle` and `startAfterGate` check (SPEC 3.8).
+ * `handle` and `startAfterGate` check.
  *
  * Best effort like `closeRefused`: a transport failure is logged rather than
  * thrown, because there is no caller to hand it to and the connection is
@@ -233,7 +233,7 @@ export function refuseQueue(
       },
     },
     // A refused frame skips the scheduler, so this is the only place its write
-    // failure can be correlated with the request it answers (SPEC 7.1).
+    // failure can be correlated with the request it answers.
     host.logger.child({
       connectionId: state.connection.id,
       ...(requestId === undefined ? {} : { requestId }),
@@ -241,7 +241,7 @@ export function refuseQueue(
   );
 }
 
-/** SPEC 6.3 step 2: input arriving after shutdown started gets a stable code. */
+/** Input arriving after shutdown started gets a stable code. */
 export async function refuseAfterShutdown(
   host: AdmissionHost,
   connection: TransportConnection,
@@ -302,7 +302,7 @@ export async function refuseWithId(
 export interface DisconnectHooks {
   /** Drops the Session route this connection holds. */
   releaseRoute(connectionId: string): void;
-  /** Ends one accepted request whose result nobody can read (SPEC 3.6). */
+  /** Ends one accepted request whose result nobody can read. */
   cancel(requestId: string, connectionId: string): Promise<void>;
 }
 
@@ -315,7 +315,7 @@ export async function onDisconnect(
   // The id is the map key, but the connection object is the identity: a stale
   // disconnect that arrives after a replacement reused the id must not delete
   // the new state or cancel its requests. The contract is that transport ids
-  // are unique for the life of the layer (SPEC 5.2); this guard keeps a
+  // are unique for the life of the layer; this guard keeps a
   // violating transport from corrupting the replacement's routing.
   if (state === undefined || state.connection !== connection) {
     return;
@@ -326,14 +326,14 @@ export async function onDisconnect(
   // framework request completion, even when cancellation settles later.
   state.closed.abort();
   if (state.backlogClosed) {
-    // The layer closed this connection itself (SPEC 3.8): requests already
+    // The layer closed this connection itself: requests already
     // executing keep running and settle normally, because the contract keeps
     // their terminal state unchanged. `inFlight` is not cleared here for the
     // same reason — each request removes its own id when it settles. Queued
     // event frames are cancelled by the writer's own abort path.
     return;
   }
-  // SPEC 3.6 default policy: a connection closing mid-request cancels it. The
+  // Default policy: a connection closing mid-request cancels it. The
   // handler may still be running, but nobody can read its result, and letting
   // it commit would leave a state change the player never saw.
   const cancels: Promise<void>[] = [];

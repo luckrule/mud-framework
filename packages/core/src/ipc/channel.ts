@@ -1,7 +1,7 @@
 import type { IpcMessage } from './protocol.ts';
 
 /**
- * Transport-agnostic view of the Portal <-> Server link (ADR-0002).
+ * Transport-agnostic view of the Portal <-> Server link.
  *
  * Deliberately free of `Bun.*` types: the real implementation wraps
  * `Bun.spawn({ ipc })` and the in-memory pair below serves tests, and callers
