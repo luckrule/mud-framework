@@ -125,7 +125,7 @@ export class PostgresBackend implements StorageBackend {
         await callbackFinished.promise;
       }
       if (callbackFailure !== undefined) {
-        if (error !== callbackFailure.error) {
+        if (!Object.is(error, callbackFailure.error)) {
           this.unusableReason =
             'rollback failed: transaction cleanup could not be confirmed';
           this.logger?.error(
