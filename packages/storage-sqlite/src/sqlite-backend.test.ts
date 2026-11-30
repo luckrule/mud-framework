@@ -6,6 +6,7 @@ import {
   parseJsonLine,
   rejectionOf,
   storageBackendContract,
+  tempDatabase,
   throwingLogger,
 } from 'mud-framework-test-support';
 
@@ -52,7 +53,7 @@ storageBackendContract(
     closeReturnsSamePromise: true,
     snapshotReadVerification: {
       unverifiable:
-        ':memory: is connection-local; BEGIN IMMEDIATE prevents an independent writer from committing during the reader',
+        'the same-backend writer is serialized; file-backed verification: "preserves a file-backed snapshot until the reader commits"',
     },
     isUniqueViolation: (error) =>
       error instanceof SQLiteError &&
@@ -62,6 +63,54 @@ storageBackendContract(
 );
 
 describe('SqliteBackend', () => {
+  test('preserves a file-backed snapshot until the reader commits', async () => {
+    const database = tempDatabase({ prefix: 'mud-sqlite-snapshot-' });
+    try {
+      const reader = SqliteBackend.open({
+        filename: database.path,
+        busyTimeoutMs: 0,
+      });
+      try {
+        const writer = SqliteBackend.open({
+          filename: database.path,
+          busyTimeoutMs: 0,
+        });
+        try {
+          await writer.transaction(async (tx) => {
+            await tx.execute('CREATE TABLE t (v TEXT NOT NULL)');
+            await tx.execute("INSERT INTO t (v) VALUES ('before')");
+          });
+          const write = () =>
+            writer.transaction((tx) => tx.execute("UPDATE t SET v = 'after'"));
+
+          await reader.transaction(async (tx) => {
+            const first = await tx.query<{ v: string }>('SELECT v FROM t');
+            expect(first).toEqual([{ v: 'before' }]);
+
+            // Inspect the repeated read even if a regression lets the writer commit.
+            const writeError = await write().catch((error: unknown) => error);
+            const second = await tx.query<{ v: string }>('SELECT v FROM t');
+            expect(second).toEqual(first);
+            expect(writeError).toBeInstanceOf(SQLiteError);
+            expect(writeError).toMatchObject({ code: 'SQLITE_BUSY' });
+          });
+
+          await write();
+          const latest = await reader.transaction((tx) =>
+            tx.query<{ v: string }>('SELECT v FROM t'),
+          );
+          expect(latest).toEqual([{ v: 'after' }]);
+        } finally {
+          await writer.close();
+        }
+      } finally {
+        await reader.close();
+      }
+    } finally {
+      database.remove();
+    }
+  });
+
   test.each(['delete', '', 'WAL', null, 0])(
     'rejects invalid journalMode %p before opening the database',
     (value) => {
