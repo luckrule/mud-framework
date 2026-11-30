@@ -63,26 +63,20 @@ export function first<T>(items: readonly T[]): T {
   return item;
 }
 
-/** Polls instead of awaiting inside a loop, which the lint config forbids. */
 export async function until(
   predicate: () => boolean,
   label: string,
   timeoutMs = 2000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  const poll = async (): Promise<void> => {
-    if (predicate()) {
-      return;
-    }
+  while (!predicate()) {
     if (Date.now() > deadline) {
       throw new Error(`timed out waiting for ${label}`);
     }
     await new Promise<void>((resolve) => {
       setTimeout(resolve, 5);
     });
-    return poll();
-  };
-  return poll();
+  }
 }
 
 export interface Tracked {

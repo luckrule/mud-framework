@@ -461,7 +461,7 @@ export function storageBackendContract(
     const snapshotDescription = snapshotUnverifiable
       ? `contract: snapshotRead cannot be verified for this backend (${name}): ${snapshotLimitation}`
       : `contract: repeated reads must ${capabilities.snapshotRead ? 'retain a consistent snapshot' : 'remain usable without assuming a snapshot'}`;
-    if (snapshotUnverifiable) process.stderr.write(snapshotDescription + '\n');
+    if (snapshotUnverifiable) console.warn(snapshotDescription);
     test.skipIf(snapshotUnverifiable)(snapshotDescription, () =>
       withTable(async (backend, table) => {
         await backend.transaction((tx) =>

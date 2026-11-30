@@ -69,7 +69,7 @@
   },
   "overrides": [
     {
-      "files": ["tests/**", "packages/**/*.test.ts"],
+      "files": ["tests/**", "**/*.test.ts"],
       "rules": {
         "eslint/no-console": "off",
         "eslint/no-await-in-loop": "off",
@@ -79,6 +79,24 @@
         "typescript/no-unsafe-call": "off",
         "typescript/no-unsafe-return": "off",
         "typescript/prefer-readonly": "off"
+      }
+    },
+    {
+      "files": [
+        "packages/*/src/**/*.support.ts",
+        "packages/*/src/testing/**",
+        "packages/test-support/src/**"
+      ],
+      "rules": {
+        "eslint/no-console": "off",
+        "eslint/no-await-in-loop": "off",
+        "typescript/no-unsafe-type-assertion": "off"
+      }
+    },
+    {
+      "files": ["scripts/**", "examples/**", "benchmarks/**"],
+      "rules": {
+        "eslint/no-console": "off"
       }
     },
     {
