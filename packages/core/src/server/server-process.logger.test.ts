@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 
-import { throwingLogger, tick } from '../testing/common.ts';
+import type { StorageBackend } from '../storage/types.ts';
+import { rejectionOf, throwingLogger, tick } from '../testing/common.ts';
+import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import {
   echoRegistration,
   received,
@@ -8,8 +10,53 @@ import {
   results,
   startServer,
 } from '../testing/server-process.ts';
+import { ServerStartupError } from './server-startup.ts';
 
 describe('ServerProcess logger safety', () => {
+  test('preserves startup failure when logging and close error coercion throw', async () => {
+    const original = new ServerStartupError('extension refused');
+    const closeError = Object.defineProperty(
+      new Error('close failed'),
+      'message',
+      {
+        value: {
+          [Symbol.toPrimitive]() {
+            throw new Error('close error coercion failed');
+          },
+        },
+      },
+    );
+    const inner = new MemoryStorageBackend();
+    const backend: StorageBackend = {
+      capabilities: () => inner.capabilities(),
+      transaction: (fn) => inner.transaction(fn),
+      close: async () => {
+        await inner.close();
+        throw closeError;
+      },
+    };
+    const harness = startServer({
+      backend,
+      logger: throwingLogger(),
+      extensions: [
+        {
+          name: 'refusing',
+          register: () => {
+            throw original;
+          },
+        },
+      ],
+    });
+
+    const error = await rejectionOf(harness.done);
+
+    expect(error).toBe(original);
+    expect(() => inner.capabilities()).toThrow('storage backend is closed');
+    expect(received(harness.messages).map((message) => message.type)).toEqual([
+      'prepared',
+    ]);
+  });
+
   test('reaches ready, answers a request and shuts down when the logger throws', async () => {
     const harness = startServer({
       extensions: [{ name: 'echo', register: echoRegistration }],

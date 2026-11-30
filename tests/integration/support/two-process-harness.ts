@@ -6,6 +6,7 @@ import {
   nextMessage,
   openClient,
   parseFrame,
+  parseJsonLine,
   sleep,
   withDeadline,
 } from 'mud-framework-test-support';
@@ -18,6 +19,7 @@ import {
   spawnBunServer,
 } from '../../../packages/core/src/index.ts';
 import type {
+  ExecutorRequest,
   Logger,
   SpawnedServer,
 } from '../../../packages/core/src/index.ts';
@@ -72,6 +74,7 @@ export function createPortal(options: {
   startTimeoutMs?: number;
   restartBackoffMs?: number;
   shutdownTimeoutMs?: number;
+  maxPending?: number;
   /** Forward the captured logger to the transport as well. */
   logTransport?: boolean;
 }): Portal {
@@ -87,6 +90,7 @@ export function createPortal(options: {
     startTimeoutMs: options.startTimeoutMs,
     restartBackoffMs: options.restartBackoffMs,
     shutdownTimeoutMs: options.shutdownTimeoutMs,
+    maxPending: options.maxPending,
     logger: logs.logger,
   });
   const transport = new WsTransport({
@@ -167,6 +171,60 @@ export function spawnInline(
 ): () => SpawnedServer {
   const { args = [], ...observation } = options;
   return spawnWithCommand([process.execPath, '-e', code, ...args], observation);
+}
+
+/** Holds the real child's handshake before the previous Server can be retired. */
+export function holdHello(spawn: () => SpawnedServer): {
+  spawn: () => SpawnedServer;
+  hello: Promise<() => void>;
+} {
+  const hello = Promise.withResolvers<() => void>();
+  return {
+    spawn: () => {
+      const server = spawn();
+      const send = server.channel.send.bind(server.channel);
+      server.channel.send = (message) => {
+        if (message.type === 'hello') {
+          server.channel.send = send;
+          hello.resolve(() => send(message));
+          return;
+        }
+        send(message);
+      };
+      return server;
+    },
+    hello: hello.promise,
+  };
+}
+
+/** Observes the public execute boundary without replacing its implementation. */
+export function observeNextRequest(
+  executor: IpcExecutor,
+  clientRequestId: string,
+): Promise<ExecutorRequest> {
+  const observed = Promise.withResolvers<ExecutorRequest>();
+  const execute = executor.execute.bind(executor);
+  executor.execute = (request) => {
+    const result = execute(request);
+    if (request.clientRequestId === clientRequestId) {
+      executor.execute = execute;
+      observed.resolve(request);
+    }
+    return result;
+  };
+  return observed.promise;
+}
+
+export function probeExecutions(
+  databasePath: string,
+): Record<string, unknown>[] {
+  const path = `${databasePath}.executions`;
+  return existsSync(path)
+    ? readFileSync(path, 'utf8')
+        .split('\n')
+        .filter((line) => line.length > 0)
+        .map((line) => parseJsonLine(line, 'probe execution'))
+    : [];
 }
 
 /** One request on an already-open socket, which survives a Server restart. */

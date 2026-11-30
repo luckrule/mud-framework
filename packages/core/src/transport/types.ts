@@ -43,8 +43,9 @@ export interface TransportHandlers {
 
 /**
  * The four things a transport owns: accept, deliver inbound, write outbound,
- * close. Session routing, input buffering, replay and authentication belong to
- * the connection process and MUST NOT be pushed down here (SPEC 5.2).
+ * close. Portal owns Session routing, input buffering and replay; Server's
+ * Dispatcher owns framework access checks. Authentication, authorization policy
+ * and login flows belong to the consumer (SPEC 3.7, 5.2).
  */
 export interface Transport {
   /**

@@ -135,6 +135,20 @@ describe('parseIpcMessage event', () => {
     );
   });
 
+  test('rejects a sparse target list instead of accepting unvalidated holes', () => {
+    const targets: unknown[] = [];
+    targets.length = 1;
+    expectRejected(
+      {
+        type: 'event',
+        eventId: 'req-1:0',
+        targets,
+        event: 'ping',
+      },
+      'targets',
+    );
+  });
+
   test('rejects a target that is not an object', () => {
     expectRejected(
       {

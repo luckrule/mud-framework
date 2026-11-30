@@ -67,8 +67,8 @@ const FIELD_CASES: readonly FieldCase[] = [
     [
       [0, RangeError],
       [-1, RangeError],
-      // Above 2^31-1 Bun clamps the delay to 1ms, so the ceiling itself and
-      // everything past it are refused.
+      // The 2^31-1 ceiling is accepted; larger delays are refused because Bun
+      // clamps them to 1ms.
       [2 ** 31, RangeError],
       [Number.MAX_SAFE_INTEGER, RangeError],
       [Number.NaN, RangeError],

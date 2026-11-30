@@ -346,7 +346,7 @@ TLS 是传输/部署边界，不是认证机制，也不属于 core 的职责：
 
 承诺：连接保活 + 未确认输入重放。终态与确认的区别见 §2；重放缓冲的移除条件是确认，不是终态。
 
-崩溃重启的退避上限由 `IpcExecutorOptions.maxRestartBackoffMs` 定义，默认 5000ms；显式值 MUST 是 1 到 2^31−1 的安全整数且不小于 `restartBackoffMs`。未设置上限时沿用 5000ms；即使 `restartBackoffMs` 大于它，也不因此拒绝，退避仍按 5000ms 封顶。首次重启立即，之后按指数递增到该上限。默认稳定窗口取 `max(30_000, timeoutMs, maxRestartBackoffMs)`，显式 `stableResetMs` 不受该公式约束，其关系由调用方保证（ADR-0004）。
+崩溃重启的退避上限由 `IpcExecutorOptions.maxRestartBackoffMs` 定义，默认 5000ms；显式值 MUST 是 1 到 2^31−1 的安全整数且不小于 `restartBackoffMs`。未设置上限时使用 5000ms 默认值，并按相同规则校验。首次重启立即，之后按指数递增到该上限。默认稳定窗口取 `max(30_000, timeoutMs, maxRestartBackoffMs)`，显式 `stableResetMs` 不受该公式约束，其关系由调用方保证（ADR-0004）。
 
 恢复受唯一写者屏障约束：只有 `SpawnedServer` 报告退出 `observed: true` 才能解除旧写者屏障。退出 Promise 仍 pending 而等待超时时，框架 MUST 保留引用，迟到的确认可在执行器仍可恢复时继续一次恢复；`close()` 或其它终态之后 MUST NOT 被迟到事件重新启动。若一次性退出结果是 `observed: false`，框架无法据此确认进程释放了存储，MUST 保持屏障，不承诺自动恢复；有界关闭仍无法确认退出时 MUST 失败。恢复可用性不能优先于 INV-002，请求仍受各自 deadline 约束。关闭未能确认退出时，健康态 MUST 保持 `blocked`（§6.6）。
 

@@ -12,7 +12,7 @@
 | 阻塞     | `blocked`                                                        | 被依赖或决策卡住时加，解除或关闭后移除。                     |
 | 关闭原因 | `duplicate`、`invalid`、`wontfix`                                | 关闭时使用其一。                                             |
 
-所有标签由维护者手工维护；模板只在创建时带入口标签，表单字段不会自动转成标签。开放问题走 Discussions。
+模板通常只预置入口标签；Decision 模板为待决事项预置 `decision` 类型，但不带优先级。维护者补齐并维护标签，表单字段不会自动转成标签。开放问题走 Discussions。
 
 ## 原生状态
 
@@ -24,7 +24,10 @@
 | 评审中 | 有 open PR                         |
 | 完成   | issue closed                       |
 
-筛未分诊：`is:issue is:open -label:capacity -label:contract -label:events -label:release -label:decision -label:other`。
+待分诊取以下两组的并集，分别查询：
+
+- 缺类型：`is:issue is:open -label:capacity -label:contract -label:events -label:release -label:decision -label:other`。
+- 缺优先级：`is:issue is:open -label:P0 -label:P1 -label:P2`。
 
 ## 优先级
 

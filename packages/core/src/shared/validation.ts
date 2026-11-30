@@ -48,7 +48,12 @@ export function describeValue(value: unknown): string {
  * log line or an error envelope; a non-`Error` throw still has to produce one.
  */
 export function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  try {
+    const message: unknown = error instanceof Error ? error.message : error;
+    return typeof message === 'string' ? message : String(message);
+  } catch {
+    return 'Unknown error';
+  }
 }
 
 /**
@@ -57,7 +62,14 @@ export function messageOf(error: unknown): string {
  * text `messageOf` gives it.
  */
 export function toError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(messageOf(error));
+  try {
+    if (error instanceof Error) {
+      return error;
+    }
+  } catch {
+    // A Proxy may reject prototype inspection; wrap it like any other throw.
+  }
+  return new Error(messageOf(error));
 }
 
 /**
