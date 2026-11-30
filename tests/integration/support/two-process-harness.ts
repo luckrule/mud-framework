@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import {
+  isProcessAlive,
   isRecord,
   nextMessage,
   openClient,
@@ -23,6 +24,11 @@ import type {
   Logger,
   SpawnedServer,
 } from '../../../packages/core/src/index.ts';
+import {
+  DEFAULT_STOP_TIMEOUT_MS,
+  EXECUTOR_CLOSE_SLACK_MS,
+} from '../../../packages/core/src/portal/connection-layer-options.ts';
+import { EXIT_WAIT_TIMEOUT_MS } from '../../../packages/core/src/shared/budget.ts';
 
 /**
  * Exercises spawn, handshake, exit and restart using a real Server child rather
@@ -45,6 +51,8 @@ export interface LogCapture {
 }
 
 export interface Portal {
+  readonly databasePath: string;
+  readonly servers: readonly SpawnedServer[];
   readonly executor: IpcExecutor;
   readonly transport: WsTransport;
   readonly layer: ConnectionLayer;
@@ -81,10 +89,13 @@ export function createPortal(options: {
   const logs = capturingLogger();
   const spawn = spawnFor(options.databasePath, options.behavior);
   const spawnCounter = { count: 0 };
+  const servers: SpawnedServer[] = [];
   const executor = new IpcExecutor({
     spawn: () => {
       spawnCounter.count += 1;
-      return spawn();
+      const server = spawn();
+      servers.push(server);
+      return server;
     },
     timeoutMs: options.timeoutMs ?? 2000,
     startTimeoutMs: options.startTimeoutMs,
@@ -103,6 +114,8 @@ export function createPortal(options: {
     logger: logs.logger,
   });
   return {
+    databasePath: options.databasePath,
+    servers,
     executor,
     transport,
     layer,
@@ -347,39 +360,164 @@ export function killPids(pids: Iterable<number>): void {
   }
 }
 
-/**
- * Always releases the Portal, then any Server pid it ever reported. A test that
- * fails its assertions must not leave a child behind for the rest of the suite.
- * `stopTimeoutMs` bounds the layer stop when a shutdown that never returns is
- * itself the failure to report. `extraPids` covers processes the Portal never
- * reported (a stub read from its own evidence file).
- */
+/** Resolves only after stop succeeds and every known Server is confirmed gone. */
 export async function stopQuietly(
   portal: Portal,
   options: {
     stopTimeoutMs?: number;
+    exitTimeoutMs?: number;
     extraPids?: Iterable<number>;
+    remove?: () => void;
+    failure?: unknown;
   } = {},
 ): Promise<void> {
+  const problems: unknown[] = [];
+  const stopTimeoutMs =
+    options.stopTimeoutMs ??
+    2 * DEFAULT_STOP_TIMEOUT_MS +
+      Math.max(
+        DEFAULT_STOP_TIMEOUT_MS,
+        portal.executor.closeBudgetMs + EXECUTOR_CLOSE_SLACK_MS,
+      );
   try {
-    const stopping = portal.layer.stop();
-    await (options.stopTimeoutMs === undefined
-      ? stopping
-      : withDeadline(stopping, options.stopTimeoutMs, 'layer stop'));
-  } catch {
-    // The failure being reported is the test's own; a shutdown error here would
-    // replace it with a less useful one.
+    await withDeadline(portal.layer.stop(), stopTimeoutMs, 'layer stop');
+  } catch (error) {
+    problems.push(error);
   }
-  for (const pid of [
-    ...serverPids(portal.logs),
-    ...(options.extraPids ?? []),
-  ]) {
+  const pids = [
+    ...new Set([...pidsInLogs(portal.logs), ...(options.extraPids ?? [])]),
+  ];
+  try {
+    killPids(pids.filter(isProcessAlive));
+  } catch (error) {
+    problems.push(error);
+  }
+  const deadline = Date.now() + (options.exitTimeoutMs ?? EXIT_WAIT_TIMEOUT_MS);
+  await Promise.all(
+    portal.servers.map(async (server) => {
+      if (server.lastExit()?.observed === true) {
+        return;
+      }
+      try {
+        server.kill();
+      } catch (error) {
+        problems.push(error);
+      }
+      try {
+        const exit = await withDeadline(
+          server.exited,
+          Math.max(1, deadline - Date.now()),
+          'Server exit confirmation',
+        );
+        if (!exit.observed) {
+          problems.push(new Error('Server exit was not observed'));
+        }
+      } catch (error) {
+        problems.push(error);
+      }
+    }),
+  );
+  while (pids.some(isProcessAlive) && Date.now() < deadline) {
+    await sleep(10);
+  }
+  const survivors = pids.filter(isProcessAlive);
+  if (survivors.length > 0) {
+    problems.push(
+      new Error(
+        `Server exits unconfirmed; preserve data; pid(s): ${survivors.join(', ')}`,
+      ),
+    );
+  }
+  if (problems.length === 0) {
     try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // Already gone, which is the expected case.
+      options.remove?.();
+    } catch (error) {
+      problems.push(error);
     }
   }
+  if (problems.length > 0) {
+    throw new AggregateError(
+      options.failure === undefined ? problems : [options.failure, ...problems],
+      `Portal cleanup failed; preserved ${dirname(portal.databasePath)}`,
+    );
+  }
+}
+
+export async function readProcessOutput(
+  stream: ReadableStream<Uint8Array>,
+  timeoutMs: number,
+  options: {
+    signal?: AbortSignal;
+    onText?: (text: string) => void;
+  } = {},
+): Promise<string> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  const deadline = Date.now() + timeoutMs;
+  const cancelled = Symbol('output cancelled');
+  const cancellation = Promise.withResolvers<typeof cancelled>();
+  const cancel = (): void => cancellation.resolve(cancelled);
+  options.signal?.addEventListener('abort', cancel, { once: true });
+  if (options.signal?.aborted === true) {
+    cancel();
+  }
+  let output = '';
+  let failure: Error | undefined;
+  const problems: unknown[] = [];
+  try {
+    for (;;) {
+      if (options.signal?.aborted === true) {
+        break;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`process output read exceeded ${timeoutMs}ms`);
+      }
+      const chunk = await withDeadline(
+        Promise.race([reader.read(), cancellation.promise]),
+        remaining,
+        'process output read',
+      );
+      if (chunk === cancelled || chunk.done) {
+        break;
+      }
+      const text = decoder.decode(chunk.value, { stream: true });
+      output += text;
+      options.onText?.(text);
+    }
+  } catch (error) {
+    failure =
+      error instanceof Error
+        ? error
+        : new Error('process output read failed', { cause: error });
+  } finally {
+    options.signal?.removeEventListener('abort', cancel);
+    try {
+      await withDeadline(
+        reader.cancel(),
+        Math.max(1, deadline - Date.now()),
+        'process output cancel',
+      );
+    } catch (error) {
+      problems.push(error);
+    }
+    try {
+      reader.releaseLock();
+    } catch (error) {
+      problems.push(error);
+    }
+  }
+  if (problems.length > 0) {
+    throw new AggregateError(
+      failure === undefined ? problems : [failure, ...problems],
+      'process output cleanup failed',
+      { cause: problems[0] },
+    );
+  }
+  if (failure !== undefined) {
+    throw failure;
+  }
+  return output;
 }
 
 /** `start()` either settles or it does not; a hang is the failure under test. */

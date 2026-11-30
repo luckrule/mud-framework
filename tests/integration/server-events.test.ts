@@ -73,6 +73,7 @@ describe('Server events over a real WebSocket and IPC', () => {
   test('sends the response first and the event right behind it', async () => {
     const database = tempDatabase({ prefix: 'mud-events-' });
     const portal = portalFor(database.path);
+    let failure: unknown;
     try {
       await portal.layer.start();
       const socket = await openClient(urlOf(portal), {
@@ -114,15 +115,18 @@ describe('Server events over a real WebSocket and IPC', () => {
       } finally {
         socket.close();
       }
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 
   test('delivers an event to the connection that holds the Session', async () => {
     const database = tempDatabase({ prefix: 'mud-events-' });
     const portal = portalFor(database.path);
+    let failure: unknown;
     try {
       await portal.layer.start();
       const url = urlOf(portal);
@@ -171,15 +175,18 @@ describe('Server events over a real WebSocket and IPC', () => {
         alice.close();
         bob.close();
       }
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 
   test('a failed request emits no event and the connection keeps working', async () => {
     const database = tempDatabase({ prefix: 'mud-events-' });
     const portal = portalFor(database.path);
+    let failure: unknown;
     try {
       await portal.layer.start();
       const socket = await openClient(urlOf(portal), {
@@ -237,15 +244,18 @@ describe('Server events over a real WebSocket and IPC', () => {
       } finally {
         socket.close();
       }
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 
   test('drops an event with no target Session and keeps serving', async () => {
     const database = tempDatabase({ prefix: 'mud-events-' });
     const portal = portalFor(database.path);
+    let failure: unknown;
     try {
       await portal.layer.start();
       const socket = await openClient(urlOf(portal), {
@@ -290,9 +300,11 @@ describe('Server events over a real WebSocket and IPC', () => {
       } finally {
         socket.close();
       }
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 });

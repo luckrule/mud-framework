@@ -1,10 +1,23 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { sleep } from 'mud-framework-test-support';
+import { rejectionOf, sleep, withDeadline } from 'mud-framework-test-support';
+
+import { cleanUp } from '../../examples/game-slice/hot-switch/lifecycle.ts';
+import type {
+  PortalProcessHandle,
+  RunningPortal,
+} from '../../examples/game-slice/hot-switch/portal.ts';
+import { killPids, readProcessOutput } from './support/two-process-harness.ts';
 
 /**
  * The drill's lifecycle edges: a signal in the startup window (before the
@@ -70,21 +83,21 @@ function taggedProcesses(tag: string): ProcessEntry[] {
   return found;
 }
 
-function tempDirs(): Set<string> {
+function tempDirs(directory = tmpdir()): Set<string> {
   return new Set(
-    readdirSync(tmpdir()).filter((name) => name.startsWith(TEMP_PREFIX)),
+    readdirSync(directory).filter((name) => name.startsWith(TEMP_PREFIX)),
   );
 }
 
 function listeningPorts(output: string): number[] {
   const ports = new Set<number>();
   for (const match of output.matchAll(
-    /portal: listening on ws:\/\/127\.0\.0\.1:(\d+)\//g,
+    /^portal: ws:\/\/127\.0\.0\.1:(\d+)\/$/gm,
   )) {
     ports.add(Number(match[1]));
   }
   for (const match of output.matchAll(
-    /portal: control on http:\/\/127\.0\.0\.1:(\d+)\/switch/g,
+    /^portal: control http:\/\/127\.0\.0\.1:(\d+)\/switch$/gm,
   )) {
     ports.add(Number(match[1]));
   }
@@ -104,38 +117,6 @@ function portOpen(port: number): Promise<boolean> {
   });
 }
 
-async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let output = '';
-  for (;;) {
-    const chunk = await reader.read();
-    if (chunk.done) {
-      return output;
-    }
-    output += decoder.decode(chunk.value, { stream: true });
-  }
-}
-
-async function waitForExit(
-  child: Bun.Subprocess,
-  timeoutMs: number,
-): Promise<number | null | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<undefined>((resolve) => {
-    timer = setTimeout(() => {
-      resolve(undefined);
-    }, timeoutMs);
-  });
-  try {
-    return await Promise.race([child.exited, timeout]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
-  }
-}
-
 async function waitFor(
   predicate: () => boolean,
   timeoutMs: number,
@@ -153,12 +134,75 @@ async function waitFor(
   }
 }
 
+async function finishChild(
+  child: Bun.Subprocess,
+  output: AbortController,
+  pumps: Promise<PromiseSettledResult<string>[]>,
+  options: { tag?: string; directory: string; failure?: unknown },
+): Promise<void> {
+  const deadline = Date.now() + SETTLE_TIMEOUT_MS;
+  const problems: unknown[] = [];
+  try {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+    }
+    await withDeadline(
+      child.exited,
+      Math.max(1, deadline - Date.now()),
+      'lifecycle child exit',
+    );
+    if (options.tag !== undefined) {
+      const { tag } = options;
+      killPids(taggedProcesses(tag).map(({ pid }) => pid));
+      await waitFor(
+        () => taggedProcesses(tag).length === 0,
+        Math.max(1, deadline - Date.now()),
+        'lifecycle Server exits',
+      );
+    }
+  } catch (error) {
+    problems.push(error);
+  } finally {
+    output.abort();
+    try {
+      const results = await withDeadline(
+        pumps,
+        Math.max(1, deadline - Date.now()),
+        'lifecycle output pumps',
+      );
+      for (const result of results) {
+        if (result.status === 'rejected' && result.reason !== options.failure) {
+          problems.push(result.reason);
+        }
+      }
+    } catch (error) {
+      problems.push(error);
+    }
+  }
+  if (problems.length === 0) {
+    try {
+      rmSync(options.directory, { recursive: true, force: true });
+    } catch (error) {
+      problems.push(error);
+    }
+  }
+  if (problems.length > 0) {
+    throw new AggregateError(
+      options.failure === undefined ? problems : [options.failure, ...problems],
+      `lifecycle cleanup failed; preserved ${options.directory}`,
+    );
+  }
+}
+
 async function expectNoLifecycleLeftovers(
   output: string,
   dirsBefore: ReadonlySet<string>,
   tag: string,
+  directory = tmpdir(),
 ): Promise<void> {
-  const leaked = [...tempDirs()].filter((name) => !dirsBefore.has(name));
+  const leaked = [...tempDirs(directory)].filter(
+    (name) => !dirsBefore.has(name),
+  );
   expect(leaked).toEqual([]);
   for (const port of listeningPorts(output)) {
     expect(await portOpen(port)).toBe(false);
@@ -167,44 +211,542 @@ async function expectNoLifecycleLeftovers(
 }
 
 describe('hot-switch drill lifecycle', () => {
+  test('output pump bounds and cancels a read with no next chunk', async () => {
+    let cancelled = false;
+    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const stream = new ReadableStream<Uint8Array>({
+      start: (value) => {
+        controller = value;
+      },
+      cancel: () => {
+        cancelled = true;
+      },
+    });
+    const reading = readProcessOutput(stream, 30);
+    try {
+      const error = await rejectionOf(
+        withDeadline(reading, 300, 'outer watchdog'),
+      );
+      expect(error.message).toContain('process output read');
+      expect(cancelled).toBe(true);
+      expect(stream.locked).toBe(false);
+    } finally {
+      if (!cancelled) {
+        controller?.close();
+      }
+      await reading.catch(() => undefined);
+    }
+  });
+
+  test('output pump does not renew an exhausted budget for an immediately readable chunk', async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        controller.enqueue(new TextEncoder().encode('first'));
+        controller.enqueue(new TextEncoder().encode('second'));
+        controller.close();
+      },
+    });
+    const failure = await rejectionOf(
+      readProcessOutput(stream, 20, {
+        onText: () => {
+          Bun.sleepSync(30);
+        },
+      }),
+    );
+    expect(failure.message).toContain('process output read');
+    expect(stream.locked).toBe(false);
+  });
+
+  test('output pump cancels a pending read on abort before its read deadline', async () => {
+    const output = new AbortController();
+    let cancelled = false;
+    let source: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        source = controller;
+      },
+      cancel: () => {
+        cancelled = true;
+      },
+    });
+    const reading = readProcessOutput(stream, 1000, { signal: output.signal });
+    try {
+      output.abort();
+      expect(await withDeadline(reading, 100, 'abort pump join')).toBe('');
+      expect(cancelled).toBe(true);
+      expect(stream.locked).toBe(false);
+    } finally {
+      if (!cancelled) {
+        source?.close();
+      }
+      await withDeadline(
+        reading.catch(() => undefined),
+        1000,
+        'abort pump settled',
+      );
+    }
+  });
+
+  test('output pump bounds cancel itself without losing the read failure', async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      cancel: () => new Promise<void>(() => undefined),
+    });
+    const error = await rejectionOf(
+      withDeadline(readProcessOutput(stream, 30), 300, 'cancel watchdog'),
+    );
+    expect(error).toBeInstanceOf(AggregateError);
+    if (!(error instanceof AggregateError)) {
+      throw error;
+    }
+    expect(
+      error.errors.some(
+        (problem: unknown) =>
+          problem instanceof Error &&
+          problem.message.includes('process output read'),
+      ),
+    ).toBe(true);
+    expect(
+      error.errors.some(
+        (problem: unknown) =>
+          problem instanceof Error &&
+          problem.message.includes('process output cancel'),
+      ),
+    ).toBe(true);
+    expect(stream.locked).toBe(false);
+  });
+
+  test('parses the addresses currently published by the drill', () => {
+    expect(
+      listeningPorts(
+        'portal: ws://127.0.0.1:43210/\nportal: control http://127.0.0.1:43211/switch\n',
+      ),
+    ).toEqual([43210, 43211]);
+  });
+
+  test.each(['unconfirmed', 'survivor', 'throw'] as const)(
+    'cleanup preserves data when stop reports %s',
+    async (outcome) => {
+      const dataDirectory = mkdtempSync(join(tmpdir(), 'drill-cleanup-'));
+      let stops = 0;
+      const portal: RunningPortal = {
+        url: 'ws://127.0.0.1:1/',
+        controlUrl: 'http://127.0.0.1:1/switch',
+        initialPid: process.pid,
+        notePid: () => undefined,
+        killNow: () => undefined,
+        stop: () => {
+          stops += 1;
+          if (outcome === 'throw') {
+            return Promise.reject(new Error('stop failed'));
+          }
+          return Promise.resolve({
+            exitCode: outcome === 'unconfirmed' ? undefined : 0,
+            forced: false,
+            pids: [process.pid],
+            survivors: outcome === 'survivor' ? [process.pid] : [],
+          });
+        },
+      };
+      try {
+        const problems = await cleanUp({
+          run: undefined,
+          portal,
+          dataDirectory,
+        });
+        expect(stops).toBe(1);
+        expect(existsSync(dataDirectory)).toBe(true);
+        expect(problems.join('\n')).toContain(`preserved ${dataDirectory}`);
+      } finally {
+        rmSync(dataDirectory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test('cleanup preserves data before readiness if the spawned exit is unconfirmed', async () => {
+    const dataDirectory = mkdtempSync(join(tmpdir(), 'drill-unready-'));
+    const child = Bun.spawn({
+      cmd: [process.execPath, '-e', 'setInterval(() => {}, 1000)'],
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'inherit',
+    });
+    const spawned: PortalProcessHandle = {
+      child,
+      logPids: new Set(),
+      ready: Promise.resolve({ url: '', controlUrl: '' }),
+      pump: Promise.resolve(),
+      killNow: () => child.kill('SIGKILL'),
+      waitExited: () => Promise.resolve(false),
+    };
+    try {
+      const problems = await cleanUp({
+        run: undefined,
+        portal: undefined,
+        process: spawned,
+        dataDirectory,
+      });
+      expect(existsSync(dataDirectory)).toBe(true);
+      expect(problems.join('\n')).toContain(`preserved ${dataDirectory}`);
+    } finally {
+      if (child.exitCode === null) {
+        child.kill('SIGKILL');
+      }
+      await withDeadline(child.exited, 1000, 'unready fixture exit');
+      rmSync(dataDirectory, { recursive: true, force: true });
+    }
+  });
+
+  test.each(['unconfirmed', 'survivor', 'throw'] as const)(
+    'abort preserves data when exit is %s',
+    async (outcome) => {
+      const dataDirectory = mkdtempSync(join(tmpdir(), 'drill-abort-'));
+      const code = `
+        const { abortNow } = await import(process.argv[1]);
+        const outcome = process.argv[3];
+        await abortNow({
+          dataDirectory: process.argv[2],
+          portal: () => undefined,
+          process: () => ({
+            logPids: new Set(outcome === 'survivor' ? [process.pid] : []),
+            killNow: () => {},
+            waitExited: () => outcome === 'throw'
+              ? Promise.reject(new Error('exit observation failed'))
+              : Promise.resolve(outcome === 'survivor'),
+          }),
+        }, 'test abort', 7);
+      `;
+      const deadline = Date.now() + 10_000;
+      const output = new AbortController();
+      let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
+      let failure: unknown;
+      const child = Bun.spawn({
+        cmd: [
+          process.execPath,
+          '-e',
+          code,
+          join(WORKSPACE, 'examples/game-slice/hot-switch/lifecycle.ts'),
+          dataDirectory,
+          outcome,
+        ],
+        stdout: 'ignore',
+        stderr: 'pipe',
+      });
+      try {
+        const stderr = readProcessOutput(child.stderr, deadline - Date.now(), {
+          signal: output.signal,
+        });
+        pumps = Promise.allSettled([stderr]);
+        expect(
+          await withDeadline(
+            child.exited,
+            Math.max(1, deadline - Date.now()),
+            'abort exit',
+          ),
+        ).toBe(7);
+        expect(existsSync(dataDirectory)).toBe(true);
+        expect(
+          await withDeadline(
+            stderr,
+            Math.max(1, deadline - Date.now()),
+            'abort stderr',
+          ),
+        ).toContain(`preserved ${dataDirectory}`);
+      } catch (error) {
+        failure = error;
+        throw error;
+      } finally {
+        await finishChild(child, output, pumps, {
+          directory: dataDirectory,
+          failure,
+        });
+      }
+    },
+    15_000,
+  );
+
+  test('a directory creation failure releases the watchdog and reports the original error', async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'drill-mkdir-fail-'));
+    const output = new AbortController();
+    let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
+    let failure: unknown;
+    const code = `
+      const fs = await import('node:fs');
+      const { mock } = await import('bun:test');
+      mock.module('node:fs', () => ({
+        ...fs,
+        mkdtempSync: () => { throw new Error('injected mkdir failure'); },
+      }));
+      await import(process.argv[1]);
+    `;
+    const child = Bun.spawn({
+      cmd: [process.execPath, '-e', code, DRILL],
+      stdout: 'ignore',
+      stderr: 'pipe',
+      env: { ...process.env, TMPDIR: sandbox },
+    });
+    try {
+      const reported = Promise.withResolvers<void>();
+      let diagnostic = '';
+      const stderr = readProcessOutput(child.stderr, 1000, {
+        signal: output.signal,
+        onText: (text) => {
+          diagnostic += text;
+          if (diagnostic.includes('injected mkdir failure')) {
+            reported.resolve();
+          }
+        },
+      });
+      pumps = Promise.allSettled([stderr]);
+      await withDeadline(
+        reported.promise,
+        500,
+        'injected mkdir failure report',
+      );
+      expect(await withDeadline(child.exited, 500, 'mkdir failure exit')).toBe(
+        1,
+      );
+      expect(await withDeadline(stderr, 500, 'mkdir failure stderr')).toContain(
+        'injected mkdir failure',
+      );
+      expect(readdirSync(sandbox)).toEqual([]);
+    } catch (error) {
+      failure = error;
+      throw error;
+    } finally {
+      await finishChild(child, output, pumps, { directory: sandbox, failure });
+    }
+  });
+
+  test('SIGINT immediately after directory creation cannot leave that directory behind', async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'drill-signal-'));
+    const tag = `mkdir-sigint-${process.pid}-${Date.now()}`;
+    const code = `
+      const fs = await import('node:fs');
+      const original = fs.mkdtempSync;
+      const { mock } = await import('bun:test');
+      mock.module('node:fs', () => ({
+        ...fs,
+        mkdtempSync: (...args) => {
+          const directory = original(...args);
+          console.error('injected mkdir signal');
+          process.kill(process.pid, 'SIGINT');
+          return directory;
+        },
+      }));
+      await import(process.argv[1]);
+    `;
+    const deadline = Date.now() + EXIT_TIMEOUT_MS + SETTLE_TIMEOUT_MS;
+    const output = new AbortController();
+    let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
+    let failure: unknown;
+    const child = Bun.spawn({
+      cmd: [process.execPath, '-e', code, DRILL],
+      stdin: 'ignore',
+      stdout: 'ignore',
+      stderr: 'pipe',
+      env: { ...process.env, TMPDIR: sandbox, [TAG_NAME]: tag },
+    });
+    try {
+      const stderr = readProcessOutput(child.stderr, deadline - Date.now(), {
+        signal: output.signal,
+      });
+      pumps = Promise.allSettled([stderr]);
+      const exitCode = await withDeadline(
+        child.exited,
+        Math.max(1, deadline - Date.now()),
+        'mkdir SIGINT exit',
+      );
+      expect(
+        await withDeadline(
+          stderr,
+          Math.max(1, deadline - Date.now()),
+          'mkdir SIGINT stderr',
+        ),
+      ).toContain('injected mkdir signal');
+      expect(exitCode).toBe(130);
+      await waitFor(
+        () => taggedProcesses(tag).length === 0,
+        Math.max(1, deadline - Date.now()),
+        'mkdir SIGINT children',
+      );
+      expect(readdirSync(sandbox)).toEqual([]);
+    } catch (error) {
+      failure = error;
+      throw error;
+    } finally {
+      await finishChild(child, output, pumps, {
+        tag,
+        directory: sandbox,
+        failure,
+      });
+    }
+  }, 45_000);
+
   test('SIGINT in the startup window leaves no Portal, Server, port or temp dir', async () => {
     for (const delayMs of [25, 40, 55, 70]) {
       const tag = `sigint-${delayMs}-${process.pid}-${Date.now()}`;
-      const dirsBefore = tempDirs();
+      const sandbox = mkdtempSync(join(tmpdir(), 'drill-startup-'));
+      const dirsBefore = tempDirs(sandbox);
+      const deadline = Date.now() + EXIT_TIMEOUT_MS + SETTLE_TIMEOUT_MS;
+      const output = new AbortController();
+      let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
+      let failure: unknown;
       const child = Bun.spawn({
         cmd: [process.execPath, 'run', DRILL],
         stdin: 'ignore',
         stdout: 'pipe',
         stderr: 'pipe',
-        env: { ...process.env, [TAG_NAME]: tag },
+        env: { ...process.env, TMPDIR: sandbox, [TAG_NAME]: tag },
       });
-      const stdoutPump = readAll(child.stdout);
-      const stderrPump = readAll(child.stderr);
-      await sleep(delayMs);
-      child.kill('SIGINT');
-      const code = await waitForExit(child, EXIT_TIMEOUT_MS);
-      const stdout = await stdoutPump;
-      const stderr = await stderrPump;
-      expect(code).toBe(130);
-      // The handler owns the exit when the script has started; a signal that
-      // beat module loading has nothing to leak, which the checks below cover.
-      if (stderr.includes('aborting the drill')) {
-        expect(stderr).toContain('interrupted by SIGINT');
+      try {
+        const stdoutPump = readProcessOutput(
+          child.stdout,
+          deadline - Date.now(),
+          { signal: output.signal },
+        );
+        const stderrPump = readProcessOutput(
+          child.stderr,
+          deadline - Date.now(),
+          { signal: output.signal },
+        );
+        pumps = Promise.allSettled([stdoutPump, stderrPump]);
+        await sleep(delayMs);
+        child.kill('SIGINT');
+        const code = await withDeadline(
+          child.exited,
+          Math.max(1, deadline - Date.now()),
+          'startup SIGINT exit',
+        );
+        const stdout = await withDeadline(
+          stdoutPump,
+          Math.max(1, deadline - Date.now()),
+          'startup stdout',
+        );
+        const stderr = await withDeadline(
+          stderrPump,
+          Math.max(1, deadline - Date.now()),
+          'startup stderr',
+        );
+        expect(code).toBe(130);
+        if (stderr.includes('aborting the drill')) {
+          expect(stderr).toContain('interrupted by SIGINT');
+        }
+        await waitFor(
+          () => taggedProcesses(tag).length === 0,
+          Math.max(1, deadline - Date.now()),
+          `tagged processes after SIGINT at ${delayMs}ms`,
+        );
+        await expectNoLifecycleLeftovers(stdout, dirsBefore, tag, sandbox);
+      } catch (error) {
+        failure = error;
+        throw error;
+      } finally {
+        await finishChild(child, output, pumps, {
+          tag,
+          directory: sandbox,
+          failure,
+        });
       }
-      // A Server that was already spawned notices the dead parent in ~500ms.
-      await waitFor(
-        () => taggedProcesses(tag).length === 0,
-        SETTLE_TIMEOUT_MS,
-        `tagged processes after SIGINT at ${delayMs}ms`,
-      );
-      await expectNoLifecycleLeftovers(stdout, dirsBefore, tag);
     }
   }, 90_000);
+
+  test('SIGINT after published addresses releases a nonempty set of ports', async () => {
+    const tag = `ready-sigint-${process.pid}-${Date.now()}`;
+    const sandbox = mkdtempSync(join(tmpdir(), 'drill-ready-'));
+    const dirsBefore = tempDirs(sandbox);
+    const deadline = Date.now() + EXIT_TIMEOUT_MS + SETTLE_TIMEOUT_MS;
+    const output = new AbortController();
+    const ready = Promise.withResolvers<void>();
+    let stdout = '';
+    let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
+    let failure: unknown;
+    const child = Bun.spawn({
+      cmd: [process.execPath, 'run', DRILL],
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: { ...process.env, TMPDIR: sandbox, [TAG_NAME]: tag },
+    });
+    try {
+      const stdoutPump = readProcessOutput(
+        child.stdout,
+        deadline - Date.now(),
+        {
+          signal: output.signal,
+          onText: (text) => {
+            stdout += text;
+            if (listeningPorts(stdout).length === 2) {
+              ready.resolve();
+            }
+          },
+        },
+      );
+      const stderrPump = readProcessOutput(
+        child.stderr,
+        deadline - Date.now(),
+        { signal: output.signal },
+      );
+      pumps = Promise.allSettled([stdoutPump, stderrPump]);
+      void stdoutPump.then(
+        () => ready.reject(new Error('drill EOF before published addresses')),
+        (error: unknown) => ready.reject(error),
+      );
+      await withDeadline(
+        ready.promise,
+        Math.max(1, deadline - Date.now()),
+        'drill published addresses',
+      );
+      const ports = listeningPorts(stdout);
+      expect(ports).toHaveLength(2);
+      for (const port of ports) {
+        expect(await portOpen(port)).toBe(true);
+      }
+      child.kill('SIGINT');
+      expect(
+        await withDeadline(
+          child.exited,
+          Math.max(1, deadline - Date.now()),
+          'ready SIGINT exit',
+        ),
+      ).toBe(130);
+      await withDeadline(
+        stdoutPump,
+        Math.max(1, deadline - Date.now()),
+        'ready stdout',
+      );
+      expect(
+        await withDeadline(
+          stderrPump,
+          Math.max(1, deadline - Date.now()),
+          'ready stderr',
+        ),
+      ).toContain('interrupted by SIGINT');
+      await waitFor(
+        () => taggedProcesses(tag).length === 0,
+        Math.max(1, deadline - Date.now()),
+        'ready SIGINT children',
+      );
+      await expectNoLifecycleLeftovers(stdout, dirsBefore, tag, sandbox);
+    } catch (error) {
+      failure = error;
+      throw error;
+    } finally {
+      await finishChild(child, output, pumps, {
+        tag,
+        directory: sandbox,
+        failure,
+      });
+    }
+  }, 60_000);
 
   test('closing the Portal stdout stops it and its Server', async () => {
     const tag = `epipe-${process.pid}-${Date.now()}`;
     const dataDirectory = mkdtempSync(join(tmpdir(), TEMP_PREFIX));
     const dirsBefore = tempDirs();
+    const deadline = Date.now() + EXIT_TIMEOUT_MS + SETTLE_TIMEOUT_MS;
+    const output = new AbortController();
+    let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
+    let failure: unknown;
     const child = Bun.spawn({
       cmd: [process.execPath, 'run', PORTAL],
       stdin: 'ignore',
@@ -218,22 +760,46 @@ describe('hot-switch drill lifecycle', () => {
         GAME_SLICE_CONTROL: '1',
       },
     });
-    const stderrPump = readAll(child.stderr);
-    // Drop the read end before the listening line is written.
-    await child.stdout.cancel();
-    const code = await waitForExit(child, EXIT_TIMEOUT_MS);
-    const stderr = await stderrPump;
     try {
+      const stderrPump = readProcessOutput(
+        child.stderr,
+        deadline - Date.now(),
+        { signal: output.signal },
+      );
+      pumps = Promise.allSettled([stderrPump]);
+      // Drop the read end before the listening line is written.
+      await withDeadline(
+        child.stdout.cancel(),
+        Math.max(1, deadline - Date.now()),
+        'Portal stdout cancel',
+      );
+      const code = await withDeadline(
+        child.exited,
+        Math.max(1, deadline - Date.now()),
+        'closed stdout Portal exit',
+      );
+      const stderr = await withDeadline(
+        stderrPump,
+        Math.max(1, deadline - Date.now()),
+        'closed stdout stderr',
+      );
       expect(code).not.toBe(0);
       expect(stderr).toContain('stdout closed');
       await waitFor(
         () => taggedProcesses(tag).length === 0,
-        SETTLE_TIMEOUT_MS,
+        Math.max(1, deadline - Date.now()),
         'tagged processes after a closed stdout',
       );
       await expectNoLifecycleLeftovers('', dirsBefore, tag);
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      rmSync(dataDirectory, { recursive: true, force: true });
+      await finishChild(child, output, pumps, {
+        tag,
+        directory: dataDirectory,
+        failure,
+      });
     }
   }, 60_000);
 });

@@ -19,6 +19,7 @@ describe('two-process extensions', () => {
       databasePath: database.path,
       behavior: 'extension-trial',
     });
+    let failure: unknown;
     try {
       await portal.layer.start();
       const url = urlOf(portal);
@@ -55,9 +56,11 @@ describe('two-process extensions', () => {
 
       // A restart would mean the skip was treated as a crash; it is not.
       expect(portal.spawns()).toBe(1);
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 
@@ -72,6 +75,7 @@ describe('two-process extensions', () => {
       restartBackoffMs: 25,
     });
     const started = portal.layer.start();
+    let failure: unknown;
     try {
       const outcome = await settleWithin(started, 2000);
       // SPEC 6.2 step 2 refuses the process before `ready`, so Portal must
@@ -89,13 +93,15 @@ describe('two-process extensions', () => {
       // inherited terminal, so the file the fixture writes next to the database
       // is the only evidence of why startup was refused. It must name the
       // required extension and the capability the backend could not provide.
-      const failure = await startupFailure(database.path);
-      expect(failure).toContain('required extension "pooled-only"');
-      expect(failure).toContain('concurrency');
+      const diagnostic = await startupFailure(database.path);
+      expect(diagnostic).toContain('required extension "pooled-only"');
+      expect(diagnostic).toContain('concurrency');
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
       started.catch(() => undefined);
-      await stopQuietly(portal);
-      database.remove();
+      await stopQuietly(portal, { failure, remove: () => database.remove() });
     }
   });
 });

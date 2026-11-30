@@ -30,7 +30,6 @@ import {
 const REQUEST_TIMEOUT_MS = 10_000;
 const START_TIMEOUT_MS = 10_000;
 const SWITCH_TIMEOUT_MS = 15_000;
-const STOP_TIMEOUT_MS = 20_000;
 const TEST_TIMEOUT_MS = 45_000;
 function portalFor(databasePath: string, maxPending?: number) {
   return createPortal({
@@ -123,6 +122,7 @@ describe('version switch with real processes', () => {
       const database = tempDatabase({ prefix: 'mud-version-switch-' });
       const portal = portalFor(database.path, 1);
       let socket: WebSocket | undefined;
+      let failure: unknown;
       try {
         await portal.layer.start();
         socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
@@ -259,10 +259,12 @@ describe('version switch with real processes', () => {
         // new one (INV-002), so by the time it resolves the pid must be gone.
         expectGone(oldPid);
         expect(isProcessAlive(newPid)).toBe(true);
+      } catch (error) {
+        failure = error;
+        throw error;
       } finally {
         socket?.close();
-        await stopQuietly(portal, { stopTimeoutMs: STOP_TIMEOUT_MS });
-        database.remove();
+        await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
     TEST_TIMEOUT_MS,
@@ -274,6 +276,7 @@ describe('version switch with real processes', () => {
       const database = tempDatabase({ prefix: 'mud-version-switch-' });
       const portal = portalFor(database.path);
       let socket: WebSocket | undefined;
+      let failure: unknown;
       try {
         await portal.layer.start();
         socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
@@ -337,10 +340,12 @@ describe('version switch with real processes', () => {
             'server switch failed; the previous server keeps serving',
           ).phase,
         ).toBe('preparing');
+      } catch (error) {
+        failure = error;
+        throw error;
       } finally {
         socket?.close();
-        await stopQuietly(portal, { stopTimeoutMs: STOP_TIMEOUT_MS });
-        database.remove();
+        await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
     TEST_TIMEOUT_MS,

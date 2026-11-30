@@ -1,9 +1,22 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { isProcessAlive, sleep } from 'mud-framework-test-support';
+import {
+  isProcessAlive,
+  rejectionOf,
+  sleep,
+  withDeadline,
+} from 'mud-framework-test-support';
+
+import {
+  FORCE_EXIT_TIMEOUT_MS,
+  PORTAL_STOP_BUDGET_MS,
+  SERVER_EXIT_TIMEOUT_MS,
+} from '../../examples/game-slice/hot-switch/config.ts';
+import { parsePortalLine } from '../../examples/game-slice/src/portal-log.ts';
+import { killPids, readProcessOutput } from './support/two-process-harness.ts';
 
 /**
  * The Portal's loopback control endpoint: off unless asked for, and its
@@ -12,13 +25,13 @@ import { isProcessAlive, sleep } from 'mud-framework-test-support';
 const WORKSPACE = join(import.meta.dir, '..', '..');
 const PORTAL = join(WORKSPACE, 'examples', 'game-slice', 'src', 'portal.ts');
 const READY_TIMEOUT_MS = 20_000;
-const EXIT_TIMEOUT_MS = 20_000;
 const POLL_INTERVAL_MS = 25;
 
 interface PortalRun {
+  readonly listeningUrl: string;
   readonly controlUrl: string | undefined;
   readonly pids: readonly number[];
-  stop(): Promise<void>;
+  stop(failure?: unknown, remove?: () => void): Promise<void>;
 }
 
 async function waitForExit(
@@ -40,109 +53,198 @@ async function waitForExit(
   }
 }
 
-function pidOf(line: string): number | undefined {
-  try {
-    const parsed: unknown = JSON.parse(line);
-    if (
-      typeof parsed === 'object' &&
-      parsed !== null &&
-      'msg' in parsed &&
-      (parsed.msg === 'server ready' ||
-        parsed.msg === 'replacement server ready') &&
-      'pid' in parsed &&
-      typeof parsed.pid === 'number'
-    ) {
-      return parsed.pid;
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
 async function startPortal(
   dataDirectory: string,
   control: boolean,
+  options: { command?: string[]; readyTimeoutMs?: number } = {},
 ): Promise<PortalRun> {
-  const child = Bun.spawn({
-    cmd: [process.execPath, 'run', PORTAL],
-    stdin: 'ignore',
-    stdout: 'pipe',
-    stderr: 'inherit',
-    env: {
-      ...process.env,
-      PORTAL_PORT: '0',
-      GAME_SLICE_DATA_DIR: dataDirectory,
-      ...(control ? { GAME_SLICE_CONTROL: '1' } : { GAME_SLICE_CONTROL: '' }),
-    },
-  });
-  const reader = child.stdout.getReader();
-  const decoder = new TextDecoder();
   const pids: number[] = [];
-  let pending = '';
-  let controlUrl: string | undefined;
-  let listening = false;
-  const readyDeadline = Date.now() + READY_TIMEOUT_MS;
-  while (Date.now() < readyDeadline) {
-    const chunk = await reader.read();
-    if (chunk.done) {
-      break;
-    }
-    pending += decoder.decode(chunk.value, { stream: true });
-    const parts = pending.split('\n');
-    pending = parts.pop() ?? '';
-    for (const part of parts) {
-      const pid = pidOf(part);
-      if (pid !== undefined) {
-        pids.push(pid);
-      }
-      if (part.startsWith('portal: listening on ')) {
-        listening = true;
-      }
-      const match = /^portal: control on (http:\/\/\S+)$/.exec(part);
-      if (match !== null) {
-        controlUrl = match[1];
-      }
-    }
-    if (listening && (controlUrl !== undefined || !control)) {
-      break;
-    }
-  }
-  // Keep draining so the child never blocks on a full stdout pipe.
-  void (async () => {
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) {
-        return;
-      }
-    }
-  })().catch(() => undefined);
-
+  const output = new AbortController();
+  const ready = Promise.withResolvers<string>();
+  let child: Bun.Subprocess<'ignore', 'pipe', 'inherit'> | undefined;
+  let exited = false;
+  let pump: Promise<string> | undefined;
   let stopped: Promise<void> | undefined;
-  return {
-    controlUrl,
-    pids,
-    stop: () => {
-      stopped ??= (async () => {
-        child.kill('SIGTERM');
-        const code = await waitForExit(child, EXIT_TIMEOUT_MS);
-        if (code === undefined) {
-          child.kill('SIGKILL');
-          await waitForExit(child, EXIT_TIMEOUT_MS);
+  let handedOff = false;
+  let failure: unknown;
+  const stop = (original?: unknown, remove?: () => void): Promise<void> => {
+    stopped ??= (async () => {
+      const problems: unknown[] = [];
+      const deadline =
+        Date.now() +
+        PORTAL_STOP_BUDGET_MS +
+        FORCE_EXIT_TIMEOUT_MS +
+        SERVER_EXIT_TIMEOUT_MS;
+      if (child !== undefined && !exited) {
+        try {
+          child.kill('SIGTERM');
+          if ((await waitForExit(child, PORTAL_STOP_BUDGET_MS)) === undefined) {
+            child.kill('SIGKILL');
+            if (
+              (await waitForExit(
+                child,
+                Math.max(
+                  1,
+                  Math.min(FORCE_EXIT_TIMEOUT_MS, deadline - Date.now()),
+                ),
+              )) === undefined
+            ) {
+              problems.push(new Error('Portal exit unconfirmed'));
+            }
+          }
+        } catch (error) {
+          problems.push(error);
         }
-        const exitDeadline = Date.now() + EXIT_TIMEOUT_MS;
+      }
+      try {
+        killPids(pids.filter(isProcessAlive));
+        const exitDeadline = Math.min(
+          deadline,
+          Date.now() + SERVER_EXIT_TIMEOUT_MS,
+        );
         while (pids.some(isProcessAlive) && Date.now() < exitDeadline) {
-          await sleep(POLL_INTERVAL_MS);
+          await sleep(
+            Math.min(POLL_INTERVAL_MS, Math.max(1, exitDeadline - Date.now())),
+          );
         }
-        for (const pid of pids) {
-          if (isProcessAlive(pid)) {
-            process.kill(pid, 'SIGKILL');
+        if (pids.some(isProcessAlive)) {
+          problems.push(
+            new Error(
+              `Server exits unconfirmed: ${pids.filter(isProcessAlive).join(', ')}`,
+            ),
+          );
+        }
+      } catch (error) {
+        problems.push(error);
+      } finally {
+        output.abort();
+        try {
+          await withDeadline(
+            pump ?? Promise.resolve(''),
+            Math.max(1, deadline - Date.now()),
+            'Portal output pump',
+          );
+        } catch (error) {
+          problems.push(error);
+        }
+      }
+      if (problems.length === 0) {
+        try {
+          remove?.();
+        } catch (error) {
+          problems.push(error);
+        }
+      }
+      if (problems.length > 0) {
+        throw new AggregateError(
+          original === undefined ? problems : [original, ...problems],
+          `Portal cleanup failed; preserved ${dataDirectory}`,
+        );
+      }
+    })();
+    return stopped;
+  };
+  try {
+    child = Bun.spawn({
+      cmd: options.command ?? [process.execPath, 'run', PORTAL],
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'inherit',
+      env: {
+        ...process.env,
+        PORTAL_PORT: '0',
+        GAME_SLICE_DATA_DIR: dataDirectory,
+        GAME_SLICE_CONTROL: control ? '1' : '',
+      },
+    });
+    void child.exited.then(() => {
+      exited = true;
+      return undefined;
+    });
+    let pending = '';
+    let listeningUrl: string | undefined;
+    let controlUrl: string | undefined;
+    pump = readProcessOutput(child.stdout, 60_000, {
+      signal: output.signal,
+      onText: (text) => {
+        pending += text;
+        const parts = pending.split('\n');
+        pending = parts.pop() ?? '';
+        for (const part of parts) {
+          const line = parsePortalLine(part);
+          if (line?.kind === 'server-pid') {
+            pids.push(line.pid);
+          } else if (line?.kind === 'listening') {
+            listeningUrl = line.url;
+          } else if (line?.kind === 'control') {
+            controlUrl = line.url;
           }
         }
-      })();
-      return stopped;
-    },
-  };
+        if (
+          listeningUrl !== undefined &&
+          (!control || controlUrl !== undefined)
+        ) {
+          ready.resolve(listeningUrl);
+        }
+      },
+    });
+    void pump.then(
+      () =>
+        ready.reject(
+          new Error(
+            'Portal stdout ended before listening/control addresses were ready',
+          ),
+        ),
+      (error: unknown) => ready.reject(error),
+    );
+    const url = await withDeadline(
+      ready.promise,
+      options.readyTimeoutMs ?? READY_TIMEOUT_MS,
+      'Portal listening/control addresses',
+    );
+    handedOff = true;
+    return { listeningUrl: url, controlUrl, pids, stop };
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    if (!handedOff) {
+      await stop(failure);
+    }
+  }
+}
+
+async function finishFixture(
+  dataDirectory: string,
+  pidPath: string,
+  portal: () => PortalRun | undefined,
+  failure: unknown,
+  starting?: Promise<unknown>,
+): Promise<void> {
+  try {
+    const pid = Number(readFileSync(pidPath, 'utf8'));
+    if (isProcessAlive(pid)) {
+      killPids([pid]);
+    }
+    if (starting !== undefined) {
+      await withDeadline(
+        starting.catch(() => undefined),
+        1000,
+        'fixture startup settled',
+      );
+    }
+    await portal()?.stop();
+    if (isProcessAlive(pid)) {
+      throw new Error('fixture exit unconfirmed');
+    }
+    rmSync(dataDirectory, { recursive: true, force: true });
+  } catch (error) {
+    throw new AggregateError(
+      failure === undefined ? [error] : [failure, error],
+      `fixture cleanup failed; preserved ${dataDirectory}`,
+      { cause: error },
+    );
+  }
 }
 
 function post(url: string, body: string): Promise<Response> {
@@ -154,28 +256,127 @@ function post(url: string, body: string): Promise<Response> {
 }
 
 describe('game-slice control endpoint', () => {
+  test.each([false, true])(
+    'rejects EOF before listening while the child is alive (control=%s)',
+    async (control) => {
+      const dataDirectory = mkdtempSync(join(tmpdir(), 'control-eof-'));
+      const pidPath = join(dataDirectory, 'pid');
+      let portal: PortalRun | undefined;
+      let testFailure: unknown;
+      try {
+        let failure: unknown;
+        try {
+          portal = await startPortal(dataDirectory, control, {
+            command: [
+              process.execPath,
+              '-e',
+              `
+            const fs = require('node:fs');
+            fs.writeFileSync(process.argv[1], String(process.pid));
+            fs.closeSync(1);
+            setInterval(() => {}, 1000);
+          `,
+              pidPath,
+            ],
+            readyTimeoutMs: 1000,
+          });
+        } catch (error) {
+          failure = error;
+        }
+        expect(failure).toBeInstanceOf(Error);
+        expect(failure instanceof Error ? failure.message : '').toContain(
+          'before listening',
+        );
+        expect(isProcessAlive(Number(readFileSync(pidPath, 'utf8')))).toBe(
+          false,
+        );
+      } catch (error) {
+        testFailure = error;
+        throw error;
+      } finally {
+        await finishFixture(dataDirectory, pidPath, () => portal, testFailure);
+      }
+    },
+  );
+
+  test('bounds a listening read when the child prints no next chunk', async () => {
+    const dataDirectory = mkdtempSync(join(tmpdir(), 'control-silent-'));
+    const pidPath = join(dataDirectory, 'pid');
+    let portal: PortalRun | undefined;
+    let testFailure: unknown;
+    const starting = startPortal(dataDirectory, false, {
+      command: [
+        process.execPath,
+        '-e',
+        `
+        require('node:fs').writeFileSync(process.argv[1], String(process.pid));
+        setInterval(() => {}, 1000);
+      `,
+        pidPath,
+      ],
+      readyTimeoutMs: 100,
+    }).then((value) => {
+      portal = value;
+      return value;
+    });
+    try {
+      const failure = await rejectionOf(
+        withDeadline(starting, 500, 'outer watchdog'),
+      );
+      expect(failure.message).toContain('Portal listening');
+      expect(isProcessAlive(Number(readFileSync(pidPath, 'utf8')))).toBe(false);
+    } catch (error) {
+      testFailure = error;
+      throw error;
+    } finally {
+      await finishFixture(
+        dataDirectory,
+        pidPath,
+        () => portal,
+        testFailure,
+        starting,
+      );
+    }
+  });
+
   test('is off by default', async () => {
     const dataDirectory = mkdtempSync(join(tmpdir(), 'game-slice-control-'));
-    const portal = await startPortal(dataDirectory, false);
+    let portal: PortalRun | undefined;
+    let failure: unknown;
     try {
+      portal = await startPortal(dataDirectory, false);
+      expect(portal.listeningUrl).toStartWith('ws://127.0.0.1:');
+      expect(portal.pids.length).toBeGreaterThan(0);
       expect(portal.controlUrl).toBeUndefined();
+    } catch (error) {
+      failure = error;
+      if (portal === undefined) {
+        throw new Error(`Portal startup failed; preserved ${dataDirectory}`, {
+          cause: error,
+        });
+      }
+      throw error;
     } finally {
-      await portal.stop();
-      rmSync(dataDirectory, { recursive: true, force: true });
+      if (portal !== undefined) {
+        await portal.stop(failure, () =>
+          rmSync(dataDirectory, { recursive: true, force: true }),
+        );
+      }
     }
   }, 60_000);
 
   test('refuses unknown paths, methods and bodies, and serialises switches', async () => {
     const dataDirectory = mkdtempSync(join(tmpdir(), 'game-slice-control-'));
-    const portal = await startPortal(dataDirectory, true);
-    const url = portal.controlUrl;
-    expect(url).toBeDefined();
-    if (url === undefined) {
-      await portal.stop();
-      rmSync(dataDirectory, { recursive: true, force: true });
-      return;
-    }
+    let portal: PortalRun | undefined;
+    let failure: unknown;
     try {
+      portal = await startPortal(dataDirectory, true);
+      const url = portal.controlUrl;
+      expect(portal.listeningUrl).toStartWith('ws://127.0.0.1:');
+      expect(url).toBeDefined();
+      if (url === undefined) {
+        throw new Error('expected the control address after readiness');
+      }
       expect(url).toStartWith('http://127.0.0.1:');
       const other = url.replace(/\/switch$/, '/other');
       expect((await fetch(other)).status).toBe(404);
@@ -195,9 +396,20 @@ describe('game-slice control endpoint', () => {
       const winner = statuses.find((response) => response.status === 200);
       const body: unknown = await winner?.json();
       expect(body).toMatchObject({ ok: true });
+    } catch (error) {
+      failure = error;
+      if (portal === undefined) {
+        throw new Error(`Portal startup failed; preserved ${dataDirectory}`, {
+          cause: error,
+        });
+      }
+      throw error;
     } finally {
-      await portal.stop();
-      rmSync(dataDirectory, { recursive: true, force: true });
+      if (portal !== undefined) {
+        await portal.stop(failure, () =>
+          rmSync(dataDirectory, { recursive: true, force: true }),
+        );
+      }
     }
   }, 60_000);
 });
