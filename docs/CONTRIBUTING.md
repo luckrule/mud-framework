@@ -8,13 +8,13 @@ Bun 版本以 `.bun-version` 为准，`package.json` 的 `engines` 给出最低�
 
 ## 本地门禁
 
-门禁以 `sh scripts/ci.sh --skip-install` 为准：`pre-commit` 钩子自动执行它，CI 调用同一脚本，本地通过即与 CI 一致；各步骤的命令定义见 `package.json`。
+门禁以 `sh scripts/ci.sh --skip-install` 为准：`pre-commit` 钩子自动执行它，CI 调用同一脚本；各步骤的命令定义见 `package.json`。
 
 框架核心的测试 MUST NOT 依赖真实数据库或真实网络；真实实现只出现在后端包、传输包与仓库级测试中。
 
 ## Issue 与分诊
 
-提交 issue 前先看 `docs/TRIAGE.md`：`bug`/`enhancement` 是入口标签；Decision 模板预置 `decision` 类型但不带优先级，其余由维护者补齐。开放问题走 Discussions。缺类型或优先级即视为待分诊；被依赖或决策卡住时加 `blocked`；其余状态用 GitHub 原生信号（assignee、PR、closed），见该文件。
+提交 issue 前先看 `docs/TRIAGE.md`。
 
 ## 提交规范
 
@@ -22,4 +22,4 @@ Conventional Commits，格式 `<type>(<scope>): <主题>`，主题用中文。`c
 
 ## PR 流程
 
-PR 描述以 `.github/PULL_REQUEST_TEMPLATE.md` 为准，必须链接 issue（`Closes #123` 或 `Refs #123`）。类型与优先级只放在 issue 上；PR 的 draft/review/merged 状态即进度信号，不再额外同步 issue 标签。CI 运行与本地相同的门禁，未通过不合并。
+PR 描述以 `.github/PULL_REQUEST_TEMPLATE.md` 为准，必须链接 issue（`Closes #123` 或 `Refs #123`）。类型与优先级只放在 issue 上；PR 的 draft/review/merged 状态即进度信号，不再额外同步 issue 标签。CI 未通过不合并。

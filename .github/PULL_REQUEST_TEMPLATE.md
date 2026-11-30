@@ -1,18 +1,13 @@
-<!--
-- What problem does this PR solve?
-- Link the issue it resolves: `Closes #123` for completion or `Refs #123` for partial work.
-- What alternatives did you explore?
-- Which parts need more attention from reviewers?
--->
+## Summary
 
-## Linked issue
+<!-- Summarize the purpose and outcome. Include `Closes #...` or `Refs #...`. -->
 
-Closes #
-Refs #
+## Evidence
 
-## Verification
+<!-- List actual test and gate commands with results, quantitative evidence, and review sources. Note unrun checks and limitations. -->
 
-- [ ] `bash scripts/ci.sh --skip-install`
-- [ ] The linked issue has exactly one type and one priority label.
+## Merge Danger
 
-## Notes for reviewers
+**Door:** <!-- State whether and why this change can be reverted. -->
+
+**Blast Radius:** <!-- Describe dependencies, conflicts, breaking contracts, migrations, and other merge risks. Write `None` if there are none. -->
