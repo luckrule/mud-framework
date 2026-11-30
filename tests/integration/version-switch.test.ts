@@ -12,6 +12,9 @@ import {
 import {
   callOnSocket,
   createPortal,
+  holdHello,
+  observeNextRequest,
+  probeExecutions,
   spawnFor,
   stopQuietly,
   urlOf,
@@ -29,19 +32,13 @@ const START_TIMEOUT_MS = 10_000;
 const SWITCH_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 20_000;
 const TEST_TIMEOUT_MS = 45_000;
-/**
- * How long the build-2 replacement withholds `ready` after `activate`. It is the
- * window the in-flight request is sent into, so it has to outlast one round trip
- * on the socket by a wide margin; 300ms is ~10x the observed spawn latency.
- */
-const SWITCH_HOLD_MS = 300;
-
-function portalFor(databasePath: string) {
+function portalFor(databasePath: string, maxPending?: number) {
   return createPortal({
     databasePath,
     behavior: 'echo',
     timeoutMs: REQUEST_TIMEOUT_MS,
     startTimeoutMs: START_TIMEOUT_MS,
+    maxPending,
   });
 }
 
@@ -124,7 +121,7 @@ describe('version switch with real processes', () => {
     'switchTo replaces the Server without dropping a live WebSocket',
     async () => {
       const database = tempDatabase({ prefix: 'mud-version-switch-' });
-      const portal = portalFor(database.path);
+      const portal = portalFor(database.path, 1);
       let socket: WebSocket | undefined;
       try {
         await portal.layer.start();
@@ -143,50 +140,79 @@ describe('version switch with real processes', () => {
         expect(before).toEqual({ id: 'before', ok: true, result: 'before' });
         const oldPid = requirePid(portal.logs.lines, 'server ready');
 
-        let settled = false;
-        const switchStartedAt = performance.now();
+        const replacement = holdHello(spawnFor(database.path));
         const switching = portal.executor.switchTo({
-          // The replacement holds `activate` for a moment before it can report
-          // `ready`, so the request below lands inside the switching window on
-          // every machine instead of racing a fast spawn.
-          spawn: spawnFor(database.path, 'echo', SWITCH_HOLD_MS),
+          spawn: replacement.spawn,
         });
-        // Observed, not awaited: the assertion below proves the switch was still
-        // in flight when the request was accepted. `catch` first so a rejection
-        // before the await further down cannot become an unhandled one.
-        void switching
-          .catch(() => undefined)
-          .finally(() => {
-            settled = true;
-          });
-
-        // Accepted while `status === 'switching'`: it must stay in the
-        // unacknowledged buffer and be delivered to the new generation.
+        void switching.catch(() => undefined);
+        const releaseHello = await withDeadline(
+          replacement.hello,
+          START_TIMEOUT_MS,
+          'replacement hello to be held',
+        );
+        const observed = observeNextRequest(portal.executor, 'during');
         const during = callOnSocket(
           socket,
           {
             id: 'during',
-            method: 'echo',
+            method: 'execution.probe',
             payload: 'during',
           },
           REQUEST_TIMEOUT_MS,
         );
-        expect(settled).toBe(false);
-
-        await withDeadline(switching, SWITCH_TIMEOUT_MS, 'switchTo');
-        // The hold really happened, so the request above was accepted during the
-        // switch rather than after it.
-        expect(performance.now() - switchStartedAt).toBeGreaterThanOrEqual(
-          SWITCH_HOLD_MS,
+        void during.catch(() => undefined);
+        const duringRequest = await withDeadline(
+          observed,
+          REQUEST_TIMEOUT_MS,
+          'during request to reach the executor',
         );
 
-        // An `ok` reply rules out FRAMEWORK_TIMEOUT, which is how a request
-        // lost in the switch would end.
+        // A second real connection must see the slot occupied by `during`.
+        // This is a buffer witness, not a pending Promise or a socket-send time.
+        const witness = await openClient(urlOf(portal), { timeoutMs: 5000 });
+        try {
+          expect(
+            await callOnSocket(
+              witness,
+              { id: 'capacity', method: 'echo' },
+              REQUEST_TIMEOUT_MS,
+            ),
+          ).toMatchObject({
+            id: 'capacity',
+            ok: false,
+            error: { code: 'FRAMEWORK_QUEUE_FULL' },
+          });
+        } finally {
+          witness.close();
+        }
+        expect(
+          lineOf(portal.logs.lines, 'request refused: pending buffer is full'),
+        ).toMatchObject({ clientRequestId: 'capacity', pending: 1, limit: 1 });
+        expect(portal.executor.health()).toEqual({
+          state: 'recovering',
+          ready: false,
+        });
+        expect(isProcessAlive(oldPid)).toBe(true);
+        expect(probeExecutions(database.path)).toEqual([]);
+
+        releaseHello();
+        await withDeadline(switching, SWITCH_TIMEOUT_MS, 'switchTo');
+        const newPid = requirePid(
+          portal.logs.lines,
+          'replacement server ready',
+        );
+        const expectedExecution = {
+          pid: newPid,
+          requestId: duringRequest.requestId,
+          clientRequestId: 'during',
+          payload: 'during',
+        };
         expect(await during).toEqual({
           id: 'during',
           ok: true,
-          result: 'during',
+          result: expectedExecution,
         });
+        expect(probeExecutions(database.path)).toEqual([expectedExecution]);
 
         const after = await callOnSocket(
           socket,
@@ -228,10 +254,6 @@ describe('version switch with real processes', () => {
           portal.logs.lines.filter((line) => line.msg === 'request replayed'),
         ).toEqual([]);
 
-        const newPid = requirePid(
-          portal.logs.lines,
-          'replacement server ready',
-        );
         expect(newPid).not.toBe(oldPid);
         // The switch waits for the old process's exit before it activates the
         // new one (INV-002), so by the time it resolves the pid must be gone.

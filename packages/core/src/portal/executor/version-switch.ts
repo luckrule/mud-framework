@@ -478,6 +478,7 @@ export class VersionSwitch {
     }
     try {
       // Delivery may take effect before send throws or invokes a sync handler.
+      staged.handshakePhase = 'awaiting-ready';
       op.activated = true;
       staged.channel.send({ type: 'activate' });
     } catch (error) {

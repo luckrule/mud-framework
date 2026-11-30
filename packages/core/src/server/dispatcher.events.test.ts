@@ -180,6 +180,62 @@ describe('Dispatcher server events', () => {
     expect(outcome).not.toHaveProperty('events');
   });
 
+  test('rejects non-string event and session targets before buffering', async () => {
+    const backend = new MemoryStorageBackend();
+    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
+    const errors: string[] = [];
+    const sparseIds: unknown[] = [];
+    sparseIds.length = 1;
+    const attempt = (emit: () => void): void => {
+      try {
+        emit();
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : String(error));
+      }
+    };
+
+    dispatcher.register(
+      'invalid',
+      (ctx) => {
+        const loose = ctx as unknown as {
+          emit(event: unknown, payload: unknown): void;
+          emitToSession(
+            sessionId: unknown,
+            event: unknown,
+            payload: unknown,
+          ): void;
+          emitToSessions(
+            sessionIds: unknown,
+            event: unknown,
+            payload: unknown,
+          ): void;
+        };
+
+        attempt(() => loose.emit(42, null));
+        attempt(() => loose.emitToSession(42, 'ping', null));
+        attempt(() => loose.emitToSession('session-1', 42, null));
+        attempt(() => loose.emitToSessions([42], 'ping', null));
+        attempt(() => loose.emitToSessions(sparseIds, 'ping', null));
+        attempt(() => loose.emitToSessions([], 42, null));
+        return Promise.resolve('ok');
+      },
+      { access: 'public' },
+    );
+
+    const outcome = await dispatcher.dispatch('invalid', null);
+
+    expect(errors).toEqual([
+      'emit requires a non-empty event name',
+      'emitToSession requires a non-empty session id',
+      'emit requires a non-empty event name',
+      'emitToSessions requires non-empty session ids',
+      'emitToSessions requires non-empty session ids',
+      'emitToSessions requires a non-empty event name',
+    ]);
+    expect(outcome).not.toHaveProperty('events');
+    expect(backend.stats()).toEqual({ committed: 1, rolledBack: 0 });
+  });
+
   test('a broadcast counts as one buffered event against the cap', async () => {
     const backend = new MemoryStorageBackend();
     const { dispatcher } = quietDispatcher({

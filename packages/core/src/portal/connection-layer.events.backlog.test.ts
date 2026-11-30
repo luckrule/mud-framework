@@ -312,6 +312,63 @@ describe('ConnectionLayer event backlog bounds', () => {
     ).toHaveLength(1);
   });
 
+  test('a late successful bind after the backlog close cannot steal the live holder route', async () => {
+    const h = sessionHarness({
+      maxQueuedEvents: 1,
+      maxQueuedEventBytes: 1_000_000,
+      sessionOf: (method) =>
+        method === 'hang' || method === 'bind' ? 's1' : undefined,
+    });
+    await h.layer.start();
+    h.transport.connect('c1');
+    h.transport.connect('c2');
+    h.transport.deferCloseReport('c1');
+    // This public login started unbound, so c2 can bind while it is pending.
+    const login = h.transport.receive(
+      'c1',
+      '{"id":"old-login","method":"hang"}',
+    );
+    await tick();
+    await h.transport.receive('c2', '{"id":"new-login","method":"bind"}');
+
+    try {
+      h.controlled.emit(connectionEvent('e:0'));
+      h.controlled.emit(connectionEvent('e:1'));
+      await tick();
+      expect(h.transport.closedWith('c1')).toMatchObject({
+        code: EVENT_BACKLOG_CLOSE_CODE,
+      });
+      expect(h.controlled.finished).not.toContain('hang');
+      h.controlled.release();
+      await login;
+      expect(h.controlled.finished).toContain('hang');
+      await h.transport.receive('c2', '{"id":"before-report","method":"work"}');
+      expect(h.controlled.requests.at(-1)?.sessionId).toBe('s1');
+
+      await h.transport.reportClose('c1');
+      await h.transport.receive('c2', '{"id":"after-report","method":"work"}');
+      expect(h.controlled.requests.at(-1)?.sessionId).toBe('s1');
+      h.controlled.emit(sessionEvent('e:live', 'live holder'));
+      await tick();
+      expect(frameLabels(h.transport.sentTo('c2'))).toEqual([
+        'new-login',
+        'before-report',
+        'after-report',
+        'e:live',
+      ]);
+      expect(
+        h.logs().filter((line) => line.code === 'TRANSPORT_SEND_FAILED'),
+      ).toMatchObject([{ clientRequestId: 'old-login' }]);
+      expect(h.logs().filter((line) => line.msg === 'request failed')).toEqual(
+        [],
+      );
+    } finally {
+      h.controlled.release();
+      await login;
+      await h.layer.stop();
+    }
+  });
+
   test('does not start a request that was still queued at the overflow', async () => {
     const h = sessionHarness({
       maxQueuedEvents: 1,

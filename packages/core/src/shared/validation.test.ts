@@ -93,6 +93,59 @@ describe('messageOf', () => {
   test.each(MESSAGE_OF)('%s', (_name, value, expected) => {
     expect(messageOf(value)).toBe(expected);
   });
+
+  test('converts a non-string Error message to a string', () => {
+    const error = Object.defineProperty(new Error('original'), 'message', {
+      value: 42,
+    });
+
+    expect(messageOf(error)).toBe('42');
+  });
+
+  test('uses a fallback when a thrown value rejects string conversion', () => {
+    const error = {
+      [Symbol.toPrimitive]() {
+        throw new Error('coercion failed');
+      },
+    };
+
+    expect(messageOf(error)).toBe('Unknown error');
+  });
+
+  test('uses a fallback when an Error message getter throws', () => {
+    const error = Object.defineProperty(new Error('original'), 'message', {
+      get() {
+        throw new Error('message unavailable');
+      },
+    });
+
+    expect(messageOf(error)).toBe('Unknown error');
+  });
+
+  test('uses a fallback when a non-string Error message rejects coercion', () => {
+    const error = Object.defineProperty(new Error('original'), 'message', {
+      value: {
+        [Symbol.toPrimitive]() {
+          throw new Error('message coercion failed');
+        },
+      },
+    });
+
+    expect(messageOf(error)).toBe('Unknown error');
+  });
+
+  test('uses a fallback when a Proxy rejects instanceof inspection', () => {
+    const error = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw new Error('prototype unavailable');
+        },
+      },
+    );
+
+    expect(messageOf(error)).toBe('Unknown error');
+  });
 });
 
 describe('toError', () => {
@@ -106,6 +159,16 @@ describe('toError', () => {
     expect(wrapped).toBeInstanceOf(Error);
     expect(wrapped.message).toBe(messageOf('plain'));
     expect(wrapped.message).toBe('plain');
+  });
+
+  test('wraps a revoked Proxy without rethrowing its inspection failure', () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+
+    const wrapped = toError(proxy);
+
+    expect(wrapped).toBeInstanceOf(Error);
+    expect(wrapped.message).toBe('Unknown error');
   });
 });
 

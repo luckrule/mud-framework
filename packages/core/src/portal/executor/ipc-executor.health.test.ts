@@ -156,6 +156,67 @@ describe('IpcExecutor health', () => {
     }
   });
 
+  test('reports a timed-out startup as blocked until its process exit is observed', async () => {
+    const h = harness({
+      timeoutMs: 5000,
+      autoPrepare: false,
+      killExits: false,
+      startTimeoutMs: 20,
+    });
+    const start = h.executor.start();
+    const server = serverAt(h, 0);
+
+    await rejectionOf(start);
+
+    expect(server.killCount).toBe(1);
+    expect(h.executor.health()).toEqual({ state: 'blocked', ready: false });
+
+    server.crash();
+    await flushMicrotasks();
+
+    expect(h.executor.health()).toEqual({ state: 'closed', ready: false });
+    expect(h.servers).toHaveLength(1);
+  });
+
+  test('reports a timed-out recovery generation as blocked until its exit is observed', async () => {
+    jest.useFakeTimers();
+    try {
+      const h = harness({
+        timeoutMs: 5000,
+        autoPrepare: false,
+        killExits: false,
+        restartBackoffMs: 1,
+        startTimeoutMs: 20,
+      });
+      const start = h.executor.start();
+      const first = serverAt(h, 0);
+      first.send({ type: 'prepared', pid: 4242 });
+      await flushMicrotasks();
+      first.send(readyMessage());
+      await start;
+
+      first.crash();
+      await flushMicrotasks();
+      jest.advanceTimersByTime(1);
+      await flushMicrotasks();
+      const replacement = serverAt(h, 1);
+
+      jest.advanceTimersByTime(20);
+      await flushMicrotasks();
+
+      expect(replacement.killCount).toBe(1);
+      expect(h.executor.health()).toEqual({ state: 'blocked', ready: false });
+
+      replacement.crash();
+      await flushMicrotasks();
+      expect(h.executor.health()).toEqual({ state: 'closed', ready: false });
+      expect(h.servers).toHaveLength(2);
+      await h.executor.close();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test('reports a terminal failed start as closed', async () => {
     const h = harness({
       timeoutMs: 5000,

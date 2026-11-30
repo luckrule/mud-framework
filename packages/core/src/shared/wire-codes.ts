@@ -1,3 +1,5 @@
+import { messageOf } from './validation.ts';
+
 /*
  * The wire codes (SPEC 7.2). `CODES` is the only place a code string is
  * written: the named exports and `WIRE_CODES` both derive from it, so adding a
@@ -203,19 +205,23 @@ export function describeFailure(error: unknown): {
   code: string;
   message: string;
 } {
-  const message = error instanceof Error ? error.message : String(error);
-  if (
-    error instanceof FrameworkTimeoutError ||
-    error instanceof RequestCancelledError ||
-    error instanceof UnknownHandlerError ||
-    error instanceof AuthenticationRequiredError ||
-    error instanceof ForbiddenError
-  ) {
-    return { code: error.code, message };
-  }
-  // An empty code cannot be classified by a client, so it degrades too.
-  if (error instanceof BusinessError && error.code.length > 0) {
-    return { code: error.code, message };
+  const message = messageOf(error);
+  try {
+    if (
+      error instanceof FrameworkTimeoutError ||
+      error instanceof RequestCancelledError ||
+      error instanceof UnknownHandlerError ||
+      error instanceof AuthenticationRequiredError ||
+      error instanceof ForbiddenError ||
+      error instanceof BusinessError
+    ) {
+      const code: unknown = error.code;
+      if (typeof code === 'string' && code.length > 0) {
+        return { code, message };
+      }
+    }
+  } catch {
+    // A Proxy or code getter can fail classification; no code is safe to pass on.
   }
   return { code: INTERNAL_ERROR, message };
 }

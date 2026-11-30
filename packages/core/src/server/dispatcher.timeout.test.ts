@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from 'bun:test';
 
 import { MAX_TIMER_DELAY_MS } from '../shared/validation.ts';
 import {
+  BusinessError,
   FrameworkTimeoutError,
   RequestCancelledError,
 } from '../shared/wire-codes.ts';
@@ -198,6 +199,89 @@ describe('Dispatcher.timeout', () => {
           result: 'third result',
         });
         expect(backend.stats()).toEqual({ committed: 2, rolledBack: 1 });
+      }
+    },
+  );
+
+  test.each([
+    ['business error', new BusinessError('LOOK_FAILED', 'look failed')],
+    ['ordinary error', new Error('handler failed')],
+  ] as const)(
+    'a %s thrown after the deadline is reported as a timeout',
+    async (_kind, handlerError) => {
+      const clock = { now: DEADLINE_START_MS };
+      const spy = spyOn(performance, 'now').mockImplementation(() => clock.now);
+      try {
+        const backend = new MemoryStorageBackend();
+        const { dispatcher } = quietDispatcher({
+          backend,
+          timeoutMs: DEADLINE_TIMEOUT_MS,
+        });
+        dispatcher.register(
+          'late-failure',
+          async () => {
+            clock.now = DEADLINE_START_MS + DEADLINE_TIMEOUT_MS;
+            throw handlerError;
+          },
+          { access: 'public' },
+        );
+
+        const error = await rejectionOf(
+          dispatcher.dispatch('late-failure', null),
+        );
+
+        expect(error).toBeInstanceOf(FrameworkTimeoutError);
+        expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  test.each(['returns', 'throws'] as const)(
+    'an accepted cancel wins when the handler %s after the deadline',
+    async (settlement) => {
+      const clock = { now: DEADLINE_START_MS };
+      const spy = spyOn(performance, 'now').mockImplementation(() => clock.now);
+      try {
+        const backend = new MemoryStorageBackend();
+        const { dispatcher, lines } = quietDispatcher({
+          backend,
+          timeoutMs: DEADLINE_TIMEOUT_MS,
+        });
+        let accepted = false;
+        let reason: unknown;
+        dispatcher.register(
+          'cancel-first',
+          async (ctx) => {
+            accepted = dispatcher.cancel(ctx.requestId, 'TRANSPORT_CLOSED');
+            clock.now = DEADLINE_START_MS + DEADLINE_TIMEOUT_MS;
+            reason = ctx.signal.reason;
+            if (settlement === 'throws') {
+              throw new BusinessError('LOOK_FAILED', 'look failed');
+            }
+            return 'late';
+          },
+          { access: 'public' },
+        );
+
+        const error = await rejectionOf(
+          dispatcher.dispatch('cancel-first', null),
+        );
+        await sleep(0);
+
+        expect(accepted).toBe(true);
+        expect(error).toBeInstanceOf(RequestCancelledError);
+        expect(error).toMatchObject({ code: 'TRANSPORT_CLOSED' });
+        expect(reason).toBe('TRANSPORT_CLOSED');
+        expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+        expect(
+          parseLines(lines).filter(
+            (entry) => entry.msg === 'request timed out',
+          ),
+        ).toHaveLength(0);
+      } finally {
+        spy.mockRestore();
       }
     },
   );

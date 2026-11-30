@@ -147,6 +147,11 @@ function onPrepared(
 ): void {
   const op = context.slot.switching;
   if (op?.staged === server) {
+    if (server.handshakePhase !== 'awaiting-prepared') {
+      context.logger.debug({ pid }, 'duplicate prepared ignored');
+      return;
+    }
+    server.handshakePhase = 'prepared';
     server.pid = pid;
     op.prepared.seen = true;
     op.prepared.resolve();
@@ -164,15 +169,21 @@ function onPrepared(
     context.logger.warn({ pid }, 'prepared received after ready; ignored');
     return;
   }
+  if (server.handshakePhase !== 'awaiting-prepared') {
+    context.logger.debug({ pid }, 'duplicate prepared ignored');
+    return;
+  }
   if (context.slot.isTerminal) {
     // Nothing may open storage while the Portal is closing: there would be
     // nowhere to drain it. The shutdown path kills this process.
     context.logger.debug({ pid }, 'prepared ignored while closing');
     return;
   }
+  server.handshakePhase = 'prepared';
   server.pid = pid;
   try {
     context.slot.assertNoOtherLiveServer(server);
+    server.handshakePhase = 'awaiting-ready';
     server.channel.send({ type: 'activate' });
   } catch (error) {
     context.onServerLost(
@@ -192,8 +203,16 @@ function onReady(
   pid: number,
   declaredMaxDurationMs: number,
 ): void {
+  if (context.slot.isTerminal) {
+    return;
+  }
   const op = context.slot.switching;
   if (op?.staged === server) {
+    if (server.handshakePhase !== 'awaiting-ready') {
+      context.logger.debug({ pid }, 'ready before activation; ignored');
+      return;
+    }
+    server.handshakePhase = 'ready';
     server.ready = true;
     server.pid = pid;
     server.declaredMaxDurationMs = declaredMaxDurationMs;
@@ -212,12 +231,14 @@ function onReady(
     context.logger.debug({ pid }, 'duplicate ready ignored');
     return;
   }
+  if (server.handshakePhase !== 'awaiting-ready') {
+    context.logger.debug({ pid }, 'ready before activation; ignored');
+    return;
+  }
+  server.handshakePhase = 'ready';
   server.ready = true;
   server.pid = pid;
   server.declaredMaxDurationMs = declaredMaxDurationMs;
-  if (context.slot.isTerminal) {
-    return;
-  }
   const effectiveTimeoutMs = context.adoptReady(server, declaredMaxDurationMs);
   context.logger.info({ pid, effectiveTimeoutMs }, 'server ready');
   context.resolveStart();

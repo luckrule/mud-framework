@@ -66,6 +66,179 @@ describe('JsonLogger', () => {
     expect(Number.isNaN(Date.parse(String(entry?.time)))).toBe(false);
   });
 
+  test.each([
+    ['root bindings', 'values'],
+    ['child bindings', 'values'],
+    ['call fields', 'values'],
+    ['root bindings', 'undefined'],
+    ['child bindings', 'undefined'],
+    ['call fields', 'undefined'],
+  ] as const)('protects the envelope from %s with %s', (source, kind) => {
+    const metadata: LogFields =
+      kind === 'values'
+        ? {
+            level: 'error',
+            time: '2000-01-01T00:00:00.000Z',
+            msg: 'overridden',
+          }
+        : { level: undefined, time: undefined, msg: undefined };
+    const { logger, lines, parsed } = capture({
+      bindings: source === 'root bindings' ? metadata : {},
+    });
+    const target =
+      source === 'child bindings' ? logger.child(metadata) : logger;
+    const before = Date.now();
+
+    target.info(source === 'call fields' ? metadata : {}, 'original message');
+
+    const after = Date.now();
+    expect(lines).toHaveLength(1);
+    const entry = parsed()[0];
+    expect(entry).toEqual({
+      level: 'info',
+      time: expect.stringMatching(
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+      ),
+      msg: 'original message',
+    });
+    const emittedAt = Date.parse(String(entry?.time));
+    expect(emittedAt).toBeGreaterThanOrEqual(before);
+    expect(emittedAt).toBeLessThanOrEqual(after);
+  });
+
+  test.each([
+    ['root bindings', 'string'],
+    ['child bindings', 'string'],
+    ['call fields', 'string'],
+    ['root bindings', 'object'],
+    ['child bindings', 'object'],
+    ['call fields', 'object'],
+    ['root bindings', 'undefined'],
+    ['child bindings', 'undefined'],
+    ['call fields', 'undefined'],
+  ] as const)('ignores root toJSON from %s returning %s', (source, kind) => {
+    const replacement =
+      kind === 'string'
+        ? 'replaced'
+        : kind === 'object'
+          ? { replaced: true }
+          : undefined;
+    const metadata: LogFields = { event: 'kept', toJSON: () => replacement };
+    const { logger, lines } = capture({
+      bindings: source === 'root bindings' ? metadata : {},
+    });
+    const target =
+      source === 'child bindings' ? logger.child(metadata) : logger;
+
+    target.info(source === 'call fields' ? metadata : {}, 'original message');
+
+    expect(lines).toHaveLength(1);
+    expect(typeof lines[0]).toBe('string');
+    const entry: unknown = JSON.parse(lines[0] ?? 'null');
+    expect(entry).toEqual({
+      level: 'info',
+      time: expect.any(String),
+      msg: 'original message',
+      event: 'kept',
+    });
+  });
+
+  test.each([
+    ['root bindings', 'inherited'],
+    ['child bindings', 'inherited'],
+    ['call fields', 'inherited'],
+    ['root bindings', 'non-enumerable'],
+    ['child bindings', 'non-enumerable'],
+    ['call fields', 'non-enumerable'],
+  ] as const)('does not copy %s properties that are %s', (source, kind) => {
+    const metadata: LogFields = { event: 'kept' };
+    if (kind === 'inherited') {
+      Object.setPrototypeOf(metadata, {
+        toJSON: () => 'not copied',
+        hidden: 'not copied',
+      });
+    } else {
+      Object.defineProperties(metadata, {
+        toJSON: { value: () => 'not copied', enumerable: false },
+        hidden: { value: 'not copied', enumerable: false },
+      });
+    }
+    const { logger, parsed } = capture({
+      bindings: source === 'root bindings' ? metadata : {},
+    });
+    const target =
+      source === 'child bindings' ? logger.child(metadata) : logger;
+
+    target.info(source === 'call fields' ? metadata : {}, 'original message');
+
+    expect(parsed()).toEqual([
+      {
+        level: 'info',
+        time: expect.any(String),
+        msg: 'original message',
+        event: 'kept',
+      },
+    ]);
+  });
+
+  test('call fields override ordinary root and child metadata', () => {
+    const { logger, parsed } = capture({
+      bindings: {
+        component: 'root',
+        event: 'root',
+        error: 'root',
+        rootOnly: 1,
+        removable: 'root',
+        toJSON: () => 'replaced',
+      },
+    });
+    const child = logger.child({
+      component: 'child',
+      event: 'child',
+      error: 'child',
+      childOnly: 2,
+      removable: 'child',
+      toJSON: 'child metadata',
+    });
+
+    child.info(
+      {
+        component: 'call',
+        event: 'call',
+        error: 'call',
+        removable: undefined,
+        toJSON: 'call metadata',
+      },
+      'merged',
+    );
+
+    expect(parsed()).toEqual([
+      {
+        level: 'info',
+        time: expect.any(String),
+        msg: 'merged',
+        component: 'call',
+        event: 'call',
+        error: 'call',
+        rootOnly: 1,
+        childOnly: 2,
+        toJSON: 'call metadata',
+      },
+    ]);
+  });
+
+  test('retains nested metadata serialization', () => {
+    const { logger, parsed } = capture();
+
+    logger.info({ payload: { toJSON: () => ({ id: 'converted' }) } }, 'nested');
+
+    expect(parsed()[0]).toMatchObject({
+      level: 'info',
+      msg: 'nested',
+      payload: { id: 'converted' },
+    });
+  });
+
   test('merges bindings with call fields, call fields winning', () => {
     const { logger, parsed } = capture({ bindings: { a: 1, b: 2 } });
 

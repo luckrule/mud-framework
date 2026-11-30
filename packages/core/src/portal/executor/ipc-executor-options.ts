@@ -23,30 +23,26 @@ export function assertExecutorTimerMs(
 }
 
 /**
- * Resolves the restart backoff cap at construction. An omitted cap keeps the
- * historical default even when `baseBackoffMs` is larger, so a configuration
- * that predates this option behaves as it did. An explicit cap must be a safe
- * integer from 1 to `MAX_TIMER_DELAY_MS` and at least the base: above the timer
- * ceiling Bun clamps the delay to 1ms, and below the base the exponential
- * growth has no range.
+ * Resolves the restart backoff cap at construction. Whether omitted or explicit,
+ * the cap must be a safe integer from 1 to `MAX_TIMER_DELAY_MS` and at least the
+ * base: above the timer ceiling Bun clamps the delay to 1ms, and below the base
+ * the exponential growth has no range.
  */
 export function resolveMaxRestartBackoffMs(
   value: unknown,
   baseBackoffMs: number,
 ): number {
-  if (value === undefined) {
-    return DEFAULT_MAX_RESTART_BACKOFF_MS;
-  }
-  assertPositiveSafeInteger(value, 'maxRestartBackoffMs', {
+  const resolved = value === undefined ? DEFAULT_MAX_RESTART_BACKOFF_MS : value;
+  assertPositiveSafeInteger(resolved, 'maxRestartBackoffMs', {
     max: MAX_TIMER_DELAY_MS,
     label: `${MAX_TIMER_DELAY_MS} (2^31-1)`,
   });
-  if (value < baseBackoffMs) {
+  if (resolved < baseBackoffMs) {
     throw new RangeError(
-      `maxRestartBackoffMs must be at least restartBackoffMs (${String(baseBackoffMs)}), got ${String(value)}`,
+      `maxRestartBackoffMs must be at least restartBackoffMs (${String(baseBackoffMs)}), got ${String(resolved)}`,
     );
   }
-  return value;
+  return resolved;
 }
 
 export interface IpcExecutorOptions {
@@ -68,8 +64,8 @@ export interface IpcExecutorOptions {
    * An explicit value must be a safe integer from 1 to `MAX_TIMER_DELAY_MS`
    * (2^31−1) and at least `restartBackoffMs`, checked at construction. The
    * upper bound is the largest `setTimeout` delay; Bun clamps anything above
-   * it to 1ms, inverting a longer wait into the shortest. Omission keeps the
-   * default ceiling, including when `restartBackoffMs` is larger.
+   * it to 1ms, inverting a longer wait into the shortest. An omitted cap
+   * resolves to the default and is validated against `restartBackoffMs` too.
    */
   maxRestartBackoffMs?: number;
   /**

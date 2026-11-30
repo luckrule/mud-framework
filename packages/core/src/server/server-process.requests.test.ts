@@ -363,7 +363,6 @@ describe('runServerProcess requests', () => {
     gate.resolve();
     await tick();
 
-    // One line for the id, however many replays of it arrived (SPEC 7.1).
     const duplicates = harness
       .logs()
       .filter((line) => line.code === 'DUPLICATE_REQUEST');
@@ -371,10 +370,86 @@ describe('runServerProcess requests', () => {
     await harness.stop();
   });
 
+  test('logs each duplicate id once across two replay rounds with 101 requests in flight', async () => {
+    const requestIds = Array.from(
+      { length: 101 },
+      (_, index) => `req-${index}`,
+    );
+    const calls: string[] = [];
+    const gate = Promise.withResolvers<void>();
+    const harness = startServer({
+      extensions: [
+        {
+          name: 'slow',
+          register: (dispatcher) => {
+            dispatcher.register(
+              'slow',
+              async (ctx) => {
+                calls.push(ctx.requestId);
+                await gate.promise;
+                return 'done';
+              },
+              { access: 'public' },
+            );
+          },
+        },
+      ],
+    });
+    await tick();
+
+    for (const requestId of requestIds) {
+      harness.portal.send(
+        requestMessage({
+          requestId,
+          connectionId: `connection-${requestId}`,
+          method: 'slow',
+        }),
+      );
+    }
+    await tick();
+    for (const replayCount of [1, 2]) {
+      for (const requestId of requestIds) {
+        harness.portal.send(
+          requestMessage({
+            requestId,
+            connectionId: `connection-${requestId}`,
+            method: 'slow',
+            replayCount,
+          }),
+        );
+      }
+    }
+    gate.resolve();
+    await tick();
+    await harness.stop();
+
+    const duplicates = harness
+      .logs()
+      .filter((line) => line.code === 'DUPLICATE_REQUEST');
+    expect(duplicates).toHaveLength(101);
+    for (const requestId of requestIds) {
+      expect(
+        duplicates.find((line) => line.requestId === requestId),
+      ).toMatchObject({
+        level: 'warn',
+        requestId,
+        connectionId: `connection-${requestId}`,
+        clientRequestId: 'client-1',
+        extension: 'slow',
+        replayCount: 1,
+        reason: 'request is already in flight',
+      });
+    }
+    expect(calls.toSorted()).toEqual(requestIds.toSorted());
+    expect(
+      results(harness.messages)
+        .map((message) => message.requestId)
+        .toSorted(),
+    ).toEqual(requestIds.toSorted());
+  });
+
   test('logs DUPLICATE_REQUEST again after the id went terminal', async () => {
-    // The suppression set is pruned when a request reaches a terminal state, so
-    // a later burst of the same id is reported again instead of being silenced
-    // for the rest of the process lifetime.
+    let calls = 0;
     let gate = Promise.withResolvers<void>();
     const harness = startServer({
       extensions: [
@@ -384,6 +459,7 @@ describe('runServerProcess requests', () => {
             dispatcher.register(
               'slow',
               async () => {
+                calls += 1;
                 await gate.promise;
                 return 'done';
               },
@@ -410,6 +486,14 @@ describe('runServerProcess requests', () => {
       .logs()
       .filter((line) => line.code === 'DUPLICATE_REQUEST');
     expect(duplicates).toHaveLength(2);
+    expect(duplicates).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ requestId: 'req-1', replayCount: 1 }),
+        expect.objectContaining({ requestId: 'req-1', replayCount: 3 }),
+      ]),
+    );
+    expect(calls).toBe(2);
+    expect(results(harness.messages)).toHaveLength(2);
     await harness.stop();
   });
 });

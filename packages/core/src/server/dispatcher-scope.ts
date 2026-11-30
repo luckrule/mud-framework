@@ -103,10 +103,13 @@ export function recordEvent(
   // The same gate as bindSession/storage: a request past its terminal state
   // must not enqueue anything, because no result will carry it (ADR-0008).
   assertActive(scope);
-  if (event.length === 0) {
+  if (typeof event !== 'string' || event.length === 0) {
     throw new Error('emit requires a non-empty event name');
   }
-  if (target.kind === 'session' && target.sessionId.length === 0) {
+  if (
+    target.kind === 'session' &&
+    (typeof target.sessionId !== 'string' || target.sessionId.length === 0)
+  ) {
     throw new Error('emitToSession requires a non-empty session id');
   }
   if (atLimit(buffer)) {
@@ -132,7 +135,7 @@ export function recordMultiEvent(
   payload: unknown,
 ): void {
   assertActive(scope);
-  if (event.length === 0) {
+  if (typeof event !== 'string' || event.length === 0) {
     throw new Error('emitToSessions requires a non-empty event name');
   }
   // A JavaScript caller can pass anything the type says it cannot; a string
@@ -144,17 +147,20 @@ export function recordMultiEvent(
   if (ids.length === 0) {
     return;
   }
-  if (ids.some((sessionId) => sessionId.length === 0)) {
-    throw new Error('emitToSessions requires non-empty session ids');
+  const targets: ServerEventTarget[] = [];
+  for (let index = 0; index < ids.length; index += 1) {
+    const sessionId: unknown = Object.hasOwn(ids, index)
+      ? ids[index]
+      : undefined;
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      throw new Error('emitToSessions requires non-empty session ids');
+    }
+    targets.push({ kind: 'session', sessionId });
   }
   if (atLimit(buffer)) {
     throw limitError(buffer.limit);
   }
-  buffer.events.push({
-    targets: ids.map((sessionId) => ({ kind: 'session', sessionId })),
-    event,
-    payload,
-  });
+  buffer.events.push({ targets, event, payload });
 }
 
 export const EXPIRED_MESSAGE =

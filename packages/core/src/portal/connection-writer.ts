@@ -110,6 +110,7 @@ export class ConnectionWriter {
     for (const event of this.events) {
       this.cancel(event);
     }
+    this.events.length = 0;
   };
 
   get requestsSettled(): Promise<void> {
@@ -172,16 +173,16 @@ export class ConnectionWriter {
         queuedEventBytes: this.eventBytes,
       };
     }
+    // A retained Session route can still select this aborted writer. Settle
+    // before taking ownership: its busy drain may not resume for a long time.
+    if (this.closed.aborted) {
+      event.settle('aborted');
+      return { accepted: true };
+    }
     this.eventFrames += 1;
     this.eventBytes += event.bytes;
     this.events.push(event);
     this.backlog.connectionFrameAdded(this, event.bytes);
-    // The backlog close aborts without releasing the Session route, so a
-    // Session redelivery can resolve this holder and queue here after the
-    // abort: the frame is a closed-target drop (SPEC 3.8), released at once.
-    if (this.closed.aborted) {
-      this.cancel(event);
-    }
     this.start();
     return { accepted: true };
   }
@@ -189,8 +190,7 @@ export class ConnectionWriter {
   /**
    * Marks a still-queued frame cancelled. A no-op once the write started: an
    * abort must not release the Session's serial slot while a frame that may
-   * already be on the wire is being written (SPEC 3.8). Called by the close
-   * walk and by the enqueue-time check for a connection that aborted earlier.
+   * already be on the wire is being written (SPEC 3.8).
    */
   cancel(event: EventWrite): void {
     if (event.started || event.settled) {
