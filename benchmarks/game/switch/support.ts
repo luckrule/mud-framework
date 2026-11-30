@@ -9,6 +9,7 @@ import {
 
 import {
   isRecord,
+  MAX_TIMER_DELAY_MS,
   messageOf,
 } from '../../../packages/core/src/shared/validation.ts';
 import { portalStopFailed, shouldRemoveDataDir } from '../cleanup.ts';
@@ -77,6 +78,22 @@ function envWhole(name: string, fallback: number, minimum: number): number {
   return value;
 }
 
+function envTimer(
+  name: string,
+  fallback: number,
+  minimum: number,
+  millisecondsPerUnit = 1,
+): number {
+  const value = envWhole(name, fallback, minimum);
+  const delayMs = value * millisecondsPerUnit;
+  if (delayMs > MAX_TIMER_DELAY_MS) {
+    throw new RangeError(
+      `${name} must not exceed ${MAX_TIMER_DELAY_MS}ms after conversion (the largest setTimeout delay), got ${delayMs}ms`,
+    );
+  }
+  return value;
+}
+
 export function readSwitchConfig(): SwitchConfig {
   const externalUrl = emptyToUndefined(process.env.SWITCH_URL);
   const externalControlUrl = emptyToUndefined(process.env.SWITCH_CONTROL_URL);
@@ -87,10 +104,10 @@ export function readSwitchConfig(): SwitchConfig {
   }
   const config: SwitchConfig = {
     clients: envWhole('SWITCH_CLIENTS', DEFAULT_CLIENTS, 1),
-    intervalMs: envWhole('SWITCH_INTERVAL_MS', DEFAULT_INTERVAL_MS, 1),
-    durationSec: envWhole('SWITCH_DURATION_SEC', DEFAULT_DURATION_SEC, 1),
-    warmupSec: envWhole('SWITCH_WARMUP_SEC', DEFAULT_WARMUP_SEC, 0),
-    requestTimeoutMs: envWhole(
+    intervalMs: envTimer('SWITCH_INTERVAL_MS', DEFAULT_INTERVAL_MS, 1),
+    durationSec: envTimer('SWITCH_DURATION_SEC', DEFAULT_DURATION_SEC, 1, 1000),
+    warmupSec: envTimer('SWITCH_WARMUP_SEC', DEFAULT_WARMUP_SEC, 0, 1000),
+    requestTimeoutMs: envTimer(
       'REQUEST_TIMEOUT_MS',
       DEFAULT_REQUEST_TIMEOUT_MS,
       1,

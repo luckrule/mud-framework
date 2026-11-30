@@ -133,7 +133,7 @@ Handler 契约以 `src/game.ts` 的注册元数据为准：
 - 同一请求先收到响应，再收到该请求缓冲的事件；同一连接内事件顺序稳定，不同连接之间没有全局顺序。
 - 事件在请求提交后才发送；handler 抛错、超时、取消或事务回滚时，事件全部丢弃。
 - 投递是 **best-effort**：目标 Session 当时没有连接（离线）、连接已关闭、编码或写失败，事件被丢弃并记 warn，不会重试或补发；请求重放可能让同一事件以相同 `eventId` 重复发送。离线玩家收不到任何事件。
-- `eventId` 形如 `${requestId}:${index}`，同一请求的重放会得到相同 id；客户端可以用它去重。框架不保证事件不重复。
+- `eventId` 形如 `${requestId}:${index}`，同一请求按相同发射顺序重放时 id 不变，客户端可以用它去重。框架不保证事件不重复，也不保证业务重放时的目标集合或发射顺序不变。
 - 客户端必须忽略不认识的事件名/帧，不能因为一个事件帧断线。`client-lib.ts` 已按 `{kind:'event'}` 与响应帧分流。
 
 ## 世界与种子
@@ -164,7 +164,8 @@ rm -rf examples/game-slice/data
 
 - 玩家位置与背包都在 SQLite。`game.logout` 只在 `holder_connection_id` 等于当前 `ctx.connectionId` 时清 `session_id` 与 holder，不清 `room_id`，也不清物品 `owner`；同名再次登录会回到原房间、拿回原背包。旧连接在途的 logout 若晚于新登录提交，会得到 `{loggedOut: false, superseded: true}`，不会清掉新 holder 的在线标记。
 - 同名在新连接登录会绑定同一个 Session `player:<name>`，Portal 把路由从旧连接改到新连接（takeover）。旧连接仍开着，但不再持有该 Session：它之后发 `game.look` 等 session Handler 会得到 `AUTH_REQUIRED`。
-- 登录、移动、拾取、丢弃都做了重放保护：登录是 upsert；移动按 `requestId` 记账，重放不再移动但会重发相同 `eventId` 的事件；重复 `take` 返回 `alreadyOwned: true` 且不重复扣物品；重复 `drop` 返回 `alreadyHere: true`。
+- 登录、移动、拾取、丢弃都做了重放保护：登录是 upsert；移动按 `requestId` 记账，重放不再移动；重复 `take` 返回 `alreadyOwned: true` 且不重复扣物品；重复 `drop` 返回 `alreadyHere: true`。
+- 移动首次发射使用该次事务读取的成员列表，重放则按当前成员 best-effort 重发。只有成员集合及发射顺序不变时才保证 `eventId` 稳定；成员变化可能让同一接收者的发射索引改变，客户端不能仅靠 `eventId` 消除这类重放重复。
 
 ## 限制与已知缺口
 

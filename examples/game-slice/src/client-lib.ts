@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
  * Unknown frames are ignored (SPEC 5.4).
  */
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const CLOSE_WAIT_MS = 1000;
 const MAX_QUEUED_EVENTS = 1000;
 
@@ -83,6 +84,7 @@ export class GameClient {
     });
     socket.addEventListener('close', () => {
       this.failAll(new GameClientError('CLIENT_CLOSED', 'connection closed'));
+      this.closed.resolve();
     });
     socket.addEventListener('error', () => {
       this.failAll(new GameClientError('CLIENT_CLOSED', 'websocket error'));
@@ -268,6 +270,9 @@ export class GameClient {
    */
   async close(): Promise<void> {
     this.failAll(new GameClientError('CLIENT_CLOSED', 'client closed'));
+    if (this.socket.readyState === WebSocket.CLOSED) {
+      return;
+    }
     if (
       this.socket.readyState === WebSocket.OPEN ||
       this.socket.readyState === WebSocket.CONNECTING
@@ -344,7 +349,6 @@ export class GameClient {
       waiter.fail(error);
     }
     this.waiters.clear();
-    this.closed.resolve();
   }
 }
 
@@ -399,6 +403,11 @@ function assertTimeout(value: number): void {
   if (!Number.isFinite(value) || value <= 0) {
     throw new RangeError(
       `timeoutMs must be a positive finite number, got ${value}`,
+    );
+  }
+  if (value > MAX_TIMER_DELAY_MS) {
+    throw new RangeError(
+      `timeoutMs must not exceed ${MAX_TIMER_DELAY_MS}ms (the largest setTimeout delay), got ${value}`,
     );
   }
 }

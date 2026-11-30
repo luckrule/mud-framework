@@ -9,8 +9,131 @@ import {
   parsePortalCloseBudgetMs,
   resolveExecutorCloseBudget,
 } from './budget.ts';
-import { phaseLine, phaseText, summarizePhase } from './support.ts';
+import {
+  phaseLine,
+  phaseText,
+  readSwitchConfig,
+  summarizePhase,
+} from './support.ts';
 import type { RequestSample, SwitchMarkers } from './support.ts';
+
+const CONFIG_ENV_KEYS = [
+  'SWITCH_CLIENTS',
+  'SWITCH_INTERVAL_MS',
+  'SWITCH_DURATION_SEC',
+  'SWITCH_WARMUP_SEC',
+  'REQUEST_TIMEOUT_MS',
+  'SWITCH_EVENTS',
+  'SWITCH_DATA_DIR',
+  'SWITCH_KEEP',
+  'SWITCH_URL',
+  'SWITCH_CONTROL_URL',
+] as const;
+
+function withConfigEnv(
+  values: Readonly<Record<string, string>>,
+  run: () => void,
+): void {
+  const saved = CONFIG_ENV_KEYS.map((key) => [key, process.env[key]] as const);
+  try {
+    for (const key of CONFIG_ENV_KEYS) {
+      delete process.env[key];
+    }
+    Object.assign(process.env, values);
+    run();
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+}
+
+describe('switch configuration timer limits', () => {
+  test.each(['SWITCH_INTERVAL_MS', 'REQUEST_TIMEOUT_MS'])(
+    '%s rejects a delay above the platform timer limit',
+    (name) => {
+      withConfigEnv({ [name]: '2147483648' }, () => {
+        expect(() => readSwitchConfig()).toThrow(new RegExp(name));
+      });
+    },
+  );
+
+  test.each(['SWITCH_DURATION_SEC', 'SWITCH_WARMUP_SEC'])(
+    '%s rejects a delay that exceeds the timer limit after conversion',
+    (name) => {
+      withConfigEnv(
+        { SWITCH_DURATION_SEC: '2147483', [name]: '2147484' },
+        () => {
+          expect(() => readSwitchConfig()).toThrow(
+            new RegExp(`${name}.*setTimeout`),
+          );
+        },
+      );
+    },
+  );
+
+  test('accepts timer boundaries without applying the timer cap to client counts', () => {
+    withConfigEnv(
+      {
+        SWITCH_CLIENTS: '2147483648',
+        SWITCH_INTERVAL_MS: '2147483647',
+        REQUEST_TIMEOUT_MS: '2147483647',
+        SWITCH_DURATION_SEC: '2147483',
+        SWITCH_WARMUP_SEC: '2147482',
+      },
+      () => {
+        expect(readSwitchConfig()).toMatchObject({
+          clients: 2_147_483_648,
+          intervalMs: 2_147_483_647,
+          requestTimeoutMs: 2_147_483_647,
+          durationSec: 2_147_483,
+          warmupSec: 2_147_482,
+        });
+      },
+    );
+  });
+
+  test.each([
+    'SWITCH_INTERVAL_MS',
+    'REQUEST_TIMEOUT_MS',
+    'SWITCH_DURATION_SEC',
+    'SWITCH_WARMUP_SEC',
+  ])(
+    '%s still rejects fractional, negative and non-finite configuration',
+    (name) => {
+      for (const raw of ['0.5', '-1', 'NaN', 'Infinity']) {
+        withConfigEnv({ [name]: raw }, () => {
+          expect(() => readSwitchConfig()).toThrow(new RegExp(name));
+        });
+      }
+    },
+  );
+
+  test('only warmup allows zero and it must remain shorter than duration', () => {
+    withConfigEnv({ SWITCH_WARMUP_SEC: '0' }, () => {
+      expect(readSwitchConfig().warmupSec).toBe(0);
+    });
+    for (const name of [
+      'SWITCH_INTERVAL_MS',
+      'REQUEST_TIMEOUT_MS',
+      'SWITCH_DURATION_SEC',
+    ]) {
+      withConfigEnv({ [name]: '0' }, () => {
+        expect(() => readSwitchConfig()).toThrow(new RegExp(name));
+      });
+    }
+    withConfigEnv(
+      { SWITCH_DURATION_SEC: '2147483', SWITCH_WARMUP_SEC: '2147483' },
+      () => {
+        expect(() => readSwitchConfig()).toThrow(/must be less than/);
+      },
+    );
+  });
+});
 
 describe('executor close budget from the Portal', () => {
   test('reads the live budget the Portal prints', () => {

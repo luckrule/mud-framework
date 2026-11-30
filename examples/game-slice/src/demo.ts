@@ -89,9 +89,12 @@ function step(label: string): void {
 async function main(): Promise<void> {
   const url = resolveUrl();
   write(`demo: connecting to ${url}`);
-  const alice = await GameClient.connect({ url });
-  const bob = await GameClient.connect({ url });
+  const clients: GameClient[] = [];
   try {
+    const alice = await GameClient.connect({ url });
+    clients.push(alice);
+    const bob = await GameClient.connect({ url });
+    clients.push(bob);
     step('alice logs in (starts in the square)');
     const aliceLogin = await alice.call<LoginResult>('game.login', {
       name: 'alice',
@@ -119,11 +122,11 @@ async function main(): Promise<void> {
       (event) => event.event === 'room.say',
       EVENT_TIMEOUT_MS,
     );
-    const sayResult = await alice.call<{ said: boolean }>('game.say', {
-      text: 'hello bob',
-    });
+    const [sayResult, sayEvent] = await Promise.all([
+      alice.call<{ said: boolean }>('game.say', { text: 'hello bob' }),
+      bobSawSay,
+    ]);
     assert(sayResult.said, 'game.say did not report success');
-    const sayEvent = await bobSawSay;
     const sayPayload = payloadOf(sayEvent);
     assert(
       sayPayload.from === 'alice' && sayPayload.text === 'hello bob',
@@ -135,14 +138,15 @@ async function main(): Promise<void> {
       (event) => event.event === 'room.left',
       EVENT_TIMEOUT_MS,
     );
-    const aliceMoved = await alice.call<MoveResult>('game.move', {
-      direction: 'north',
-    });
+    const [aliceMoved, leftEvent] = await Promise.all([
+      alice.call<MoveResult>('game.move', { direction: 'north' }),
+      bobSawLeave,
+    ]);
     assert(
       aliceMoved.room.id === 'market',
       `expected alice in market, got ${aliceMoved.room.id}`,
     );
-    const leftPayload = payloadOf(await bobSawLeave);
+    const leftPayload = payloadOf(leftEvent);
     assert(
       leftPayload.player === 'alice' &&
         leftPayload.direction === 'north' &&
@@ -156,14 +160,15 @@ async function main(): Promise<void> {
       (event) => event.event === 'room.entered',
       EVENT_TIMEOUT_MS,
     );
-    const bobMoved = await bob.call<MoveResult>('game.move', {
-      direction: 'north',
-    });
+    const [bobMoved, enteredEvent] = await Promise.all([
+      bob.call<MoveResult>('game.move', { direction: 'north' }),
+      aliceSawEnter,
+    ]);
     assert(
       bobMoved.room.id === 'market',
       `expected bob in market, got ${bobMoved.room.id}`,
     );
-    const enteredPayload = payloadOf(await aliceSawEnter);
+    const enteredPayload = payloadOf(enteredEvent);
     assert(
       enteredPayload.player === 'bob' &&
         enteredPayload.from === 'square' &&
@@ -176,14 +181,15 @@ async function main(): Promise<void> {
       (event) => event.event === 'item.taken',
       EVENT_TIMEOUT_MS,
     );
-    const takeResult = await alice.call<TakeResult>('game.take', {
-      item: 'bread',
-    });
+    const [takeResult, takenEvent] = await Promise.all([
+      alice.call<TakeResult>('game.take', { item: 'bread' }),
+      bobSawTake,
+    ]);
     assert(
       takeResult.item.id === 'bread' && !takeResult.alreadyOwned,
       `unexpected take result: ${JSON.stringify(takeResult)}`,
     );
-    const takePayload = payloadOf(await bobSawTake);
+    const takePayload = payloadOf(takenEvent);
     assert(
       takePayload.player === 'alice' &&
         takePayload.room === 'market' &&
@@ -204,14 +210,15 @@ async function main(): Promise<void> {
       (event) => event.event === 'room.left',
       EVENT_TIMEOUT_MS,
     );
-    const smithy = await alice.call<MoveResult>('game.move', {
-      direction: 'east',
-    });
+    const [smithy, leftAgainEvent] = await Promise.all([
+      alice.call<MoveResult>('game.move', { direction: 'east' }),
+      bobSawLeaveAgain,
+    ]);
     assert(
       smithy.room.id === 'smithy',
       `expected alice in smithy, got ${smithy.room.id}`,
     );
-    const leaveAgain = payloadOf(await bobSawLeaveAgain);
+    const leaveAgain = payloadOf(leftAgainEvent);
     assert(
       leaveAgain.player === 'alice' &&
         leaveAgain.from === 'market' &&
@@ -226,12 +233,10 @@ async function main(): Promise<void> {
       `unexpected smithy snapshot: ${JSON.stringify(look.room)}`,
     );
   } finally {
-    await Promise.allSettled([
-      alice.call('game.logout'),
-      bob.call('game.logout'),
-    ]);
-    await alice.close();
-    await bob.close();
+    await Promise.allSettled(
+      clients.map((client) => client.call('game.logout')),
+    );
+    await Promise.allSettled(clients.map((client) => client.close()));
   }
   write('demo: all assertions passed');
 }

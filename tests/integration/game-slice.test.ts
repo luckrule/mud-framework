@@ -7,6 +7,7 @@ import {
   isRecord,
   LineReader,
   sleep,
+  tick,
   tempDatabase,
   withDeadline,
 } from 'mud-framework-test-support';
@@ -15,6 +16,7 @@ import {
   GameClient,
   GameClientError,
 } from '../../examples/game-slice/src/client-lib.ts';
+import { gameExtension } from '../../examples/game-slice/src/game.ts';
 import {
   clearPlayerSessionIfHolder,
   findPlayerByName,
@@ -25,6 +27,11 @@ import type {
   ItemView,
   RoomSnapshot,
 } from '../../examples/game-slice/src/world.ts';
+import {
+  received,
+  requestMessage,
+  startServer,
+} from '../../packages/core/src/testing/server-process.ts';
 
 /**
  * End-to-end slice over the real two-process path: this test spawns
@@ -438,6 +445,293 @@ describe('game slice over a real Portal and Server', () => {
       database.remove();
     }
   }, 60_000);
+});
+
+describe('game slice demo cleanup', () => {
+  test.each(['second-connect', 'game.login', 'game.say', 'game.move'] as const)(
+    '%s failure closes acquired clients and reports only the primary error',
+    async (failAt) => {
+      const acquiredClients = failAt === 'second-connect' ? 1 : 2;
+      let attempts = 0;
+      let bobSocket: Bun.ServerWebSocket | undefined;
+      const logoutMethods: string[] = [];
+      const closeInfo: { code: number; reason: string }[] = [];
+      const closed =
+        Promise.withResolvers<readonly { code: number; reason: string }[]>();
+      const server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        fetch(request, listener) {
+          attempts += 1;
+          if (attempts <= acquiredClients && listener.upgrade(request)) {
+            return undefined;
+          }
+          return new Response('second connection refused', { status: 503 });
+        },
+        websocket: {
+          message(socket, raw) {
+            const frame: unknown = JSON.parse(String(raw));
+            if (!isRecord(frame) || typeof frame.id !== 'string') {
+              return;
+            }
+            if (frame.method === 'game.logout') {
+              logoutMethods.push(frame.method);
+              socket.send(
+                JSON.stringify({ id: frame.id, ok: true, result: {} }),
+              );
+            } else if (
+              frame.method === 'game.login' &&
+              failAt !== 'game.login' &&
+              isRecord(frame.payload) &&
+              typeof frame.payload.name === 'string'
+            ) {
+              if (frame.payload.name === 'bob') {
+                bobSocket = socket;
+              }
+              socket.send(
+                JSON.stringify({
+                  id: frame.id,
+                  ok: true,
+                  result: {
+                    sessionId: `player:${frame.payload.name}`,
+                    room: { id: 'square' },
+                  },
+                }),
+              );
+            } else if (frame.method === 'game.say' && failAt !== 'game.say') {
+              socket.send(
+                JSON.stringify({
+                  id: frame.id,
+                  ok: true,
+                  result: { said: true },
+                }),
+              );
+              bobSocket?.send(
+                JSON.stringify({
+                  kind: 'event',
+                  eventId: 'say:0',
+                  event: 'room.say',
+                  payload: { from: 'alice', text: 'hello bob' },
+                }),
+              );
+            } else {
+              socket.send(
+                JSON.stringify({
+                  id: frame.id,
+                  ok: false,
+                  error: {
+                    code: 'DEMO_FAILURE',
+                    message: `refused ${String(frame.method)}`,
+                  },
+                }),
+              );
+            }
+          },
+          close(_socket, code, reason) {
+            closeInfo.push({ code, reason });
+            if (closeInfo.length === acquiredClients) {
+              closed.resolve(closeInfo);
+            }
+          },
+        },
+      });
+      try {
+        const child = Bun.spawn({
+          cmd: [
+            process.execPath,
+            'run',
+            join(import.meta.dir, '../../examples/game-slice/src/demo.ts'),
+          ],
+          stdin: 'ignore',
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: {
+            ...process.env,
+            GAME_SLICE_URL: `ws://127.0.0.1:${server.port}/`,
+          },
+        });
+        const stdout = new Response(child.stdout).text();
+        const stderr = new Response(child.stderr).text();
+        try {
+          const confirmedCloses = await Promise.race([
+            closed.promise,
+            sleep(1000).then(() => undefined),
+          ]);
+
+          expect(confirmedCloses).toEqual(
+            Array.from({ length: acquiredClients }, () => ({
+              code: 1000,
+              reason: 'client closed',
+            })),
+          );
+          expect(logoutMethods).toEqual(
+            Array.from({ length: acquiredClients }, () => 'game.logout'),
+          );
+          expect(attempts).toBe(2);
+          expect(
+            await withDeadline(child.exited, 2000, 'failed demo exit'),
+          ).toBe(1);
+          const primaryError =
+            failAt === 'second-connect'
+              ? `could not connect to ws://127.0.0.1:${server.port}/`
+              : `refused ${failAt}`;
+          const diagnostics = await stderr;
+          expect(diagnostics).toContain(`demo failed: ${primaryError}\n`);
+          expect(diagnostics).toBe(`demo failed: ${primaryError}\n`);
+        } finally {
+          if (child.exitCode === null) {
+            child.kill('SIGKILL');
+          }
+          await withDeadline(child.exited, 2000, 'demo cleanup exit');
+          await Promise.all([stdout, stderr]);
+        }
+      } finally {
+        await server.stop(true);
+      }
+    },
+  );
+});
+
+describe('game slice move replay', () => {
+  test('keeps event ids for fixed membership but reindexes the current members after a logout', async () => {
+    const database = tempDatabase({ prefix: 'mud-game-slice-replay-' });
+    const backend = SqliteBackend.open({ filename: database.path });
+    let harness: ReturnType<typeof startServer> | undefined;
+    try {
+      await initializeWorld(backend);
+      const ready = Promise.withResolvers<void>();
+      let reply: (() => void) | undefined;
+      const server = startServer({
+        backend,
+        extensions: [gameExtension()],
+        onPortalMessage(raw) {
+          if (!isRecord(raw)) {
+            return;
+          }
+          if (raw.type === 'ready') {
+            ready.resolve();
+          } else if (raw.type === 'result') {
+            reply?.();
+          }
+        },
+      });
+      harness = server;
+      await withDeadline(
+        ready.promise,
+        REQUEST_TIMEOUT_MS,
+        'game replay server ready',
+      );
+
+      async function command(
+        requestId: string,
+        name: string,
+        method: string,
+        payload: unknown,
+        replayCount = 0,
+      ) {
+        const answered = Promise.withResolvers<void>();
+        reply = answered.resolve;
+        const offset = server.messages.length;
+        server.portal.send(
+          requestMessage({
+            requestId,
+            connectionId: `connection:${name}`,
+            method,
+            payload,
+            replayCount,
+            ...(method === 'game.login' ? {} : { sessionId: `player:${name}` }),
+          }),
+        );
+        await withDeadline(
+          answered.promise,
+          REQUEST_TIMEOUT_MS,
+          `${method} result`,
+        );
+        await tick();
+        reply = undefined;
+        const messages = received(server.messages.slice(offset));
+        const outcome = messages.find((message) => message.type === 'result');
+        expect(outcome).toMatchObject({ requestId, ok: true });
+        return {
+          outcome,
+          events: messages.filter((message) => message.type === 'event'),
+        };
+      }
+
+      // Insert in reverse name order to pin the existing ORDER BY, not row order.
+      await command('login-beta', 'beta', 'game.login', { name: 'beta' });
+      await command('login-alpha', 'alpha', 'game.login', { name: 'alpha' });
+      await command('login-mover', 'mover', 'game.login', { name: 'mover' });
+      const payload = {
+        player: 'mover',
+        direction: 'north',
+        from: 'square',
+        to: 'market',
+      };
+      const first = await command('move-request', 'mover', 'game.move', {
+        direction: 'north',
+      });
+      expect(first.outcome).toMatchObject({
+        result: { moved: true, room: { id: 'market' } },
+      });
+      expect(first.events).toEqual([
+        {
+          type: 'event',
+          eventId: 'move-request:0',
+          targets: [{ kind: 'session', sessionId: 'player:alpha' }],
+          event: 'room.left',
+          payload,
+        },
+        {
+          type: 'event',
+          eventId: 'move-request:1',
+          targets: [{ kind: 'session', sessionId: 'player:beta' }],
+          event: 'room.left',
+          payload,
+        },
+      ]);
+
+      const sameMembers = await command(
+        'move-request',
+        'mover',
+        'game.move',
+        { direction: 'north' },
+        1,
+      );
+      expect(sameMembers.outcome).toMatchObject({
+        result: { moved: true, replayed: true, room: { id: 'market' } },
+      });
+      expect(sameMembers.events).toEqual(first.events);
+
+      await command('logout-alpha', 'alpha', 'game.logout', undefined);
+      const fewerMembers = await command(
+        'move-request',
+        'mover',
+        'game.move',
+        { direction: 'north' },
+        2,
+      );
+      expect(fewerMembers.outcome).toMatchObject({
+        result: { moved: true, replayed: true, room: { id: 'market' } },
+      });
+      expect(fewerMembers.events).toEqual([
+        {
+          type: 'event',
+          eventId: 'move-request:0',
+          targets: [{ kind: 'session', sessionId: 'player:beta' }],
+          event: 'room.left',
+          payload,
+        },
+      ]);
+    } finally {
+      if (harness === undefined) {
+        await backend.close();
+      } else {
+        await harness.stop();
+      }
+      database.remove();
+    }
+  });
 });
 
 describe('holder guard', () => {
