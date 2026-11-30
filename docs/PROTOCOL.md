@@ -1,0 +1,81 @@
+# PROTOCOL
+
+## 客户端线格式
+
+默认 `JsonCodec` 使用 JSON；替换 `Codec` 可改变编码。类型见 [`codec.ts`](../packages/core/src/shared/codec.ts)。
+
+| 帧       | 形状（`?` 表示可选）                        |
+| -------- | ------------------------------------------- |
+| 请求     | `{id, method, payload?}`                    |
+| 成功响应 | `{id, ok: true, result}`                    |
+| 失败响应 | `{id, ok: false, error: {code, message}}`   |
+| 事件     | `{kind: 'event', eventId, event, payload?}` |
+
+- 请求必须是对象，`id`、`method` 必须是非空字符串；请求与事件帧的 `payload` 均可省略，`payload`、`result` 与事件内容由业务解释。
+- 响应原样回填客户端 `id`，不带 `kind`；`ok` 必填，JSON 编码可省略值为 `undefined` 的 `result`。
+- 客户端 `id` 对应上下文的 `clientRequestId`，不是框架分配的 `requestId`，不得作为可信身份或唯一性凭据。
+- 事件不带请求的 `id`；`eventId` 为 `${requestId}:${index}`，`index` 从 0 开始。
+- 客户端忽略未知帧与未知事件名，不因事件帧断开连接。
+- `INVALID_ENVELOPE` 响应的 `id` 为 `''`；`FRAMEWORK_SHUTDOWN` 响应在输入可解码时回填 `id`，否则使用 `''`。
+
+## 进程间握手顺序
+
+Portal 是连接层进程，Server 是业务进程；IPC 消息类型见 [`protocol-messages.ts`](../packages/core/src/ipc/protocol-messages.ts)。
+
+### 启动与恢复
+
+1. Portal spawn Server，发送 `{type: 'hello'}`。
+2. Server 返回 `{type: 'prepared', pid}`；此时不打开存储、不注册 Extension、不执行 Handler。
+3. Portal 在写者屏障允许时发送 `{type: 'activate'}`。
+4. Server 初始化后端、校验能力并注册 Extension，安装请求处理器后返回 `{type: 'ready', pid, capabilities}`。
+5. Portal 收到 `ready` 后才投递请求；初次启动时也在此后开始接受连接。
+
+初次 `start()` 的总等待受 `startTimeoutMs` 限制，重试不延长总时限；自动恢复的每一代分别受同值握手时限约束。重复或不合阶段的屏障消息不推进握手，退役世代的消息不改变当前世代状态。
+
+### 版本切换
+
+1. 新 Server 完成 `hello → prepared`；切换期间的请求按容量与各自 deadline 缓冲，不再投递给旧 Server。
+2. Portal 与旧 Server 执行关闭握手，并确认旧进程退出；`closed`、kill 返回或退出等待超时均不能替代退出确认。
+3. Portal 向新 Server 发送 `activate`，等待 `ready`；prepared 与 ready 两段等待分别受 `startTimeoutMs` 限制。
+4. 新 Server 提升为当前进程，缓冲请求按同连接原顺序投递，目标 spawn 用于后续崩溃恢复。
+
+旧进程未退役时切换失败，继续使用旧进程；退役后失败，使用切换前的 spawn 恢复，但必须先确认所有可能持有存储的进程退出。
+
+### 关闭
+
+1. Portal 发送 `{type: 'shutdown', timeoutMs}`，声明 Server 排空请求与关闭后端的整体预算。
+2. Server 的有界关闭流程结束后发送 `{type: 'closed', reason: 'shutdown'}`，关闭 IPC 并退出；未激活的 Server 无需打开存储即可关闭。
+3. Portal 有界等待确认与进程退出，必要时 kill 后再次有界等待；仍无法确认退出则关闭失败，并保留写者屏障。
+
+`closed` 只表示有界关闭流程结束，不代表后端关闭成功或资源已释放。后端关闭失败或等待超时分别记录 `STORAGE_CLOSE_FAILED`、`STORAGE_CLOSE_TIMEOUT`，仍可能发送 `closed`；旧写者退出必须以进程退出观测为准。
+
+## 错误码语义
+
+失败响应中的 `error.code` 取框架码或显式 `BusinessError` 的业务码，`message` 不是稳定契约；驱动或运行时错误的偶然 `code` 不透传。
+
+| 码                           | 含义                                           |
+| ---------------------------- | ---------------------------------------------- |
+| `FRAMEWORK_TIMEOUT`          | 请求超过 deadline                              |
+| `FRAMEWORK_QUEUE_FULL`       | 连接输入队列或 Portal 未确认缓冲达到上限       |
+| `FRAMEWORK_SHUTDOWN`         | 请求因关闭未取得成功确认                       |
+| `FRAMEWORK_REPLAY_EXHAUSTED` | 重放额度用尽                                   |
+| `TRANSPORT_CLOSED`           | 请求因传输关闭而结束                           |
+| `TRANSPORT_SEND_FAILED`      | 结果无法写回                                   |
+| `INVALID_ENVELOPE`           | 入站帧无法解码为合法请求                       |
+| `UNKNOWN_METHOD`             | 未注册该 method                                |
+| `INTERNAL_ERROR`             | 内部失败、未声明的业务异常或结果编码失败       |
+| `AUTH_REQUIRED`              | Handler 要求 Session，但请求入口未携带 Session |
+| `FORBIDDEN`                  | 注入的 `authorize` 返回 false                  |
+
+`authorize` 抛错映射为 `INTERNAL_ERROR`。
+
+框架码由 [`WIRE_CODES`](../packages/core/src/shared/wire-codes.ts) 的显式集合判定，不按 `FRAMEWORK_` 前缀分类。其他日志诊断码不属于客户端错误码集合。
+
+默认 WebSocket 传输将 `connection-limit` 与 `event-backlog` 关闭原因映射为 `1013`；其他传输自行映射关闭动作。
+
+## 事件积压日志
+
+用于诊断 Portal 的事件缓冲积压。
+
+- `EVENT_BACKLOG_DISCONNECTED`：`code`、`reason`、`connectionId`、`buffer`、`closeReason`、`eventId`、`event`、`queuedEvents`、`queuedEventBytes`、`maxQueuedEvents`、`maxQueuedEventBytes`、`sessionId`。
+- `EVENT_BACKLOG_HIGH`：`code`、`bytes`、`frames`、`activeConnections`、`warnBytes`。

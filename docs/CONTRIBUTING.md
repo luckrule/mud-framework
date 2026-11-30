@@ -1,25 +1,19 @@
 # CONTRIBUTING
 
-本文件是参与本仓库必须满足的约束。项目定位见 `README.md`，架构与契约见 `docs/SPEC.md`；代码风格、依赖、strict、注释与文档写作约定见仓库根目录 `AGENTS.md`，本文件不重复。
+代码风格、依赖与写作约定见仓库根目录 `AGENTS.md`；产品承诺见 [INVARIANTS](INVARIANTS.md)，协议见 [PROTOCOL](PROTOCOL.md)。
 
 ## 开发环境
 
-Bun 版本以 `.bun-version` 为准，`package.json` 的 `engines` 给出最低要求。执行 `bun install` 安装依赖；`prepare` 会把 `core.hooksPath` 指向 `.githooks`，用了 `--ignore-scripts` 时手动执行 `git config core.hooksPath .githooks`。
+Bun 版本以 `.bun-version` 为准，最低要求见 `package.json` 的 `engines`。执行 `bun install` 安装依赖并由 `prepare` 启用 `.githooks`；使用 `--ignore-scripts` 时手动执行 `git config core.hooksPath .githooks`。
+
+PostgreSQL 后端测试需要 `MUD_TEST_POSTGRES_URL`、PostgreSQL 14+、`READ COMMITTED` 会话默认值，以及创建 / 删除测试表、终止自身连接的权限。
 
 ## 本地门禁
 
-门禁以 `sh scripts/ci.sh --skip-install` 为准：`pre-commit` 钩子自动执行它，CI 调用同一脚本；各步骤的命令定义见 `package.json`。
+`sh scripts/ci.sh --skip-install` 是完整门禁，pre-commit 与 CI 共用该脚本；单项命令见 `package.json`。框架核心测试不依赖真实数据库或网络，真实实现测试放在后端包、传输包或仓库级测试中。
 
-框架核心的测试 MUST NOT 依赖真实数据库或真实网络；真实实现只出现在后端包、传输包与仓库级测试中。
+## 提交与 PR
 
-## Issue 与分诊
+Conventional Commits 格式为 `<type>(<scope>): <中文主题>`，允许值与长度以 `.githooks/commit-msg` 为准；公共 API、线格式、接口签名或能力字段的破坏性变更在 type 或 scope 后加 `!`，不得夹在 `docs` 提交中。
 
-提交 issue 前先看 `docs/TRIAGE.md`。
-
-## 提交规范
-
-Conventional Commits，格式 `<type>(<scope>): <主题>`，主题用中文。`commit-msg` 钩子校验格式、允许的 `type`、标题长度与放行前缀，规则以 `.githooks/commit-msg` 为准。破坏性变更 MUST 在 `type` 或 `scope` 后加 `!`，包括公共 API 删除或改名、线格式变化、签名移除或改名；`commit-msg` 钩子只校验格式，语义由提交者负责。破坏性变更不得用 `docs:` 提交夹带 API 变更。
-
-## PR 流程
-
-PR 描述以 `.github/PULL_REQUEST_TEMPLATE.md` 为准，必须链接 issue（`Closes #123` 或 `Refs #123`）。类型与优先级只放在 issue 上；PR 的 draft/review/merged 状态即进度信号，不再额外同步 issue 标签。CI 未通过不合并。
+PR 描述使用 `.github/PULL_REQUEST_TEMPLATE.md` 并链接 issue（`Closes #123` 或 `Refs #123`），CI 未通过不合并；类型与优先级只维护在 issue，状态规则见 [TRIAGE](TRIAGE.md)。
