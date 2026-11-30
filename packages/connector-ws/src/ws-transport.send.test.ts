@@ -1,6 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 
-import type { TransportConnection } from 'mud-framework-core';
+import type {
+  TransportCloseReason,
+  TransportConnection,
+} from 'mud-framework-core';
 import {
   openClient,
   rejectionOf,
@@ -382,14 +385,66 @@ describe('WsTransport sends', () => {
     }
   });
 
+  test.each(['connection-limit', 'event-backlog'] as const)(
+    'maps the framework %s reason to WebSocket 1013',
+    async (reason) => {
+      const transport = new WsTransport();
+      await transport.start({
+        onConnect: () => undefined,
+        onMessage: () => undefined,
+        onDisconnect: () => undefined,
+      });
+      try {
+        const { connection, closes } = await fakeConnection(transport, () => 0);
+
+        await connection.close(reason);
+
+        expect(closes).toEqual([{ code: 1013, reason }]);
+      } finally {
+        await safeStop(transport);
+      }
+    },
+  );
+
+  test.each(['unknown-reason', 'toString'])(
+    'rejects unknown close reason "%s" without changing the connection or queue',
+    async (reason) => {
+      const transport = new WsTransport();
+      await transport.start({
+        onConnect: () => undefined,
+        onMessage: () => undefined,
+        onDisconnect: () => undefined,
+      });
+      try {
+        const { connection, closes } = await fakeConnection(
+          transport,
+          () => -1,
+        );
+        const blocked = tracked(connection.send('queued'));
+        expect(blocked.state()).toBe('pending');
+
+        const error = await rejectionOf(
+          connection.close(reason as TransportCloseReason),
+        );
+        expect(error.message).toBe(`unknown transport close reason: ${reason}`);
+
+        expect(closes).toEqual([]);
+        await settle();
+        expect(blocked.state()).toBe('pending');
+
+        await connection.close('event-backlog');
+
+        expect(closes).toEqual([{ code: 1013, reason: 'event-backlog' }]);
+        expect((await rejectionOf(blocked.promise)).message).toMatch(/closed/);
+      } finally {
+        await safeStop(transport);
+      }
+    },
+  );
+
   test('closes an overflowing connection with the send-backlog close code', async () => {
-    // The code is this transport's choice, not a SPEC MUST: SPEC 5.2 only says
-    // an exhausted outbound buffer MAY close with 1013. So the assertion is
-    // behavioral — the close the transport requests equals the constant it
-    // declares — rather than pinning the literal, which the admission path
-    // already pins for SPEC 6.1. A full buffer is what triggers the overflow,
-    // and a client in that state cannot read the close frame, so the socket is
-    // a double and the assertion is on what the transport asked for.
+    // An overflowing client cannot read the close frame, so a socket double
+    // records the transport's independent send-backlog policy.
     const transport = new WsTransport({
       maxQueuedFrames: 1,
       maxQueuedBytes: 1024 * 1024,

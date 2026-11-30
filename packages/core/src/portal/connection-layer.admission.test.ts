@@ -1,16 +1,19 @@
 import { describe, expect, test } from 'bun:test';
 
-import { CONNECTION_LIMIT_CLOSE_CODE } from '../shared/close-codes.ts';
 import { sessionHarness } from '../testing/connection-layer.ts';
 
 describe('ConnectionLayer connection admission (SPEC 6.1)', () => {
-  test('pins the close code to the value SPEC 6.1 mandates', () => {
-    // SPEC 6.1 says the admission refusal MUST pass `1013` (Try Again Later) to
-    // the transport. The behavioral test below compares against the constant so
-    // it reads in domain terms; on its own it would still pass if the constant
-    // were changed to any other number. This literal is the contract itself:
-    // changing it requires changing SPEC 6.1 first.
-    expect(CONNECTION_LIMIT_CLOSE_CODE).toBe(1013);
+  test('passes the semantic connection-limit reason to the transport', async () => {
+    const { transport, layer } = sessionHarness({ maxConnections: 1 });
+    await layer.start();
+
+    transport.connect('c1');
+    transport.connect('c2');
+
+    expect(transport.closedWith('c2')).toEqual({
+      reason: 'connection-limit',
+    });
+    await layer.stop();
   });
 
   test('refuses a new connection once maxConnections is reached', async () => {
@@ -22,10 +25,10 @@ describe('ConnectionLayer connection admission (SPEC 6.1)', () => {
     transport.connect('c1');
     transport.connect('c2');
 
-    // SPEC 6.1 mandates 1013 here; the constant names it.
+    // The framework passes its semantic reason; the transport chooses how to
+    // encode that reason on the wire.
     expect(transport.closedWith('c2')).toEqual({
-      code: CONNECTION_LIMIT_CLOSE_CODE,
-      reason: 'connection limit reached',
+      reason: 'connection-limit',
     });
     // The refused connection never reaches the executor or receives a frame.
     expect(controlled.requests).toEqual([]);
@@ -41,6 +44,7 @@ describe('ConnectionLayer connection admission (SPEC 6.1)', () => {
       level: 'warn',
       connectionId: 'c2',
       limit: 1,
+      closeReason: 'connection-limit',
     });
 
     // The admitted connection keeps working.

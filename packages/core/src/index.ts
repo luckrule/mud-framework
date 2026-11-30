@@ -45,6 +45,7 @@ export type {
 } from './server/extension.ts';
 export type {
   Transport,
+  TransportCloseReason,
   TransportConnection,
   TransportHandlers,
 } from './transport/types.ts';

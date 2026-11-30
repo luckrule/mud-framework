@@ -53,12 +53,14 @@ describe('FakeTransport', () => {
     expect(disconnected).toEqual([{ connection, reason: 'client quit' }]);
 
     const closing = transport.connect('c2');
-    await closing.close(1000, 'normal');
+    await closing.close('connection-limit');
     expect(transport.closedWith('c2')).toEqual({
-      code: 1000,
-      reason: 'normal',
+      reason: 'connection-limit',
     });
-    expect(disconnected[1]).toEqual({ connection: closing, reason: 'normal' });
+    expect(disconnected[1]).toEqual({
+      connection: closing,
+      reason: 'framework requested close: connection-limit',
+    });
   });
 
   test('records what the framework sends and holds one write in flight', async () => {

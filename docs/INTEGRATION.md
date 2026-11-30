@@ -30,7 +30,7 @@ Handler 默认使用 `access: 'session'`。缺少 Session 的请求以 `AUTH_REQ
 
 `ctx.emit` 面向当前请求的连接，`ctx.emitToSession` 面向写出时该 Session 的当前持有连接，`ctx.emitToSessions` 面向业务提供的 Session 列表；空列表是 no-op，重复 Session ID 会重复投递。列表成员资格、可见性与事件授权均由业务负责，框架不做事件授权。事件帧使用 `{kind:'event', eventId, event, payload}`，不携带请求的 `id`，也不替代 `{id, ok, ...}` 响应帧；客户端必须容忍未知事件名与事件帧，不能因此断开连接。
 
-`ServerProcessOptions.maxEventsPerRequest` 限制单请求的事件声明数量；三种发射方式共用额度，按请求重置，广播按一次发射计数，不按目标数计数。该配置必须是正的安全整数，非法值在启动期拒绝；未捕获的额度溢出会使请求以 `INTERNAL_ERROR` 失败，错误信息带实际配置值。上限增大会增加单请求事件量、IPC 传输量与缓冲占用，部署方须依据广播扇出、请求延迟与容器内存决定取值，而不能只按默认值推算容量。连接层的事件缓冲另有帧数与字节数上限，按各缓冲分别生效；新事件因帧数或字节数容量不足而无法入队时，以 `1013` 断开相应持有连接。Session 当前没有持有连接时，目标事件会被丢弃。客户端应重连并从业务权威状态恢复，不能继续依赖已经不完整的事件流。
+`ServerProcessOptions.maxEventsPerRequest` 限制单请求的事件声明数量；三种发射方式共用额度，按请求重置，广播按一次发射计数，不按目标数计数。该配置必须是正的安全整数，非法值在启动期拒绝；未捕获的额度溢出会使请求以 `INTERNAL_ERROR` 失败，错误信息带实际配置值。上限增大会增加单请求事件量、IPC 传输量与缓冲占用，部署方须依据广播扇出、请求延迟与容器内存决定取值，而不能只按默认值推算容量。连接层的事件缓冲另有帧数与字节数上限，按各缓冲分别生效；新事件因帧数或字节数容量不足而无法入队时，core 以 `event-backlog` 语义原因请求传输关闭相应持有连接，具体关闭编码由传输决定；默认 WebSocket 传输选择映射为 `1013`。Session 当前没有持有连接时，目标事件会被丢弃。客户端应重连并从业务权威状态恢复，不能继续依赖已经不完整的事件流。
 
 ## 健康与版本选择
 
@@ -58,7 +58,7 @@ Portal 崩溃会断开 Server 的 IPC 链路。Server 会在共享的中止预�
 
 **TLS 与认证各自独立。** 明文 WebSocket 不得暴露在不可信网络；部署方必须在不可信网络前终止 TLS，可由反向代理完成，也可由具体传输实现完成。证书、密钥与监听暴露面由选定的 TLS 终止方负责；反向代理应转发到回环地址，健康端点只应置于受保护网络或 TLS 之后。反向代理必须支持并正确转发 WebSocket Upgrade；仅完成 TLS 终止和普通 HTTP 转发不足以建立 WebSocket 连接。core 与 `WsTransport` 不承担 TLS，TLS 也不替代消费方的认证与授权策略。
 
-**连接数与请求缓冲是准入上限。** `ConnectionLayerOptions.maxConnections` 限制活跃连接数；达到上限的新连接以 `1013` 关闭，不进入请求处理。它不限制业务 Session 生命周期。`IpcExecutorOptions.maxPending` 限制 Portal 未确认请求总数，超限请求以 `FRAMEWORK_QUEUE_FULL` 拒绝；Server 未就绪时，每个请求仍受自己的 deadline 限制。
+**连接数与请求缓冲是准入上限。** `ConnectionLayerOptions.maxConnections` 限制活跃连接数；达到上限的新连接由 core 以 `connection-limit` 语义原因请求传输关闭，不进入请求处理。默认 WebSocket 传输将该原因映射为 `1013`，这是传输实现选择；其它传输自行决定等价动作。它不限制业务 Session 生命周期。`IpcExecutorOptions.maxPending` 限制 Portal 未确认请求总数，超限请求以 `FRAMEWORK_QUEUE_FULL` 拒绝；Server 未就绪时，每个请求仍受自己的 deadline 限制。
 
 **重启退避必须在计时器可表示范围内。** 显式 `maxRestartBackoffMs` 必须是安全整数，且不小于 `restartBackoffMs`，上限为 `2^31−1` 毫秒。Bun 会把超出该上限的定时器延时钳制为 1 毫秒，因此更大的值会颠倒等待意图。显式 `stableResetMs` 由调用方保证不小于 `timeoutMs` 与 `maxRestartBackoffMs`。
 

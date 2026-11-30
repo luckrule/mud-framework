@@ -6,8 +6,8 @@
 
 /**
  * One buffer that reached its bound and refused a frame (SPEC 3.8). The
- * connection owning the buffer is closed with `1013`, so the observation is
- * logged with the close rather than as a per-event drop.
+ * connection owning the buffer is closed with the `event-backlog` reason, so
+ * the observation is logged with the close rather than as a per-event drop.
  */
 export interface BacklogOverflow {
   /** Which buffer refused the frame; the other one is the bound's other scope. */

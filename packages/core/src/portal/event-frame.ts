@@ -64,11 +64,11 @@ export interface EventDeliveryHost {
     write: EventWrite,
   ) => QueueEventResult;
   /**
-   * Closes the connection owning an overflowing event buffer with `1013`
-   * (SPEC 3.8). Passed in rather than implemented here because the close has to
-   * mark the state before the transport reports the disconnect, so `onDisconnect`
-   * can tell a backlog close from a client leaving. Returns false when this
-   * connection is already being closed for backlog.
+   * Closes the connection owning an overflowing event buffer with the
+   * `event-backlog` reason (SPEC 3.8). Passed in rather than implemented here
+   * because the close must mark the state before the transport reports the
+   * disconnect, so `onDisconnect` can tell a backlog close from a client leaving.
+   * Returns false when this connection is already being closed for backlog.
    */
   readonly closeForBacklog: (
     state: ConnectionState,

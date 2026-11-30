@@ -3,7 +3,6 @@ import { Buffer } from 'node:buffer';
 
 import { withDeadline } from 'mud-framework-test-support';
 
-import { EVENT_BACKLOG_CLOSE_CODE } from '../shared/close-codes.ts';
 import type { ServerEvent } from '../shared/events.ts';
 import { parseFrame, sleep, tick } from '../testing/common.ts';
 import { sessionHarness } from '../testing/connection-layer.ts';
@@ -136,10 +135,9 @@ describe('ConnectionLayer event backlog bounds', () => {
       await tick();
 
       // The frame is not discarded: the connection that could not accept it is
-      // closed with 1013 (Try Again Later) so the client learns and reconnects.
+      // closed with the event-backlog reason so the client learns and reconnects.
       expect(h.transport.closedWith('c1')).toEqual({
-        code: EVENT_BACKLOG_CLOSE_CODE,
-        reason: 'server event backlog is full',
+        reason: 'event-backlog',
       });
       const disconnects = disconnectLines(h.logs());
       expect(disconnects).toHaveLength(1);
@@ -153,8 +151,9 @@ describe('ConnectionLayer event backlog bounds', () => {
         queuedEventBytes: frameBytes * 2,
         maxQueuedEvents,
         maxQueuedEventBytes,
-        closeCode: EVENT_BACKLOG_CLOSE_CODE,
+        closeReason: 'event-backlog',
       });
+      expect(disconnects[0]).not.toHaveProperty('closeCode');
       expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(1);
 
       // The frame already handed to the transport is left to its own outcome;
@@ -196,7 +195,7 @@ describe('ConnectionLayer event backlog bounds', () => {
       // The Session queue has no connection of its own, so the holder is the
       // connection to close.
       expect(h.transport.closedWith('c1')).toMatchObject({
-        code: EVENT_BACKLOG_CLOSE_CODE,
+        reason: 'event-backlog',
       });
       const disconnects = disconnectLines(h.logs());
       expect(disconnects).toHaveLength(1);
@@ -294,7 +293,7 @@ describe('ConnectionLayer event backlog bounds', () => {
     await tick();
 
     expect(h.transport.closedWith('c1')).toMatchObject({
-      code: EVENT_BACKLOG_CLOSE_CODE,
+      reason: 'event-backlog',
     });
     // The backlog close is not a client disconnect: the request keeps running.
     expect(h.controlled.started).toContain('hang');
@@ -336,7 +335,7 @@ describe('ConnectionLayer event backlog bounds', () => {
       h.controlled.emit(connectionEvent('e:1'));
       await tick();
       expect(h.transport.closedWith('c1')).toMatchObject({
-        code: EVENT_BACKLOG_CLOSE_CODE,
+        reason: 'event-backlog',
       });
       expect(h.controlled.finished).not.toContain('hang');
       h.controlled.release();
@@ -394,7 +393,7 @@ describe('ConnectionLayer event backlog bounds', () => {
     h.controlled.emit(connectionEvent('e:1'));
     await tick();
     expect(h.transport.closedWith('c1')).toMatchObject({
-      code: EVENT_BACKLOG_CLOSE_CODE,
+      reason: 'event-backlog',
     });
 
     h.controlled.release();
@@ -454,7 +453,7 @@ describe('ConnectionLayer event backlog bounds', () => {
     h.controlled.emit(connectionEvent('e:1', 'c1'));
     await tick();
     expect(h.transport.closedWith('c1')).toMatchObject({
-      code: EVENT_BACKLOG_CLOSE_CODE,
+      reason: 'event-backlog',
     });
 
     await withDeadline(
@@ -540,7 +539,7 @@ describe('ConnectionLayer event backlog bounds', () => {
     h.controlled.emit(connectionEvent('e:1'));
     await tick();
     expect(h.transport.closedWith('c1')).toMatchObject({
-      code: EVENT_BACKLOG_CLOSE_CODE,
+      reason: 'event-backlog',
     });
     held.release();
     await tick();
@@ -887,7 +886,7 @@ describe('ConnectionLayer event backlog bounds', () => {
     await tick();
 
     expect(h.transport.closedWith('c1')).toMatchObject({
-      code: EVENT_BACKLOG_CLOSE_CODE,
+      reason: 'event-backlog',
     });
     // One line for the close, not one per refused event: the shape that used to
     // write a warn per event.

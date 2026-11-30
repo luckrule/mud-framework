@@ -1,3 +1,6 @@
+/** Protocol codes belong to transports; core names only its own close causes. */
+export type TransportCloseReason = 'connection-limit' | 'event-backlog';
+
 export interface TransportConnection {
   /**
    * MUST be unique for the life of the ConnectionLayer, and MUST NOT be reused
@@ -14,7 +17,7 @@ export interface TransportConnection {
    * reach the caller as a rejection instead of disappearing into the stack.
    */
   send(payload: string | Uint8Array): Promise<void>;
-  close(code?: number, reason?: string): Promise<void>;
+  close(reason: TransportCloseReason): Promise<void>;
 }
 
 /**

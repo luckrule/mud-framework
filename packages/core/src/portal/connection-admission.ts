@@ -1,7 +1,3 @@
-import {
-  CONNECTION_LIMIT_CLOSE_CODE,
-  EVENT_BACKLOG_CLOSE_CODE,
-} from '../shared/close-codes.ts';
 import { messageOf } from '../shared/validation.ts';
 import {
   FRAMEWORK_QUEUE_FULL,
@@ -97,7 +93,11 @@ export function onConnect(
     // place a refusal has no side effect. The client is told to retry rather
     // than left waiting on a connection this layer will not serve.
     host.logger.warn(
-      { connectionId: connection.id, limit: host.maxConnections },
+      {
+        connectionId: connection.id,
+        limit: host.maxConnections,
+        closeReason: 'connection-limit',
+      },
       'connection refused: connection limit reached',
     );
     return closeRefused(host, connection);
@@ -127,10 +127,7 @@ async function closeRefused(
   connection: TransportConnection,
 ): Promise<void> {
   try {
-    await connection.close(
-      CONNECTION_LIMIT_CLOSE_CODE,
-      'connection limit reached',
-    );
+    await connection.close('connection-limit');
   } catch (error) {
     host.logger.warn(
       { connectionId: connection.id, reason: messageOf(error) },
@@ -142,13 +139,12 @@ async function closeRefused(
 /**
  * Closes the connection that owns an overflowing event buffer (SPEC 3.8).
  *
- * `close(1013)` is issued at once instead of waiting for the queue to drain:
- * the queue is full because the client is not reading, so draining is waiting
- * for the condition that caused the overflow. The overflow is not a client
- * disconnect, so `backlogClosed` marks the state before the transport reports
- * the close: `onDisconnect` must release the route and the queued frames but
- * leave requests already executing alone, and let their result fail to write
- * (`TRANSPORT_SEND_FAILED`).
+ * A close with the `event-backlog` reason is issued at once: waiting for the
+ * queue to drain waits for the non-reading client that caused the overflow.
+ * Because the overflow is not a client disconnect, `backlogClosed` marks the
+ * state before the transport reports the close: `onDisconnect` must release
+ * the route and queued frames but leave executing requests alone, and let
+ * their result fail to write (`TRANSPORT_SEND_FAILED`).
  *
  * `closed` is aborted here, at the decision, rather than waiting for that
  * report: a transport closes its socket synchronously but reports the close in
@@ -193,18 +189,16 @@ export function closeForBacklog(
       queuedEventBytes: overflow.queuedEventBytes,
       maxQueuedEvents: overflow.maxQueuedEvents,
       maxQueuedEventBytes: overflow.maxQueuedEventBytes,
-      closeCode: EVENT_BACKLOG_CLOSE_CODE,
+      closeReason: 'event-backlog',
     },
     'connection closed: server event backlog reached its bound',
   );
-  void state.connection
-    .close(EVENT_BACKLOG_CLOSE_CODE, 'server event backlog is full')
-    .catch((error: unknown) => {
-      host.logger.warn(
-        { connectionId: state.connection.id, reason: messageOf(error) },
-        'connection could not be closed after an event backlog overflow',
-      );
-    });
+  void state.connection.close('event-backlog').catch((error: unknown) => {
+    host.logger.warn(
+      { connectionId: state.connection.id, reason: messageOf(error) },
+      'connection could not be closed after an event backlog overflow',
+    );
+  });
   return true;
 }
 
