@@ -504,7 +504,6 @@ class ServerProcess {
     return {
       options: this.options,
       logger: this.logger,
-      channel: this.channel,
       shutdown: this.shutdown,
       activation: this.activation,
       beginStarting: () => {
@@ -516,7 +515,6 @@ class ServerProcess {
       enterShuttingDown: () => {
         this.enterShuttingDown();
       },
-      isShuttingDown: () => this.phase === 'shutting-down',
       isActive: () => this.phase === 'active',
       attach: (runtime, runner) => {
         this.runtime = runtime;
@@ -529,12 +527,6 @@ class ServerProcess {
         this.sendBarrier(message, what);
       },
       sendQuietly: (message, what) => this.sendQuietly(message, what),
-      onMessage: (raw) => {
-        this.onMessage(raw);
-      },
-      onChannelClose: (reason) => {
-        this.onChannelClose(reason);
-      },
       channelClosedError: (reason) => new ServerChannelClosedError(reason),
     };
   }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
-import { tick } from '../testing/common.ts';
+import type { StorageBackend } from '../storage/types.ts';
+import { rejectionOf, tick } from '../testing/common.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import {
   echoRegistration,
@@ -9,6 +10,7 @@ import {
   startServer,
   startupFailure,
 } from '../testing/server-process.ts';
+import { ServerStartupError } from './server-startup.ts';
 
 describe('runServerProcess startup', () => {
   test('sends ready with the backend declaration', async () => {
@@ -103,6 +105,62 @@ describe('runServerProcess startup', () => {
     const error = await startupFailure(harness.done);
 
     expect(error.reason).toContain('extension refused');
+    expect(messageTypes(harness.messages)).toEqual(['prepared']);
+  });
+
+  test('preserves the startup failure and closes storage when diagnostic fields throw', async () => {
+    const original = Object.defineProperty(
+      new ServerStartupError('extension refused'),
+      'reason',
+      {
+        get() {
+          throw new Error('diagnostic unavailable');
+        },
+      },
+    );
+    const backend = new MemoryStorageBackend();
+    const harness = startServer({
+      backend,
+      extensions: [
+        {
+          name: 'refusing',
+          register: () => {
+            throw original;
+          },
+        },
+      ],
+    });
+
+    const error = await rejectionOf(harness.done);
+
+    expect(() => backend.capabilities()).toThrow('storage backend is closed');
+    expect(error).toBe(original);
+    expect(messageTypes(harness.messages)).toEqual(['prepared']);
+  });
+
+  test('closes an opened backend when a startup throw rejects instanceof inspection', async () => {
+    const original = new Proxy(new Error('startup refused'), {
+      getPrototypeOf() {
+        throw new Error('prototype unavailable');
+      },
+    });
+    const inner = new MemoryStorageBackend();
+    const backend: StorageBackend = {
+      capabilities: () => {
+        throw original;
+      },
+      transaction: (fn) => inner.transaction(fn),
+      close: () => inner.close(),
+    };
+    const harness = startServer({ backend });
+
+    const error = await rejectionOf(harness.done);
+
+    expect(() => inner.capabilities()).toThrow('storage backend is closed');
+    expect(error).toMatchObject({
+      code: 'SERVER_STARTUP_FAILED',
+      reason: 'Unknown error',
+    });
     expect(messageTypes(harness.messages)).toEqual(['prepared']);
   });
 
