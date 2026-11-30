@@ -74,7 +74,7 @@ describe('IpcExecutor startTimeoutMs validation', () => {
   });
 
   test('rejects an explicit start timeout above the largest setTimeout delay', () => {
-    // Bun clamps a timer delay above 2^31-1 to 1ms (SPEC 3.8): the readiness
+    // Bun clamps a timer delay above 2^31-1 to 1ms: the readiness
     // watchdog would expire before the first handshake message could arrive.
     expect(() =>
       executorWith({ startTimeoutMs: MAX_TIMER_DELAY_MS + 1 }),

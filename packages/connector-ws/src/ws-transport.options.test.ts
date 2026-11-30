@@ -126,7 +126,7 @@ describe('WsTransport option validation', () => {
   );
 
   test('exposes the validated send bound so the layer can honour it', () => {
-    // SPEC 3.8: the connection layer holds a Session's serial slot at least as
+    // The connection layer holds a Session's serial slot at least as
     // long as this transport may take to fail a write, so the exposed value
     // must be the one the send queue actually uses.
     expect(createTransport({ sendTimeoutMs: 60_000 }).sendTimeoutMs).toBe(

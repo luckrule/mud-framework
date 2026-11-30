@@ -33,7 +33,7 @@ describe('runServerProcess two-phase activation', () => {
     expect(received(h.messages)).toEqual([
       { type: 'prepared', pid: process.pid },
     ]);
-    // INV-002: no storage is opened before the Portal asks for activation.
+    // No storage is opened before the Portal asks for activation.
     expect(h.created()).toBe(0);
     expect(registered).toEqual([]);
     await h.stop();

@@ -774,8 +774,8 @@ describe('ConnectionLayer server events', () => {
     h.transport.connect('c1');
 
     // The frame must already be handed to the transport for this to be a send
-    // failure: a frame still queued when its connection closes is a drop
-    // (SPEC 3.8), not a transport failure.
+    // failure: a frame still queued when its connection closes is a drop,
+    // not a transport failure.
     const write = h.transport.holdSends('c1');
     h.controlled.emit(event());
     await write.entered;
@@ -895,9 +895,9 @@ describe('ConnectionLayer event write scheduling', () => {
     await tick();
 
     // Request work wins whenever both are ready, and each completion hands the
-    // queue head one turn. SPEC 3.8 only promises bounded event waiting, so this
-    // exact interleaving pins the current one-turn-per-request policy rather
-    // than a contract; retuning that policy changes this expectation.
+    // queue head one turn. This exact interleaving pins the current
+    // one-turn-per-request policy rather than a contract; retuning that policy
+    // changes this expectation.
     expect(frameLabels(h.transport, 'c1')).toEqual([
       'bind',
       'e:0',
@@ -999,10 +999,10 @@ describe('ConnectionLayer event write scheduling', () => {
       h.logs().filter((line) => line.code === 'TRANSPORT_SEND_FAILED'),
     ).toEqual([]);
     // The frame was between buffers when shutdown ran: out of the Session
-    // queue, not yet in c2's connection queue. SPEC 3.8 names in-hand frames
-    // explicitly, so this one must appear in the single summary line. It is not
-    // a connection queue's frame, so `connections` stays 0 (SPEC 3.8 excludes
-    // Session queues and in-hand frames from that count).
+    // queue, not yet in c2's connection queue. This in-hand frame must appear
+    // in the single summary line. It is not a connection queue's frame, so
+    // `connections` stays 0 (Session queues and in-hand frames are excluded
+    // from that count).
     const summary = h
       .logs()
       .filter((line) => line.code === 'EVENT_BACKLOG_DISCARDED');

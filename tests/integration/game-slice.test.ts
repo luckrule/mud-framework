@@ -395,7 +395,7 @@ describe('game slice over a real Portal and Server', () => {
         await aliceAgain.call<InventoryResult>('game.inventory');
       expect(inventoryAgain.items.map((item) => item.id)).toContain('bread');
 
-      // The old connection no longer holds the Session (SPEC 3.2): a session
+      // The old connection no longer holds the Session: a session
       // Handler is refused before it executes.
       const stale = await alice.call('game.look').then(
         () => undefined,

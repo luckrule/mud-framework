@@ -256,7 +256,7 @@ describe('version switch with real processes', () => {
 
         expect(newPid).not.toBe(oldPid);
         // The switch waits for the old process's exit before it activates the
-        // new one (INV-002), so by the time it resolves the pid must be gone.
+        // new one, so by the time it resolves the pid must be gone.
         expectGone(oldPid);
         expect(isProcessAlive(newPid)).toBe(true);
       } catch (error) {

@@ -6,13 +6,13 @@ import { parseFrame, tick } from '../testing/common.ts';
 import { sessionHarness } from '../testing/connection-layer.ts';
 
 /**
- * The response write shares the event write's bound (SPEC 3.8). Without it a
+ * The response write shares the event write's bound. Without it a
  * frame the client never reads would hold the connection's single writer — and,
  * because the reply is part of the request work, the Session's terminal barrier
  * — forever, which no `sendTimeoutMs: Infinity` transport may turn into a
  * process-wide stall.
  */
-describe('ConnectionLayer response write bound (SPEC 3.8, 5.4)', () => {
+describe('ConnectionLayer response write bound', () => {
   test('a result write that never settles is bounded and recorded', async () => {
     const h = sessionHarness({ eventSendTimeoutMs: 10 });
     await h.layer.start();
@@ -29,7 +29,7 @@ describe('ConnectionLayer response write bound (SPEC 3.8, 5.4)', () => {
       .filter((line) => line.code === 'TRANSPORT_SEND_FAILED');
     expect(failures).toHaveLength(1);
     expect(failures[0]).toMatchObject({
-      // Degraded channel, not a failed request (SPEC 7.1): the request's
+      // Degraded channel, not a failed request: the request's
       // success is unchanged, so this is a warning like the event path.
       level: 'warn',
       connectionId: 'c1',
@@ -76,7 +76,7 @@ describe('ConnectionLayer response write bound (SPEC 3.8, 5.4)', () => {
     await held.entered;
 
     // c2 takes s1 over while c1's request is still unfinished, then queues a
-    // request behind the barrier that request holds (INV-004). Only the bounded
+    // request behind the barrier that request holds. Only the bounded
     // reply can release it.
     h.transport.connect('c2');
     await h.transport.receive('c2', '{"id":"b2","method":"bind"}');

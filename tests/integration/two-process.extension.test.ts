@@ -27,7 +27,7 @@ describe('two-process extensions', () => {
       const socket = await openClient(url);
       try {
         // SQLite declares `concurrency: single`, so the pooled-only extension
-        // was never registered and its handler does not exist (SPEC 4.3).
+        // was never registered and its handler does not exist.
         const pooled = await callOnSocket(socket, {
           id: 'pooled',
           method: 'pooled.ping',
@@ -78,7 +78,7 @@ describe('two-process extensions', () => {
     let failure: unknown;
     try {
       const outcome = await settleWithin(started, 2000);
-      // SPEC 6.2 step 2 refuses the process before `ready`, so Portal must
+      // Startup refuses the process before `ready`, so Portal must
       // never see a ready Server and must fail the start.
       expect(outcome).toBe('rejected');
       expect(serverPids(portal.logs)).toEqual([]);

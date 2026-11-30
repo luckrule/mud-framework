@@ -39,7 +39,7 @@ import type { LogCapture, Portal } from './support/two-process-harness.ts';
  * and `close()` can interrupt it. The unit tests drive these through the
  * in-memory pair; here the staged process is a real Bun child whose exit, stderr
  * tail and pid are observable from outside, which is the only way to prove the
- * cleanup actually leaves nothing behind (INV-002).
+ * cleanup actually leaves nothing behind.
  */
 const REQUEST_TIMEOUT_MS = 10_000;
 const SWITCH_TIMEOUT_MS = 15_000;
@@ -228,8 +228,8 @@ describe('version switch failure paths with real processes', () => {
         const newPid = lastPid(portal.logs, 'replacement server ready');
         expect(newPid).not.toBe(oldPid);
         expect(isProcessAlive(newPid)).toBe(true);
-        // The switch waits for the old process's exit before it promotes
-        // (INV-002), so a resolving switch means the pid is already gone.
+        // The switch waits for the old process's exit before it promotes,
+        // so a resolving switch means the pid is already gone.
         expect(isProcessAlive(oldPid)).toBe(false);
 
         expect(
@@ -724,7 +724,7 @@ describe('version switch failure paths with real processes', () => {
         const stagedPid = lastPid(portal.logs, READY_TIMEOUT_WARN);
         evidencePids.push(stagedPid);
         // The abandoned process must be killed, not merely abandoned: the
-        // rollback may only start once its exit is confirmed (INV-002).
+        // rollback may only start once its exit is confirmed.
         await gone(stagedPid);
 
         await until(
@@ -820,7 +820,7 @@ describe('version switch failure paths with real processes', () => {
 
         expect(portal.executor.health().state).toBe('closed');
         // `close()` owns the cleanup after an abort: it must not return while
-        // the activated replacement may still hold storage (INV-002).
+        // the activated replacement may still hold storage.
         await gone(oldPid);
         await gone(stubPid);
 

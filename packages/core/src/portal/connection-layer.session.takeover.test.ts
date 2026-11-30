@@ -7,7 +7,7 @@ import {
   sessionHarness,
 } from '../testing/connection-layer.ts';
 
-describe('ConnectionLayer session routing (SPEC 3.2, INV-004)', () => {
+describe('ConnectionLayer session routing', () => {
   test('a displaced connection sends new requests without the session held by its successor', async () => {
     const { transport, dispatcher, layer } = await harness({ timeoutMs: 5000 });
     const entered = Promise.withResolvers<void>();
@@ -209,7 +209,7 @@ describe('ConnectionLayer session routing (SPEC 3.2, INV-004)', () => {
 
     const next = transport.receive('c2', '{"id":"4","method":"next"}');
     await sleep(10);
-    // SPEC 3.2: the new connection's next request must not start while the
+    // The new connection's next request must not start while the
     // old connection still has work without a terminal state.
     expect(controlled.started).toEqual(['bind', 'hang', 'bind']);
 
@@ -422,7 +422,7 @@ describe('ConnectionLayer session routing (SPEC 3.2, INV-004)', () => {
     await lateLogin;
 
     // c1's success is explicit binding, so it takes the Session back even
-    // though c2 is the current holder (SPEC 3.2).
+    // though c2 is the current holder.
     expect(lastFrame(transport, 'c1')).toEqual({
       id: '1',
       ok: true,
@@ -438,7 +438,7 @@ describe('ConnectionLayer session routing (SPEC 3.2, INV-004)', () => {
     });
 
     // The take-over changed only the route: c2's unfinished request still gates
-    // the Session, so c1's next request must wait for it (INV-004).
+    // the Session, so c1's next request must wait for it.
     const next = transport.receive('c1', '{"id":"4","method":"identity"}');
     await sleep(10);
     expect(started).toEqual([]);
@@ -491,7 +491,7 @@ describe('ConnectionLayer session routing (SPEC 3.2, INV-004)', () => {
     await logoutEntered.promise;
 
     // c2 takes the Session over while c1's logout handler is still running, so
-    // c1 no longer holds it when the success is applied (SPEC 3.2).
+    // c1 no longer holds it when the success is applied.
     transport.connect('c2');
     await transport.receive('c2', '{"id":"3","method":"login"}');
     releaseLogout.resolve();

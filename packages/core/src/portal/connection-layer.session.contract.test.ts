@@ -14,7 +14,7 @@ import {
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import { ConnectionLayer } from './connection-layer.ts';
 
-describe('ConnectionLayer session routing (SPEC 3.2, INV-004)', () => {
+describe('ConnectionLayer session routing', () => {
   test('passes the bound session to the executor on the next request', async () => {
     const { transport, layer, controlled } = sessionHarness();
     await layer.start();
@@ -27,7 +27,7 @@ describe('ConnectionLayer session routing (SPEC 3.2, INV-004)', () => {
 
     expect(controlled.requests).toHaveLength(2);
     expect(controlled.requests[0]?.sessionId).toBeUndefined();
-    // SPEC 7.1: the Session is the context's only source, so it must reach
+    // The Session is the context's only source, so it must reach
     // the executor rather than stay in this layer's routing table.
     expect(controlled.requests[1]?.sessionId).toBe('s1');
     await layer.stop();
@@ -52,7 +52,7 @@ describe('ConnectionLayer session routing (SPEC 3.2, INV-004)', () => {
 
     await transport.receive('c1', '{"id":"1","method":"bind"}');
 
-    // SPEC 7.1: request lines name the Session. Successful requests are not
+    // Request lines name the Session. Successful requests are not
     // logged here, so the observable line is the binding itself — it belongs
     // to the request that declared it and carries the id it just bound.
     const bound = logs().filter((line) => line.msg === 'session bound');
@@ -156,7 +156,7 @@ describe('ConnectionLayer session routing (SPEC 3.2, INV-004)', () => {
         error: { code: 'FRAMEWORK_SHUTDOWN' },
       });
       // The request had taken its queue seat, so its refusal is correlatable
-      // with the entry id minted for it (SPEC 7.3).
+      // with the entry id minted for it.
       const refused = logs().filter(
         (entry) =>
           entry.msg === 'request refused' &&

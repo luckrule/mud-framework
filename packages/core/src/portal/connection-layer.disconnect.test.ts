@@ -126,7 +126,7 @@ describe('ConnectionLayer disconnect', () => {
     const connection = transport.connect('c1');
     // The connection is still tracked, but the write itself fails. The request
     // already failed on its own; an unwritable reply is a degraded channel, not
-    // a second failure, so it is a warning (SPEC 3.8, 7.1).
+    // a second failure, so it is a warning.
     connection.send = () => Promise.reject(new Error('socket is broken'));
 
     await transport.receive('c1', '{"id":"r1","method":"echo"}');
@@ -274,7 +274,7 @@ describe('ConnectionLayer disconnect', () => {
 
     const inFlight = transport.receive('c1', '{"id":"r1","method":"pending"}');
     await entered.promise;
-    // SPEC 3.6: a connection closing mid-request cancels it, so the handler's
+    // A connection closing mid-request cancels it, so the handler's
     // later writes are rejected and its transaction rolls back.
     await transport.disconnect('c1', 'client left');
     gate.resolve();
@@ -287,7 +287,7 @@ describe('ConnectionLayer disconnect', () => {
 
   test('aborts ctx.signal when a disconnect cancels the request', async () => {
     // The full path, not just the executor call: onDisconnect → executor.cancel
-    // → dispatcher.cancel → expiry.controller.abort (SPEC 3.6). A handler that
+    // → dispatcher.cancel → expiry.controller.abort. A handler that
     // only listens to the signal must be woken, not left waiting.
     const { transport, dispatcher } = await harness();
     const entered = Promise.withResolvers<void>();

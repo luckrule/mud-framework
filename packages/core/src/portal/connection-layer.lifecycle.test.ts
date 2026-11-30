@@ -266,7 +266,7 @@ describe('ConnectionLayer lifecycle', () => {
 
     await layer.start();
 
-    // SPEC 6.2 step 3: no input before the backend is ready, so the transport
+    // No input before the backend is ready, so the transport
     // must not start first.
     expect(order).toEqual(['executor', 'transport']);
     await layer.stop();
@@ -295,7 +295,7 @@ describe('ConnectionLayer lifecycle', () => {
 
     expect(error.message).toMatch(/never became ready/);
     // A listener that accepted input for a backend that never started would be
-    // exactly what SPEC 6.2 step 3 forbids.
+    // exactly what the readiness barrier forbids.
     expect(transportStarted).toBe(false);
   });
 

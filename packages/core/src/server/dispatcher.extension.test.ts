@@ -78,7 +78,7 @@ describe('Dispatcher handler metadata', () => {
       throw new Error('expected the handler log line');
     }
     // An absent field, not `extension: undefined`: a JSON line must not claim
-    // an ownership it does not have (SPEC 7.1).
+    // an ownership it does not have.
     expect(Object.hasOwn(line, 'extension')).toBe(false);
   });
 });

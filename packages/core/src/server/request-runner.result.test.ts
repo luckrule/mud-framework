@@ -292,7 +292,7 @@ describe('RequestRunner', () => {
       .logs()
       .filter((line) => line.msg === 'request completed');
     expect(completed).toHaveLength(1);
-    // An absent field, not `extension: undefined` (SPEC 7.1).
+    // An absent field, not `extension: undefined`.
     expect(completed[0]).not.toHaveProperty('extension');
   });
 });

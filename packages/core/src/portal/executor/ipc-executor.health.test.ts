@@ -148,7 +148,7 @@ describe('IpcExecutor health', () => {
       const error = await rejectionOf(closing);
 
       expect(error.message).toMatch(/could not confirm/);
-      // The only observable signal that a writer may still be alive (INV-002):
+      // The only observable signal that a writer may still be alive:
       // reporting `closed` here would erase it.
       expect(h.executor.health()).toEqual({ state: 'blocked', ready: false });
     } finally {

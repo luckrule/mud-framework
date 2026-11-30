@@ -29,7 +29,7 @@ describe('IpcExecutor handshake', () => {
 
     const outcomePromise = h.executor.execute(request({ requestId: 'req-1' }));
     await flushTicks();
-    // The recovery barrier (SPEC 6.2): queued, not failed, not dropped.
+    // The recovery barrier: queued, not failed, not dropped.
     expect(server.received).toHaveLength(2);
 
     server.send(readyMessage());
@@ -118,7 +118,7 @@ describe('IpcExecutor handshake', () => {
     const closing = h.executor.close();
     // `close()` sets `closing` before its first await, so this lands inside the
     // window the branch guards: nothing may open storage while the Portal is
-    // closing, because there would be nowhere to drain it (INV-002).
+    // closing, because there would be nowhere to drain it.
     server.send(preparedMessage());
     await flushTicks();
     await closing;
@@ -136,7 +136,7 @@ describe('IpcExecutor handshake', () => {
     );
 
     // Not a silent wait for the deadline: nothing was ever spawned, and that
-    // must be visible in the outcome and the logs (SPEC 6.2 step 3).
+    // must be visible in the outcome and the logs.
     expect(failureOf(outcome).code).toBe('INTERNAL_ERROR');
     expect(failureOf(outcome).message).toContain('never started');
     expect(h.servers).toHaveLength(0);

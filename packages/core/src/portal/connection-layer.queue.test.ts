@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { isRecord, parseFrame, sleep } from '../testing/common.ts';
 import { harness, sessionHarness } from '../testing/connection-layer.ts';
 
-describe('ConnectionLayer bounded input queue (SPEC 3.5)', () => {
+describe('ConnectionLayer bounded input queue', () => {
   test('malformed frames consume the same bounded backlog without changing reply order or session binding', async () => {
     const { transport, dispatcher, layer, logs } = await harness({
       maxQueuedPerConnection: 1,
@@ -88,7 +88,7 @@ describe('ConnectionLayer bounded input queue (SPEC 3.5)', () => {
     expect(created).toEqual([]);
 
     const first = transport.receive('c1', '{"id":"r0","method":"next"}');
-    // SPEC 7.3: minted on entry, before the request waits for its turn.
+    // Minted on entry, before the request waits for its turn.
     expect(created).toEqual(['req-1']);
     await first;
     expect(controlled.requests[0]?.requestId).toBe('req-1');

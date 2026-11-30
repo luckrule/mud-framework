@@ -77,7 +77,7 @@ describe('ConnectionLayer event dispatch under load', () => {
     expect(h.layer.health().eventBacklog).toMatchObject({ frames: 4 });
 
     // The queued frames die with the connection; the writing frame is not
-    // interrupted (it may already be on the wire, SPEC 3.8).
+    // interrupted (it may already be on the wire).
     await h.transport.disconnect('c1');
     await tick();
 

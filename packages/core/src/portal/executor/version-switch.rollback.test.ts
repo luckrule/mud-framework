@@ -114,7 +114,7 @@ describe('IpcExecutor switchTo', () => {
   test('does not restart the previous version until the activated replacement is gone', async () => {
     // The replacement received `activate` (so it may have opened storage) but
     // never answered `ready`. The restart must wait for its exit, or two
-    // processes would briefly write to the same storage (INV-002).
+    // processes would briefly write to the same storage.
     const h = switchable({ startTimeoutMs: 40, killExits: false });
     await started(h);
 
@@ -220,7 +220,7 @@ describe('IpcExecutor switchTo', () => {
   });
 
   test('does not restart until the lost previous process has exited', async () => {
-    // The old process lost its link but survived the kill (INV-002): it may
+    // The old process lost its link but survived the kill: it may
     // still hold storage, so the rollback restart must wait for its exit like
     // the crash path does, instead of launching a second writer beside it.
     const h = switchable({
@@ -484,7 +484,7 @@ describe('IpcExecutor switchTo', () => {
     await flushTicks();
     const outcome = h.executor.execute(request({ requestId: 'after' }));
     await flushTicks();
-    // The in-flight request is replayed to the new generation (SPEC 6.5), so it
+    // The in-flight request is replayed to the new generation, so it
     // precedes the fresh one.
     expect(requestIds(restarted)).toEqual(['in-flight', 'after']);
     restarted.send(successMessage('in-flight', 'replayed'));

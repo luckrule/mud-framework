@@ -279,7 +279,7 @@ describe('IpcExecutor result', () => {
     await flushTicks();
 
     // The result carries no echo, so it names no Session; the pending entry is
-    // gone, so correlation falls back to the stable requestId (SPEC 7.3).
+    // gone, so correlation falls back to the stable requestId.
     const late = h.logs().find((line) => line.msg === 'late result discarded');
     expect(late).toBeDefined();
     expect(late).not.toHaveProperty('sessionId');
@@ -352,7 +352,7 @@ describe('IpcExecutor result', () => {
   });
 
   test('works without a logger option, using the default stdout logger', async () => {
-    // The default must be observable (SPEC §7.1, INV-013): an executor that is
+    // The default must be observable: an executor that is
     // silent unless the caller injects a logger leaves crash, replay and
     // shutdown events invisible in the documented minimal setup. This asserts
     // the default is usable; the stdout side effect is the intended behaviour.

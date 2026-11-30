@@ -133,7 +133,7 @@ describe('SessionRouter ownership', () => {
     bind('c1', 's1');
 
     // The old connection no longer holds anything, but the Session is routed:
-    // releasing it here would detach the successor (SPEC 3.2).
+    // releasing it here would detach the successor.
     expect(router.unbind('c1', 's1')).toBe('unbound');
     expect(router.sessionOf('c1')).toBeUndefined();
     bind('c2', 's1');
@@ -246,7 +246,7 @@ describe('SessionRouter ownership', () => {
     router.unbind('c1');
     expect(router.sessionOf('c1')).toBeUndefined();
     // A different connection takes the Session while the first request is
-    // still running: the terminal barrier must outlive the route (INV-004).
+    // still running: the terminal barrier must outlive the route.
     bind('c2', 's1');
     let newStarted = false;
     const newRun = router.run('c2', new AbortController().signal, async () => {

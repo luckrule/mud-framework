@@ -47,7 +47,7 @@ describe('IpcExecutor restart', () => {
     void h.executor.execute(request({ requestId: 'req-1' }));
 
     // The pipe dies but the process is still alive: restarting beside it would
-    // leave two storage writers (INV-002).
+    // leave two storage writers.
     first.closeChannel();
     await flushTicks();
 
@@ -64,7 +64,7 @@ describe('IpcExecutor restart', () => {
 
   test('waits for the process to exit before restarting after a lost channel', async () => {
     // The replacement must not open storage while the old process is still
-    // holding it (INV-002). A kill that has not taken effect yet is the exact
+    // holding it. A kill that has not taken effect yet is the exact
     // window this covers.
     const h = harness({ timeoutMs: 5000, killExits: false });
     const first = await started(h);
@@ -90,8 +90,8 @@ describe('IpcExecutor restart', () => {
     const first = await started(h);
 
     // An unobservable exit means "the process may still be alive". Treating it
-    // as gone would skip the only kill and start a second writer beside it
-    // (INV-002), so the defensive kill must still run.
+    // as gone would skip the only kill and start a second writer beside it,
+    // so the defensive kill must still run.
     first.unobservableExit();
     await flushTicks();
 

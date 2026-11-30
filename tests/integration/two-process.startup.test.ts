@@ -281,7 +281,7 @@ describe('two-process startup and stop', () => {
       await portal.layer.stop();
 
       // A Server still running here would keep writing to the storage it no
-      // longer exclusively owns (INV-002).
+      // longer exclusively owns.
       expect(isProcessAlive(pid)).toBe(false);
     } catch (error) {
       failure = error;

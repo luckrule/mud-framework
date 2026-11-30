@@ -67,7 +67,7 @@ describe('IpcExecutor switchTo', () => {
     newServer.send(successMessage('buffered', 'from-new'));
     expect(await buffered).toEqual({ ok: true, result: 'from-new' });
 
-    // INV-002: `activate` reached the replacement only after the old process
+    // `activate` reached the replacement only after the old process
     // had closed and exited, never while it still held storage.
     const oldTypes = messagesOf(serverAt(h, 0)).map((message) => message.type);
     expect(oldTypes).toContain('shutdown');
@@ -143,7 +143,7 @@ describe('IpcExecutor switchTo', () => {
   });
 
   test('waits for the old process to exit before activating the replacement', async () => {
-    // The core INV-002 guard: `closed` is not an exit. With a process that
+    // The core single-writer guard: `closed` is not an exit. With a process that
     // acknowledges the shutdown and then lingers, `activate` must not go out
     // until the exit is observed (or the kill lands).
     jest.useFakeTimers();
@@ -292,7 +292,7 @@ describe('IpcExecutor switchTo', () => {
 
   test('replays a request that was in flight on the old generation to the new one', async () => {
     // Delivered to the old process and never answered, so it is still
-    // unacknowledged when the switch completes. SPEC 6.5: it must be replayed
+    // unacknowledged when the switch completes. It must be replayed
     // to the new generation, with a bumped replayCount, rather than dropped.
     const h = switchable();
     const old = await started(h);

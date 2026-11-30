@@ -51,7 +51,7 @@ describe('IpcExecutor logger safety', () => {
 
     expect(error.message).toMatch(/failed to start/);
     // The Server that never handshook must still be abandoned, not left as an
-    // orphan writer (INV-002).
+    // orphan writer.
     expect(serverAt(h, 0).killCount).toBeGreaterThanOrEqual(1);
     await h.executor.close();
   }, 2000);

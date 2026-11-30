@@ -142,7 +142,7 @@ describe('ConnectionWriter abort dispatch', () => {
   test('drops a frame queued after the connection already aborted, unwritten', async () => {
     const { state, host, backlog } = dispatchHarness();
     // The backlog close aborts without releasing the route, so delivery can
-    // still resolve this holder and queue onto its writer (SPEC 3.8).
+    // still resolve this holder and queue onto its writer.
     state.closed.abort();
 
     let writes = 0;
