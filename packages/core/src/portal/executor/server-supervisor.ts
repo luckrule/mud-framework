@@ -66,7 +66,7 @@ export class ServerSupervisor {
   /**
    * Set when a close could not confirm every exit. Unlike `pendingRecovery` it
    * is never lifted by a late exit: the close is already terminal, and the
-   * unconfirmed writer is exactly what health must keep reporting (INV-002).
+   * unconfirmed writer is exactly what health must keep reporting.
    */
   private closeBlocked = false;
   /** Separates the first start from a restart when deriving health. */
@@ -94,7 +94,7 @@ export class ServerSupervisor {
     return this.handshakeDone;
   }
 
-  /** Recovery is stopped by an unconfirmed writer exit (INV-002). */
+  /** Recovery is stopped by an unconfirmed writer exit. */
   get recoveryBlocked(): boolean {
     return (
       this.pendingRecovery?.blocked === true ||
@@ -147,7 +147,7 @@ export class ServerSupervisor {
       'server did not become ready before the start timeout',
     );
     // A Server that is up but never handshook has no owner any more; leaving it
-    // running would be an orphan writer (INV-002).
+    // running would be an orphan writer.
     const server = this.slot.server;
     if (server !== undefined && this.slot.clearIfCurrent(server)) {
       this.abandonServer(server);
@@ -216,7 +216,7 @@ export class ServerSupervisor {
     if (!server.exited) {
       // The link died but the process may still be running: it can no longer
       // be reached or asked to stop, and restarting beside it would give the
-      // storage two writers (INV-002). Kill before spawning a replacement, and
+      // storage two writers. Kill before spawning a replacement, and
       // wait for it to actually go: SIGKILL returning is not the process
       // releasing its storage.
       this.logger.warn(
@@ -226,7 +226,7 @@ export class ServerSupervisor {
       killQuietly(server, this.logger);
     }
     if (this.slot.isTerminal) {
-      // SPEC 6.3: no restart while shutting down; nothing can complete these.
+      // No restart while shutting down; nothing can complete these.
       this.ledger.failAllPending(
         FRAMEWORK_SHUTDOWN,
         'server process exited during shutdown',
@@ -390,7 +390,7 @@ export class ServerSupervisor {
    * Applies the backend's declared request ceiling to the buffered requests.
    * Only ever tightens: a later Server declaring a longer ceiling must not
    * extend a deadline the Portal already promised, or a crash loop could keep a
-   * request alive past its original ceiling (SPEC 3.4).
+   * request alive past its original ceiling.
    */
   adoptCeiling(declaredMaxDurationMs: number): void {
     this.ceilingMs = effectiveTimeoutMs(
@@ -456,7 +456,7 @@ export class ServerSupervisor {
     this.closeBlocked = false;
   }
 
-  /** An unconfirmed exit must keep health reporting `blocked` (INV-002). */
+  /** An unconfirmed exit must keep health reporting `blocked`. */
   blockRecoveryBarrier(): void {
     this.closeBlocked = true;
   }

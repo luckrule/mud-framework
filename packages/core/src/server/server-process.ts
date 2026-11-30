@@ -43,7 +43,7 @@ export class ServerChannelClosedError extends Error {
 }
 
 /**
- * Where the two-phase activation has got to (ADR-0007). Only `active` may run
+ * Where the two-phase activation has got to. Only `active` may run
  * requests; `shutting-down` is terminal for the rest of the process's life.
  */
 type Phase =
@@ -54,18 +54,18 @@ type Phase =
   | 'shutting-down';
 
 /**
- * The Server side of the two-process split (ADR-0002): it owns Extensions,
- * handler execution and the only storage writer (INV-002).
+ * The Server side of the two-process split: it owns Extensions,
+ * handler execution and the only storage writer.
  *
- * Startup is two-phase (ADR-0007): `hello` is answered with `prepared` while no
+ * Startup is two-phase: `hello` is answered with `prepared` while no
  * storage exists, and only `activate` runs `startServer` (backend, capability
  * self-check, Extensions, `ready`). A Portal that never activates never makes
  * this process a writer, which is what lets a replacement Server be spawned
  * before the old one released storage.
  *
  * A library function rather than an entry point, because the Extension and the
- * backend belong to the business and the framework ships neither (INV-016,
- * SPEC 4.1): the business entry file calls this with its own backend and its own
+ * backend belong to the business and the framework ships neither:
+ * the business entry file calls this with its own backend and its own
  * registrations.
  *
  * The returned promise is the exit signal, since a library must not call
@@ -111,7 +111,7 @@ class ServerProcess {
   /**
    * True once input that arrived before `ready` has been reported. A request or
    * a cancel before the barrier means the timing is broken, and logging every
-   * one of them would scale the log volume with the request rate (SPEC 7.1).
+   * one of them would scale the log volume with the request rate.
    * One flag for both: they are the same fault.
    */
   private preReadyInputLogged = false;
@@ -200,7 +200,7 @@ class ServerProcess {
   }
 
   /**
-   * Waits for the handshake and then for activation (ADR-0007). The channel
+   * Waits for the handshake and then for activation. The channel
    * may buffer what arrived before registration, so the handlers go in first.
    *
    * The parent watch goes in here rather than after `ready`: a prepared Server
@@ -249,7 +249,7 @@ class ServerProcess {
       // would let the caller exit the process while that close is in flight.
       return;
     }
-    // ADR-0007: before activation there is no storage to drain, but `run()` is
+    // Before activation there is no storage to drain, but `run()` is
     // parked on `activation.promise`, so rejecting it is what makes the process
     // return instead of outliving the Portal that started it. Closing the link
     // is what lets the event loop empty; without it an orphan lingers.
@@ -258,9 +258,9 @@ class ServerProcess {
   }
 
   /**
-   * Answers the handshake without touching storage (ADR-0007). Nothing that
+   * Answers the handshake without touching storage. Nothing that
    * can write exists at this point, which is what keeps a prepared Server from
-   * competing with the one it is meant to replace (INV-002).
+   * competing with the one it is meant to replace.
    */
   private beginPrepare(): void {
     this.phase = 'preparing';
@@ -370,10 +370,10 @@ class ServerProcess {
   }
 
   /**
-   * A request before `ready` cannot run: no backend and no handler exist yet
-   * (ADR-0007), and the Portal must not deliver before the barrier (SPEC 6.2).
+   * A request before `ready` cannot run: no backend and no handler exist yet,
+   * and the Portal must not deliver before the barrier.
    * It is ignored, and the fault is recorded once per Portal generation so the
-   * log volume does not track the request rate (SPEC 7.1).
+   * log volume does not track the request rate.
    */
   private onRequest(message: RequestMessage): void {
     const runner = this.runner;
@@ -446,7 +446,7 @@ class ServerProcess {
       );
       return;
     }
-    // ADR-0007: before activation there is no storage to drain or close, so an
+    // Before activation there is no storage to drain or close, so an
     // orderly close is just the announcement and the link.
     this.phase = 'shutting-down';
     this.logger.info(
@@ -474,8 +474,8 @@ class ServerProcess {
     const runtime = this.runtime;
     const runner = this.runner;
     if (runtime === undefined || runner === undefined) {
-      // ADR-0007: no storage is open before `ready`, so failing here cannot
-      // leave a second writer behind (INV-002). During `starting` the run
+      // No storage is open before `ready`, so failing here cannot
+      // leave a second writer behind. During `starting` the run
       // itself closes whatever it just opened; rejecting here as well would let
       // the caller exit the process while that close is still in flight.
       this.logger.error(

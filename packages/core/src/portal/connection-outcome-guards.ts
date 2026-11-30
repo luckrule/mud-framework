@@ -6,7 +6,7 @@ import { INTERNAL_ERROR } from '../shared/wire-codes.ts';
  * A guard, not a normaliser. The executor is outside code, so a returned object
  * is not proof of the field the caller reads: a bare `{ok:false}` would throw on
  * `outcome.error.code` after the `execute()` try/catch and drop the request with
- * no frame at all (SPEC 3.5). Repairing a malformed outcome is not this layer's
+ * no frame at all. Repairing a malformed outcome is not this layer's
  * job: anything shaped wrongly is a framework failure, not a client-visible
  * business result.
  */
@@ -34,7 +34,7 @@ export function isExecutorOutcome(value: unknown): value is ExecutorOutcome {
 /**
  * The same strictness as the IPC parser: a malformed change must not reach the
  * router, where a bad id or an unknown type would silently misroute a later
- * request (SPEC 3.7).
+ * request.
  */
 export function isSessionChange(value: unknown): value is SessionChange {
   if (!isRecord(value)) {

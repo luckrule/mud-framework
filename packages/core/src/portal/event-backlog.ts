@@ -1,7 +1,7 @@
 import type { Logger } from '../logging/types.ts';
 import type { ConnectionBuffer } from './connection-buffer.ts';
 
-/** Point-in-time totals reported by `ConnectionLayer.health()` (SPEC 6.6). */
+/** Point-in-time totals reported by `ConnectionLayer.health()`. */
 export interface EventBacklogSnapshot {
   /** Connection event queues that currently hold frames. */
   readonly connections: number;
@@ -13,7 +13,7 @@ export interface EventBacklogSnapshot {
   /** Their encoded size, in the same unit as `maxQueuedEventBytes`. */
   readonly bytes: number;
   /**
-   * Connections closed because a buffer reached its bound (SPEC 3.8), since the
+   * Connections closed because a buffer reached its bound, since the
    * layer started; shutdown discards and other event drops do not count.
    */
   readonly backlogDisconnects: number;
@@ -29,7 +29,7 @@ export interface EventBacklogOptions {
 }
 
 /**
- * Aggregate of every event buffer the layer holds (SPEC 6.6). Buffers report
+ * Aggregate of every event buffer the layer holds. Buffers report
  * their own additions and removals instead of the layer walking the admission
  * table: a connection removed on disconnect keeps draining a queue it already
  * accepted frames into, and those frames still occupy memory.
@@ -96,8 +96,8 @@ export class EventBacklog {
   }
 
   /**
-   * Records one connection closed because a buffer reached its bound (SPEC
-   * 3.8). The snapshot's `backlogDisconnects` reports this count.
+   * Records one connection closed because a buffer reached its bound.
+   * The snapshot's `backlogDisconnects` reports this count.
    */
   recordBacklogDisconnect(): void {
     this.backlogDisconnects += 1;
@@ -113,7 +113,7 @@ export class EventBacklog {
   }
 
   /**
-   * Warns once per episode, not once per frame (SPEC 3.8). Rearming the moment
+   * Warns once per episode, not once per frame. Rearming the moment
    * the total looks empty is not enough: handing a frame from a Session queue
    * to a connection queue subtracts it and adds it back in two separate calls,
    * so a single in-flight frame makes the total dip to zero in between. A

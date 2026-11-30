@@ -26,8 +26,8 @@ export interface SwitchBarrier {
 
 /**
  * How long a failed switch waits for a replacement that already died to report
- * its exit. Bounded because the exit is evidence for INV-002 but the stderr tail
- * is only a diagnostic: an unobservable exit must not delay the rejection.
+ * its exit. Bounded because the exit confirms storage was released but the stderr
+ * tail is only a diagnostic: an unobservable exit must not delay the rejection.
  */
 const SWITCH_STDERR_GRACE_MS = 250;
 
@@ -65,7 +65,7 @@ export interface SwitchOperation {
   /**
    * Processes this switch killed or abandoned without observing their exit.
    * They may still hold storage, so no restart may begin until each is
-   * confirmed gone — the same gate the crash path applies (INV-002).
+   * confirmed gone — the same gate the crash path applies.
    */
   exitsPending: ServerState[];
   /** True once the replacement was promoted to the current Server. */
@@ -114,9 +114,9 @@ export interface SwitchDeps {
 }
 
 /**
- * The `switchTo` sequence (ADR-0007): stage a replacement, retire the previous
+ * The `switchTo` sequence: stage a replacement, retire the previous
  * process, activate the replacement, promote it — in that order, because the
- * order is what keeps two processes from opening the same storage (INV-002).
+ * order is what keeps two processes from opening the same storage.
  *
  * Split from the executor so the four steps and their two failure boundaries
  * live in one place: everything executor-specific (the process factory, the
@@ -133,7 +133,7 @@ export class VersionSwitch {
 
   /**
    * Replaces the Server process with one built from `spawn` without dropping
-   * the recovery barrier (ADR-0007, INV-002).
+   * the recovery barrier.
    *
    * The order is the whole point and cannot be rearranged: spawn and wait for
    * `prepared` (no storage is opened yet), retire the current process and wait
@@ -141,7 +141,7 @@ export class VersionSwitch {
    * prepared Server is not a writer, so it may exist beside the old one; an
    * activated one is, so `activate` must never be sent while the old process
    * could still hold storage. Requests keep arriving during the switch and stay
-   * in the unacknowledged buffer (SPEC 6.5) — they are delivered to the new
+   * in the unacknowledged buffer — they are delivered to the new
    * generation once it is ready, not failed.
    *
    * Failure before the old process is retired leaves it serving and rejects the
@@ -299,7 +299,7 @@ export class VersionSwitch {
         );
         if (op.activated) {
           // The switch's abort path only kills; `close()` must confirm this
-          // exit itself before it returns (INV-002).
+          // exit itself before it returns.
           this.recordAbandoned(staged);
         }
       }
@@ -383,7 +383,7 @@ export class VersionSwitch {
   /**
    * Stops the current Server and waits until it is known to be gone. Nothing is
    * activated until this resolves true: `closed` says the Server finished
-   * writing, and the exit wait is what says the storage is released (INV-002).
+   * writing, and the exit wait is what says the storage is released.
    */
   private async retirePrevious(op: SwitchOperation): Promise<boolean> {
     const previous = op.previous;
@@ -443,7 +443,7 @@ export class VersionSwitch {
       // Killed but its exit could not be observed. It cannot be treated as
       // serving any more, so the switch fails and rolls back — but the restart
       // waits for this exit like the crash path does, because the process may
-      // still hold storage (INV-002).
+      // still hold storage.
       op.failure = new Error(
         'previous server process did not exit before the switch',
       );
@@ -468,7 +468,7 @@ export class VersionSwitch {
       op.failure = new Error('the replacement was never spawned');
       return;
     }
-    // INV-002: retained processes from earlier failures also block activation,
+    // Retained processes from earlier failures also block activation,
     // even when this switch confirmed its own previous process's exit.
     try {
       this.deps.slot.assertNoOtherLiveServer(staged);
@@ -628,7 +628,7 @@ export class VersionSwitch {
       // Never promoted: no storage the Portal owns, so abandoning it cannot
       // leave a writer behind — unless `activate` already went out, in which
       // case the process may have opened storage and its exit must be awaited
-      // before any restart (INV-002).
+      // before any restart.
       abandoned = staged;
       this.abandonStaged(staged);
       op.staged = undefined;
@@ -771,7 +771,7 @@ export class VersionSwitch {
   /**
    * Remembers a process whose exit this switch has not observed. It may still
    * hold storage, so the rollback restart must wait for it, exactly like the
-   * crash path waits for the process it just killed (INV-002).
+   * crash path waits for the process it just killed.
    */
   private recordPendingExit(op: SwitchOperation, server: ServerState): void {
     if (!server.exited && !op.exitsPending.includes(server)) {
@@ -801,7 +801,7 @@ export class VersionSwitch {
    * observing their exit: the previous one when it vanished mid-switch, and the
    * replacement if it already received `activate`. The restart is deferred
    * until each is confirmed gone, mirroring the crash path, so no two processes
-   * write to the same storage (INV-002).
+   * write to the same storage.
    */
   private rollbackToPrevious(pendingExits: readonly ServerState[]): void {
     if (this.deps.slot.isTerminal) {

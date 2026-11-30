@@ -5,7 +5,7 @@ import { assertTimerDelay, clampTimerDelay } from '../shared/validation.ts';
 import type { Transport } from '../transport/types.ts';
 
 /**
- * Floor for the shutdown waits in SPEC 6.3: request drain and transport stop
+ * Floor for the shutdown waits: request drain and transport stop
  * use it directly; the executor close wait takes the larger of this and the
  * executor's close budget plus EXECUTOR_CLOSE_SLACK_MS. 10s covers a healthy
  * commit or rollback with room to spare, and is short enough that a deploy
@@ -24,7 +24,7 @@ export const EXECUTOR_CLOSE_SLACK_MS = 1000;
 
 /**
  * Slack added to a transport's declared send bound to form this layer's write
- * bound (SPEC 3.8): one downlink write, an event frame and a response frame
+ * bound: one downlink write, an event frame and a response frame
  * alike.
  *
  * The transport's bound is the one that can explain a stalled write: its own
@@ -40,7 +40,7 @@ export const EVENT_SEND_SLACK_MS = 250;
 
 /**
  * The bound on one downlink write when neither the caller nor the transport
- * supplies one (SPEC 3.8): an event frame and a response frame alike.
+ * supplies one: an event frame and a response frame alike.
  * `Transport.sendTimeoutMs` is optional, so this case is reachable: without a
  * bound, a send that never settles would pin the Session's serial slot, and with
  * it the connection's single writer and the Session's terminal barrier, forever.
@@ -69,32 +69,32 @@ export interface ConnectionLayerOptions {
   /**
    * Defaults to `randomUUID`. The id is minted here, not in the executor,
    * because a request enters the framework at this boundary and every log line
-   * about it — including a failed execution — must carry the same id (SPEC 7.3).
+   * about it — including a failed execution — must carry the same id.
    */
   createRequestId?: () => string;
   /**
-   * Requests allowed to wait on one connection, excluding the one executing
-   * (SPEC 3.5). Defaults to `DEFAULT_MAX_QUEUED_PER_CONNECTION`; the request
+   * Requests allowed to wait on one connection, excluding the one executing.
+   * Defaults to `DEFAULT_MAX_QUEUED_PER_CONNECTION`; the request
    * that would exceed it is refused with `FRAMEWORK_QUEUE_FULL`. Must be a
    * positive integer, so at least one waiting request is allowed; `0` is
    * invalid.
    */
   maxQueuedPerConnection?: number;
   /**
-   * Server events allowed to wait in one event buffer (SPEC 3.8). The bound
+   * Server events allowed to wait in one event buffer. The bound
    * applies to each connection's event queue and to each Session's pending
    * queue separately, not to a per-connection total. Defaults to
    * `DEFAULT_MAX_QUEUED_EVENTS`. Must be a positive integer.
    */
   maxQueuedEvents?: number;
   /**
-   * The same bound in encoded frame bytes (SPEC 3.8), with the same per-queue
+   * The same bound in encoded frame bytes, with the same per-queue
    * scope. Defaults to `DEFAULT_MAX_QUEUED_EVENT_BYTES`. Must be a positive
    * integer.
    */
   maxQueuedEventBytes?: number;
   /**
-   * Aggregate event bytes above which the layer warns once (SPEC 3.8). The
+   * Aggregate event bytes above which the layer warns once. The
    * per-queue bounds cap one slow reader each; this one observes what all of
    * them together hold, which is what the deployment has to fit in memory.
    * Defaults to `DEFAULT_EVENT_BACKLOG_WARN_BYTES`. Must be a positive integer.
@@ -106,7 +106,7 @@ export interface ConnectionLayerOptions {
   eventBacklogWarnBytes?: number;
   /**
    * Ceiling on each shutdown wait: draining in-flight requests, closing the
-   * executor and stopping the transport (SPEC 6.3). Defaults to
+   * executor and stopping the transport. Defaults to
    * `DEFAULT_STOP_TIMEOUT_MS`. Must be a finite number of at least 1, no greater
    * than the largest usable timer delay; a longer value would be clamped to 1ms
    * and drop every queued request instead of waiting for it.
@@ -121,7 +121,7 @@ export interface ConnectionLayerOptions {
    */
   shutdownTimeoutMs?: number;
   /**
-   * Connections this layer admits at once (SPEC 6.1). Defaults to
+   * Connections this layer admits at once. Defaults to
    * `DEFAULT_MAX_CONNECTIONS`. This is an admission cap, not a business
    * Session lifetime limit: a connection beyond it is closed with the
    * `connection-limit` reason before any request on it is read. Must be a
@@ -130,12 +130,12 @@ export interface ConnectionLayerOptions {
   maxConnections?: number;
   /**
    * Upper bound on one downlink write: a Server event frame and a response
-   * frame alike (SPEC 3.8). Defaults to the transport's declared
+   * frame alike. Defaults to the transport's declared
    * `Transport.sendTimeoutMs` plus `EVENT_SEND_SLACK_MS` when that declaration
    * is a finite number of at least 1, and to `UNDECLARED_EVENT_SEND_TIMEOUT_MS`
    * otherwise. Deriving the bound from the transport keeps the Session's serial
    * slot held until the transport itself would fail the write, so the slot is
-   * never released while a frame is still being written (SPEC 3.8). The slack
+   * never released while a frame is still being written. The slack
    * makes this bound strictly wider than the transport's, so a stalled write is
    * reported by the transport's own timeout rather than by this layer's
    * fallback.
@@ -149,7 +149,7 @@ export interface ConnectionLayerOptions {
    *
    * It bounds the write, not the disconnect: once a frame is being written an
    * abort does not release the Session's serial slot, because the bytes may
-   * already be on the wire (SPEC 3.8).
+   * already be on the wire.
    */
   eventSendTimeoutMs?: number;
 }

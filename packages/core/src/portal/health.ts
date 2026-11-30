@@ -15,8 +15,8 @@ export type ConnectionHealthState =
   | 'stopped';
 
 /**
- * A point-in-time view of the connection layer and the executor behind it
- * (SPEC 6.6). It goes stale immediately and is meant for deployment probes,
+ * A point-in-time view of the connection layer and the executor behind it.
+ * It goes stale immediately and is meant for deployment probes,
  * not for admitting individual requests.
  */
 export interface ConnectionHealth {
@@ -26,7 +26,7 @@ export interface ConnectionHealth {
   readonly connections: number;
   readonly executor: ExecutorHealth;
   /**
-   * Event buffers across every connection and Session (SPEC 6.6).
+   * Event buffers across every connection and Session.
    * `backlogDisconnects` counts connections closed for backlog, so a probe can
    * tell sustained backpressure from the one-off discard line at shutdown.
    */

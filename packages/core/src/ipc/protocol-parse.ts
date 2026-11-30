@@ -24,7 +24,7 @@ import { KNOWN_TYPES } from './protocol-messages.ts';
  * an exception there is logged and dropped by the runtime. Dropping it would
  * turn a malformed message into "the request never gets a result", which is
  * indistinguishable from a hung Server. A `reason` string is always produced so
- * the caller can log a diagnosable field (SPEC 7.1).
+ * the caller can log a diagnosable field.
  *
  * Extra fields are not part of the parsed result: the parser reads the known
  * fields and checks them strictly, so anything else stays out of the message
@@ -108,7 +108,7 @@ function buildRequest(raw: Record<string, unknown>): RequestMessage {
     type: 'request',
     requestId: readString(raw, 'request', 'requestId', true),
     connectionId: readString(raw, 'request', 'connectionId', true),
-    // Optional correlation key (SPEC 7.3): an IPC `request` message may omit
+    // Optional correlation key: an IPC `request` message may omit
     // it; a present-but-empty value is still rejected.
     clientRequestId: readClientRequestId(raw, 'request', 'clientRequestId'),
     sessionId: readOptionalString(raw, 'request', 'sessionId'),
@@ -134,8 +134,8 @@ function buildEvent(raw: Record<string, unknown>): EventMessage {
 /**
  * Strict like `readSessionChange`: a bad kind or an empty id must be refused
  * here, because a permissive target would make the Portal log a delivery
- * failure for an event that was malformed on the wire (ADR-0008). One
- * emission is one non-empty target list (ADR-0009); a single-target emission
+ * failure for an event that was malformed on the wire. One
+ * emission is one non-empty target list; a single-target emission
  * is a one-element list.
  */
 function readEventTargets(
@@ -205,7 +205,7 @@ function buildResult(raw: Record<string, unknown>): ResultMessage {
     requestSessionId,
     ok: true,
     result: raw.result,
-    // Absent means "no Session change" (SPEC 2), so it is passed through as
+    // Absent means "no Session change", so it is passed through as
     // `undefined` rather than defaulted to an empty object.
     sessionChange: readSessionChange(raw, 'result', 'sessionChange'),
   };
@@ -214,7 +214,7 @@ function buildResult(raw: Record<string, unknown>): ResultMessage {
 /**
  * Strict by construction: a malformed change must be refused here, because a
  * permissive parse would let a bad `sessionId` or an unknown change type reach
- * the Portal's routing table (SPEC 3.7).
+ * the Portal's routing table.
  */
 function readSessionChange(
   raw: Record<string, unknown>,
@@ -327,7 +327,7 @@ function readOptionalString(
 }
 
 /**
- * Absence is allowed, an empty string is not (SPEC 7.3). The type check stays
+ * Absence is allowed, an empty string is not. The type check stays
  * separate so a non-string still reports "a string" rather than the empty-id
  * wording; `isValidClientRequestId` owns only the empty-string rule.
  */

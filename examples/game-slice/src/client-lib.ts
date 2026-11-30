@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
  *
  * The split matters: an event frame has no response `id`, so treating every
  * frame as a response would leave requests pending forever and lose events.
- * Unknown frames are ignored (SPEC 5.4).
+ * Unknown frames are ignored.
  */
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;

@@ -82,7 +82,7 @@ export interface IpcExecutorOptions {
    * An explicit value must be an integer number of milliseconds from 1 to
    * `MAX_TIMER_DELAY_MS`, checked at construction. That range check does not
    * cover the relation to the cap or the request timeout, and an explicit
-   * value bypasses the default formula: the caller still owns it (ADR-0004).
+   * value bypasses the default formula: the caller still owns it.
    */
   stableResetMs?: number;
   /**
@@ -112,7 +112,7 @@ export interface IpcExecutorOptions {
   maxPending?: number;
   /**
    * Defaults to a JSON logger writing to stdout with
-   * `component: 'ipc-executor'` bindings (SPEC §7.1). Supplying one only
+   * `component: 'ipc-executor'` bindings. Supplying one only
    * redirects where the events go; observability does not depend on it.
    */
   logger?: Logger;

@@ -32,7 +32,7 @@ export interface TransportHandlers {
   /**
    * May return a promise so the transport can await delivery: ordered
    * processing needs the handler's completion, and the execution model is
-   * async throughout (SPEC 3).
+   * async throughout.
    */
   onMessage(
     connection: TransportConnection,
@@ -48,7 +48,7 @@ export interface TransportHandlers {
  * The four things a transport owns: accept, deliver inbound, write outbound,
  * close. Portal owns Session routing, input buffering and replay; Server's
  * Dispatcher owns framework access checks. Authentication, authorization policy
- * and login flows belong to the consumer (SPEC 3.7, 5.2).
+ * and login flows belong to the consumer.
  */
 export interface Transport {
   /**
@@ -56,7 +56,7 @@ export interface Transport {
    * that bounds its sends MAY expose it so the framework can bound a Server
    * event write at least as loosely. That keeps the Session's serial slot held
    * until the transport itself fails, instead of releasing it while a frame is
-   * still being written and letting the next event overtake it (SPEC 3.8).
+   * still being written and letting the next event overtake it.
    *
    * Absent means "no declaration"; the layer then uses its own configuration.
    */

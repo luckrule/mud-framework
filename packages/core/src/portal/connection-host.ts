@@ -16,7 +16,7 @@ export interface LayerHost extends EventDeliveryHost {
   readonly connections: Map<string, ConnectionState>;
   readonly maxConnections: number;
   readonly maxQueuedPerConnection: number;
-  /** Mints the framework request id at the moment a request enters (SPEC 7.3). */
+  /** Mints the framework request id at the moment a request enters. */
   readonly createRequestId: () => string;
   readonly executor: RequestExecutor;
   /**

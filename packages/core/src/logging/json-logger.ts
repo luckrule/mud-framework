@@ -18,7 +18,7 @@ function createLevelState(level: LogLevel = 'info'): LevelState {
 
 /**
  * One JSON object per line on stdout. Hand-written on purpose: a structured
- * logger is a dozen lines of `JSON.stringify`, and ADR-0001 keeps the runtime
+ * logger is a dozen lines of `JSON.stringify`, and the runtime stays
  * dependency-free.
  *
  * Levels are filtered before formatting, so a filtered event costs one integer

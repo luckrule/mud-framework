@@ -16,20 +16,20 @@ import { enqueueSessionEvent } from './session-event-queue.ts';
  * The entry point of event delivery: it dispatches one Server emission by
  * target. A connection-addressed event joins that connection's writer
  * directly; a Session-addressed one goes through the Session's serial queue,
- * so it keeps emission order across a takeover (SPEC 3.8).
+ * so it keeps emission order across a takeover.
  */
 
 /**
- * Delivers one Server emission (ADR-0008), best-effort: every failure is a
+ * Delivers one Server emission, best-effort: every failure is a
  * warn line, none is thrown, and nothing is buffered for a retry. Each target
- * on the emission is delivered on its own path; a broadcast (ADR-0009) is one
+ * on the emission is delivered on its own path; a broadcast is one
  * emission delivered to every Session on its target list.
  *
  * The emission is encoded once before delivery, and every target hands that
  * same frame to its transport: one payload, one string allocation, N
  * deliveries. A failure to encode therefore loses the emission for all
  * targets at once and is reported once, naming the first target and the
- * count (SPEC 7.1); per-target failures later stay per-target.
+ * count; per-target failures later stay per-target.
  *
  * The write joins the target connection's event queue rather than calling
  * `send` directly. The Server sends a result and then its events on IPC, but
@@ -39,7 +39,7 @@ import { enqueueSessionEvent } from './session-event-queue.ts';
  *
  * Ordering between events is narrower than "the order the Server emitted them".
  * Events addressed to the same Session are serialized by that Session's queue,
- * so they keep emission order even across a takeover (SPEC 3.8). A
+ * so they keep emission order even across a takeover. A
  * connection-target event only shares its connection's event queue, so on one
  * connection a connection-target event and a Session-target event are not
  * guaranteed to appear in emission order.
@@ -79,11 +79,11 @@ function deliverEncoded(
       );
       return Promise.resolve();
     }
-    // A connection id is the address itself (SPEC 5.2), so it stays pinned even
+    // A connection id is the address itself, so it stays pinned even
     // when the Session that used to live there moves on.
     if (state.closed.signal.aborted) {
-      // Already closed: queuing it would only fail the write later, and SPEC
-      // 3.8 calls a closed target a drop rather than a transport failure.
+      // Already closed: queuing it would only fail the write later, and a
+      // closed target is a drop rather than a transport failure.
       warnDropped(
         host,
         event,
@@ -109,7 +109,7 @@ function deliverEncoded(
       });
       if (!closing) {
         // The connection was already being closed for backlog, so this frame
-        // has nowhere to go: a closed target is a drop (SPEC 3.8).
+        // has nowhere to go: a closed target is a drop.
         warnDropped(
           host,
           event,

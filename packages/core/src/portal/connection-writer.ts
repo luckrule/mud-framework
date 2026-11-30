@@ -26,12 +26,12 @@ export interface QueuedRequest {
 export interface QueuedRequestIdentity {
   readonly requestId: string;
   readonly method: string;
-  /** The client's correlation id (SPEC 7.3), omitted when there is none. */
+  /** The client's correlation id, omitted when there is none. */
   readonly clientRequestId?: string;
 }
 
 export interface ConnectionWriterOptions {
-  /** Frames allowed to wait on this connection before it is closed (SPEC 3.8). */
+  /** Frames allowed to wait on this connection before it is closed. */
   readonly maxQueuedEvents: number;
   /** The same bound in encoded frame bytes. */
   readonly maxQueuedEventBytes: number;
@@ -40,7 +40,7 @@ export interface ConnectionWriterOptions {
   /** Records a failed drain turn, which must not go unreported. */
   readonly logger: Logger;
   /**
-   * The connection's close signal (SPEC 3.8). One listener for the queue
+   * The connection's close signal. One listener for the queue
    * cancels every frame still waiting, replacing the per-frame listeners the
    * delivery path used to register; a frame whose write already started is
    * left to its own send bound.
@@ -49,11 +49,11 @@ export interface ConnectionWriterOptions {
 }
 
 /**
- * The single writer of one connection (SPEC 3.8). Request work — input
+ * The single writer of one connection. Request work — input
  * admission through the result write — is one scheduling unit, and a queue of
  * waiting request work runs before queued events. After each completed request
  * one queued event is released, so a busy connection cannot starve its events.
- * That is an implementation choice, not part of the contract (SPEC 3.8 only
+ * That is an implementation choice, not part of the contract (which only
  * promises that event waiting is bounded).
  *
  * Separating the queues is what lets a result overtake an event frame that has
@@ -71,7 +71,7 @@ export class ConnectionWriter {
   private readonly backlog: EventBacklog;
   private readonly logger: Logger;
   /**
-   * The write bound every bounded write on this connection shares (SPEC 3.8).
+   * The write bound every bounded write on this connection shares.
    * Single-writer means at most one request reply or event frame is in flight,
    * which is the one-concurrent-wait premise `WriteBound.wait` needs.
    */
@@ -101,7 +101,7 @@ export class ConnectionWriter {
   }
 
   /**
-   * Cancels every frame still waiting when the connection closes (SPEC 3.8).
+   * Cancels every frame still waiting when the connection closes.
    * The queue holds only frames whose write has not started — a started frame
    * is shifted out before its turn — and `cancel` skips the settled ones, so
    * the walk lands exactly where the per-frame listeners used to.
@@ -134,7 +134,7 @@ export class ConnectionWriter {
   }
 
   /**
-   * Drops every request that has not started, for shutdown (SPEC 6.3). Work
+   * Drops every request that has not started, for shutdown. Work
    * already shifted out of the queue keeps running: it may have committed, and
    * interrupting it is not what a bounded drain is allowed to do.
    *
@@ -160,7 +160,7 @@ export class ConnectionWriter {
   /**
    * Queues one encoded event frame behind the request work. Refused at either
    * bound instead of growing: the caller closes the connection, because only it
-   * knows which buffer overflowed and which connection owns it (SPEC 3.8).
+   * knows which buffer overflowed and which connection owns it.
    */
   enqueue(event: EventWrite): QueueEventResult {
     if (
@@ -190,7 +190,7 @@ export class ConnectionWriter {
   /**
    * Marks a still-queued frame cancelled. A no-op once the write started: an
    * abort must not release the Session's serial slot while a frame that may
-   * already be on the wire is being written (SPEC 3.8).
+   * already be on the wire is being written.
    */
   cancel(event: EventWrite): void {
     if (event.started || event.settled) {
@@ -203,7 +203,7 @@ export class ConnectionWriter {
   /**
    * Drops every frame that has not started writing. A frame already handed to
    * the transport is not interrupted: its outcome is bounded by the write's own
-   * send timeout, and shutdown does not spend its budget on events (SPEC 3.8).
+   * send timeout, and shutdown does not spend its budget on events.
    */
   discardQueued(): { frames: number; bytes: number } {
     let frames = 0;
@@ -285,7 +285,7 @@ export class ConnectionWriter {
       await event.run();
     } finally {
       // Counted from acceptance until the frame settles, so a write in flight
-      // stays visible to the bounds and to health (SPEC 3.8, 6.6).
+      // stays visible to the bounds and to health.
       this.release(event.bytes);
     }
   }

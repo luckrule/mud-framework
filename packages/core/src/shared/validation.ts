@@ -75,7 +75,7 @@ export function toError(error: unknown): Error {
 /**
  * Largest delay `setTimeout` accepts. Bun clamps anything above it to 1ms, so a
  * derived bound that overflowed this would release the writer almost at once —
- * the opposite of what the bound is for (SPEC 3.8). Shared by production
+ * the opposite of what the bound is for. Shared by production
  * validation and the option tests so both name the same ceiling.
  */
 export const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -169,7 +169,7 @@ export function assertTimerDelay(
 }
 
 /**
- * Validation for the client correlation key (SPEC 7.3).
+ * Validation for the client correlation key.
  *
  * The field is absent only when a direct `Dispatcher.dispatch` or an IPC
  * `request` message omitted it; a request that entered through the client wire

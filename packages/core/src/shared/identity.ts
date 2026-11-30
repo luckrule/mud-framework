@@ -1,7 +1,7 @@
 import type { LogFields } from '../logging/types.ts';
 
 /**
- * The ids every request carries from entry to terminal state (SPEC 7.3).
+ * The ids every request carries from entry to terminal state.
  *
  * Shared by the in-process shapes and the wire format because these four fields
  * mean the same thing everywhere: `requestId` is minted by the framework on
@@ -9,12 +9,12 @@ import type { LogFields } from '../logging/types.ts';
  * `clientRequestId` is the client's own correlation key, and `sessionId` is
  * present only when the connection is already bound to a Session — a handler
  * that starts one declares it through `bindSession`, which takes effect only if
- * the request succeeds (SPEC 2).
+ * the request succeeds.
  *
  * `clientRequestId` is present only when the request carries one: a request
  * that entered through the client wire format always does (`Envelope.id` is
  * required non-empty), while a direct `dispatch` or an IPC message may omit it.
- * An empty string is not a way to say "none" (SPEC 7.3). `connectionId` is an
+ * An empty string is not a way to say "none". `connectionId` is an
  * empty string rather than absent when a direct `dispatch` has no connection,
  * and `sessionId` uses absence to mean "not bound".
  *
@@ -31,12 +31,12 @@ export interface RequestIdentity {
 }
 
 /**
- * `RequestIdentity` as request-level log bindings (SPEC 7.1). Both processes
+ * `RequestIdentity` as request-level log bindings. Both processes
  * build these fields, so the mapping lives here rather than in either one.
  *
  * `clientRequestId` and `sessionId` are omitted, not written as `undefined` or
  * an empty string, when absent: a request that carries no correlation key and a
- * connection that holds no Session both mean "not there" (SPEC 2, 7.3).
+ * connection that holds no Session both mean "not there".
  */
 export function requestLogFields(identity: RequestIdentity): LogFields {
   const fields: LogFields = {

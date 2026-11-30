@@ -50,17 +50,17 @@ import type { SwitchDeps, SwitchOperation } from './version-switch.ts';
 import { VersionSwitch } from './version-switch.ts';
 
 /**
- * The Portal side of the process split (ADR-0002): ships Requests to a Server
+ * The Portal side of the process split: ships Requests to a Server
  * process over IPC and keeps them buffered until the Server acknowledges them.
  *
- * The recovery barrier is the handshake: nothing is delivered before `ready`
- * (SPEC 6.2), so a Request that arrives while the Server is starting or being
- * restarted waits instead of failing. The handshake itself is two-phase
- * (ADR-0007): `hello` is answered with `prepared`, and `activate` is what opens
+ * The recovery barrier is the handshake: nothing is delivered before `ready`,
+ * so a Request that arrives while the Server is starting or being
+ * restarted waits instead of failing. The handshake itself is two-phase:
+ * `hello` is answered with `prepared`, and `activate` is what opens
  * the Server's storage. This class activates immediately after `prepared`; the
  * ordering that retires a previous process first belongs to a switching caller.
  * A crash does not fail in-flight Requests either — they are replayed to the
- * next process, in the order they were received on their connection (SPEC 6.5),
+ * next process, in the order they were received on their connection,
  * until the replay budget runs out.
  *
  * `execute` never throws and always settles by the request deadline, because
@@ -83,7 +83,7 @@ export class IpcExecutor implements RequestExecutor {
   private readonly versionSwitch: VersionSwitch;
   /** Launch, crash recovery, restart backoff and Server→Portal messages. */
   private readonly supervisor: ServerSupervisor;
-  /** Event sinks the connection layer registered (ADR-0008). */
+  /** Event sinks the connection layer registered. */
   private readonly eventListeners = new Set<(event: ServerEvent) => void>();
   /** Set once `close()` starts: no event is dispatched after that. */
   private eventsClosed = false;
@@ -96,7 +96,7 @@ export class IpcExecutor implements RequestExecutor {
       );
     }
     if (options.timeoutMs > MAX_TIMER_DELAY_MS) {
-      // Bun clamps a timer delay above 2^31-1 to 1ms (SPEC 3.8): the longest
+      // Bun clamps a timer delay above 2^31-1 to 1ms: the longest
       // request deadline would become the shortest, and the derived stability
       // window inherits the same fate.
       throw new Error(
@@ -133,7 +133,7 @@ export class IpcExecutor implements RequestExecutor {
       );
     }
     if (startTimeoutMs > MAX_TIMER_DELAY_MS) {
-      // Bun clamps a timer delay above 2^31-1 to 1ms (SPEC 3.8), and the
+      // Bun clamps a timer delay above 2^31-1 to 1ms, and the
       // default derivation can cross the ceiling even when only
       // `restartBackoffMs` is set, so the check covers both paths.
       throw new Error(
@@ -153,7 +153,7 @@ export class IpcExecutor implements RequestExecutor {
     // The default stability window covers the request timeout and the backoff
     // cap, so raising the cap cannot make the window shorter than the wait it
     // must outlast. An explicit `stableResetMs` is only range-checked here;
-    // that relation stays the caller's responsibility (ADR-0004).
+    // that relation stays the caller's responsibility.
     if (options.stableResetMs !== undefined) {
       assertExecutorTimerMs(options.stableResetMs, 'stableResetMs');
     }
@@ -224,7 +224,7 @@ export class IpcExecutor implements RequestExecutor {
 
   execute(request: ExecutorRequest): Promise<ExecutorOutcome> {
     if (!isValidClientRequestId(request.clientRequestId)) {
-      // Absence is the only way to say "no correlation key" (SPEC 7.3). The
+      // Absence is the only way to say "no correlation key". The
       // line omits the invalid value: an empty string is not an id, so it must
       // not become one in the log either.
       const { clientRequestId: _invalid, ...valid } = request;
@@ -238,7 +238,7 @@ export class IpcExecutor implements RequestExecutor {
     if (this.slot.status === 'idle') {
       // Nothing was ever spawned. Without this the request would sit in the
       // buffer until its deadline and report a timeout, which looks like a slow
-      // backend instead of a missing `start()` (SPEC 6.2 step 3).
+      // backend instead of a missing `start()`.
       return this.reject(
         request,
         'error',
@@ -305,7 +305,7 @@ export class IpcExecutor implements RequestExecutor {
       deferred,
       // A caller-supplied deadline may only tighten the ceiling this executor
       // already promised; otherwise the buffer would outlive the caller's own
-      // terminal state and replay work for an answer nobody reads (SPEC 3.4).
+      // terminal state and replay work for an answer nobody reads.
       tightenTimeout(this.supervisor.effectiveTimeoutMs, request.timeoutMs),
     );
     if (pending === undefined) {
@@ -391,7 +391,7 @@ export class IpcExecutor implements RequestExecutor {
     // Memoised here so the sequence runs once: a second `close()` joins the
     // first rather than shutting the same process down twice.
     if (this.closePromise === undefined) {
-      // Events are best-effort (ADR-0008): after shutdown starts there may be
+      // Events are best-effort: after shutdown starts there may be
       // no connection layer left to deliver them to, so the sinks are released
       // and later messages are dropped with a warn rather than held.
       this.eventsClosed = true;
@@ -419,7 +419,7 @@ export class IpcExecutor implements RequestExecutor {
   /**
    * Hands one parsed event to the registered sinks in registration order. One
    * message is one emission: the sink sees every target on it at once, so a
-   * broadcast can share one encode across its deliveries (ADR-0009). Nothing
+   * broadcast can share one encode across its deliveries. Nothing
    * here may throw at the caller: IPC dispatch has no failure channel, and one
    * broken sink must not take the process or the other sinks down.
    */
@@ -466,7 +466,7 @@ export class IpcExecutor implements RequestExecutor {
 
   /**
    * Reads the slot, the current Server and the recovery barrier, and lets
-   * `ipcExecutorHealth` classify them (SPEC 6.6). No state is written and no
+   * `ipcExecutorHealth` classify them. No state is written and no
    * log is emitted, so a probe can poll it.
    */
   health(): ExecutorHealth {
@@ -481,7 +481,7 @@ export class IpcExecutor implements RequestExecutor {
 
   /**
    * Replaces the Server process with one built from `spawn` without dropping
-   * the recovery barrier (ADR-0007, INV-002). The sequence itself lives in
+   * the recovery barrier. The sequence itself lives in
    * `VersionSwitch`; this class only hands over the process factory.
    */
   switchTo(options: { spawn: () => SpawnedServer }): Promise<void> {
@@ -502,7 +502,7 @@ export class IpcExecutor implements RequestExecutor {
    * The local settle happens here rather than on a Server result, because a
    * cancelled request is defined to have no result: the confirmation the buffer
    * waits for will never come, and keeping the entry would replay work whose
-   * answer is already discarded (SPEC 3.6, 6.4). The Server is told as well so
+   * answer is already discarded. The Server is told as well so
    * it rolls back instead of committing writes nobody can see.
    */
   cancel(requestId: string, code: string): Promise<void> {

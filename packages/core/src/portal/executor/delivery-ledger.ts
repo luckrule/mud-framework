@@ -31,7 +31,7 @@ interface DeliveryLedgerOptions {
 }
 
 /**
- * Delivery and settlement for the unacknowledged buffer: the SPEC 6.5 delivery
+ * Delivery and settlement for the unacknowledged buffer: the delivery
  * loop, the replay budget, per-request deadlines, the cancel send, result
  * acceptance, and the one place a pending request's promise is resolved.
  *
@@ -67,7 +67,7 @@ export class DeliveryLedger {
 
   /**
    * Delivers everything `undelivered` reports for `server`, in the order it
-   * reports them (SPEC 6.5).
+   * reports them.
    *
    * `server` is the caller's decision: a switch is executor state, and
    * delivering to the process it is draining would race the retirement. Whether
@@ -78,13 +78,13 @@ export class DeliveryLedger {
    * that kills the process, so those requests wait for the next flush. Once the
    * budget is exhausted the request is settled and the same flush continues;
    * only a send that throws ends the flush. That is the necessary cost of the
-   * SPEC 6.5 ordering guarantee, not a drop.
+   * ordering guarantee, not a drop.
    */
   flush(server: ServerState | undefined): void {
     // `ready` alone is not enough: during a rollback the slot can still name the
     // generation the switch just retired. Sending there would race its exit and
     // drop the request on a closed channel; it stays buffered for the restart
-    // instead (SPEC 6.5, INV-002).
+    // instead.
     if (
       server === undefined ||
       !server.ready ||
@@ -109,8 +109,8 @@ export class DeliveryLedger {
       return true;
     }
     // A deadline that has already passed is terminal. Rounding it up to the
-    // protocol's 1ms floor would deliver work whose result nobody can accept
-    // (SPEC 3.4, INV-007); settle it here instead, exactly like the timer.
+    // protocol's 1ms floor would deliver work whose result nobody can accept;
+    // settle it here instead, exactly like the timer.
     const remaining = pending.deadlineAt - Date.now();
     if (remaining <= 0) {
       this.expire(pending);
@@ -121,7 +121,7 @@ export class DeliveryLedger {
     // a closing channel did not reach any Server and must not burn budget.
     const replayCount = isReplay ? pending.replayCount + 1 : 0;
     if (replayCount > this.maxReplays) {
-      // SPEC 6.5: a request that keeps killing the process must stop being
+      // A request that keeps killing the process must stop being
       // retried, otherwise one bad input becomes a crash loop.
       this.logger.error(
         {
@@ -156,7 +156,7 @@ export class DeliveryLedger {
           ...requestLogFields(pending.request),
           replayCount,
           // Absolute receive time so the two processes' logs can be aligned;
-          // `durationMs` answers "how long" instead (SPEC 7.3).
+          // `durationMs` answers "how long" instead.
           receivedAt: pending.startedAt,
           durationMs: Date.now() - pending.startedAt,
         },
@@ -179,8 +179,8 @@ export class DeliveryLedger {
 
   /**
    * Accepts a `result` message: it settles the buffered entry, or is discarded
-   * when the request already reached a Portal-decided terminal state (SPEC 7.3
-   * keeps the id stable, so the correlation still works — there is just nothing
+   * when the request already reached a Portal-decided terminal state (the id
+   * stays stable, so the correlation still works — there is just nothing
    * left to settle).
    *
    * `requestSessionId` is envelope metadata for logging only: it must never
@@ -312,7 +312,7 @@ export class DeliveryLedger {
 
   /**
    * Fails the requests that never reached a live Server, so they do not burn
-   * their whole deadline while the executor closes (SPEC 6.3 step 3).
+   * their whole deadline while the executor closes.
    * `reason` is log-only and names the call site.
    */
   failUndelivered(reason: string): void {
@@ -329,7 +329,7 @@ export class DeliveryLedger {
   /**
    * Tightens every buffered deadline to `declared` and re-arms its timer. Only
    * ever shortens: a later Server declaring a longer ceiling must not extend a
-   * deadline the Portal already promised (SPEC 3.4).
+   * deadline the Portal already promised.
    */
   tightenDeadlines(declared: number): void {
     for (const pending of this.buffer.values()) {

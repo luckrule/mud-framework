@@ -5,7 +5,7 @@
  */
 
 /**
- * One buffer that reached its bound and refused a frame (SPEC 3.8). The
+ * One buffer that reached its bound and refused a frame. The
  * connection owning the buffer is closed with the `event-backlog` reason, so
  * the observation is logged with the close rather than as a per-event drop.
  */
@@ -43,7 +43,7 @@ export type EventOutcome =
   | 'discarded';
 
 /**
- * What a buffer did with one offered frame (SPEC 3.8). A refusal is not a
+ * What a buffer did with one offered frame. A refusal is not a
  * dropped event: the buffer is full, so the caller disconnects the connection
  * that owns it instead of silently discarding the frame.
  */
@@ -58,7 +58,7 @@ export type QueueEventResult =
     };
 
 /**
- * One encoded event frame waiting for its connection's writer (SPEC 3.8).
+ * One encoded event frame waiting for its connection's writer.
  *
  * The writer marks the frame started synchronously before the first await, so
  * an abort either cancels a queued frame or observes that writing began; there

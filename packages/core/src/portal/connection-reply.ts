@@ -28,12 +28,12 @@ export function rawLengthOf(payload: string | Uint8Array): number {
  * to and no way to answer a request nobody can read.
  *
  * The write is bounded by `host.sendTimeoutMs`, the same bound event delivery
- * uses (SPEC 3.8). Without it a frame the client never reads would hold the
+ * uses. Without it a frame the client never reads would hold the
  * connection's single writer forever, and because the reply is part of the
  * request work, the Session's terminal barrier with it — other connections
  * waiting on that Session would never continue. A timeout is recorded and the
- * caller carries on: SPEC 5.4 promises no response for an unwritable frame, and
- * SPEC 3.8 keeps the request's success unchanged, so a failure here must not
+ * caller carries on: an unwritable frame gets no response, and
+ * the request's success stays unchanged, so a failure here must not
  * become an error the request does not have.
  *
  * `bound` is the connection writer's shared write bound, passed by callers
@@ -44,7 +44,7 @@ export function rawLengthOf(payload: string | Uint8Array): number {
  * the same either way.
  *
  * Failures are warn, not error, for that same reason: an unwritable frame is a
- * degraded channel, not a failed request, and SPEC 7.1 reserves error for
+ * degraded channel, not a failed request, and error is reserved for
  * request failures. `stage: 'encode'` covers both the frame and the fallback
  * that replaces an unencodable result; only `connection.send` failing is
  * `stage: 'send'`. `connectionId` names the connection whose write was lost — a
@@ -139,9 +139,9 @@ export async function reply(
 
 /**
  * Answers an unreadable frame with `INVALID_ENVELOPE`. warn, not error: one bad
- * frame is a rejected input, not a failed request (SPEC 7.1). The id is
+ * frame is a rejected input, not a failed request. The id is
  * unreadable, so the reply cannot be correlated; an empty id still beats closing
- * a connection that may otherwise be healthy (SPEC 3.5 forbids silent drops).
+ * a connection that may otherwise be healthy, without silently dropping input.
  */
 export async function rejectEnvelope(
   host: ReplyHost,

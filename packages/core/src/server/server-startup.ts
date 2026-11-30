@@ -38,7 +38,7 @@ export interface Runtime {
 /** What a completed startup hands back to the process that owns the lifecycle. */
 export interface StartupResult {
   readonly runtime: Runtime;
-  /** Extensions that were skipped for unmet capabilities (SPEC 4.3). */
+  /** Extensions that were skipped for unmet capabilities. */
   readonly skippedExtensions: number;
 }
 
@@ -49,13 +49,13 @@ export interface StartupDeps {
 
 /**
  * Brings a Server up to the readiness barrier: backend, capability self-check,
- * degradation warnings, dispatcher and extensions (SPEC 6.2).
+ * degradation warnings, dispatcher and extensions.
  *
  * It deliberately does not send `ready` and does not attach inbound handlers.
  * Both belong to the caller, in one order: install the full handler, set the
  * process active, and only then announce `ready`. A `ready` sent from here would
  * cross the barrier while requests still have nowhere to go, and a Portal that
- * delivers immediately after `ready` (the contract SPEC 6.2 gives it) would lose
+ * delivers immediately after `ready` would lose
  * them.
  *
  * Throws `ServerStartupError` when any step fails, after attempting to close
@@ -66,7 +66,7 @@ export async function startServer(deps: StartupDeps): Promise<StartupResult> {
   const { options, logger } = deps;
   let maxEventsPerRequest: number;
   try {
-    // SPEC 3.8: the cap is validated before any storage is opened, so an
+    // The cap is validated before any storage is opened, so an
     // invalid configuration refuses startup without creating a backend. The
     // Dispatcher validates again as its own precondition.
     maxEventsPerRequest = resolveMaxEventsPerRequest(
@@ -78,16 +78,16 @@ export async function startServer(deps: StartupDeps): Promise<StartupResult> {
   const backend = await createBackend(options, logger);
   let dispatcher: Dispatcher | undefined;
   try {
-    // SPEC 6.2 step 1: the backend self-checks its declaration before any
+    // The backend self-checks its declaration before any
     // handler can see it. A declaration the framework cannot reason about is
-    // refused here, not degraded into undefined later (INV-009, INV-010).
+    // refused here, not degraded into undefined later.
     const checked = checkBackendCapabilities(backend.capabilities());
     if (!checked.ok) {
       throw new ServerStartupError(
         `storage capability self-check failed: ${checked.reason}`,
       );
     }
-    // SPEC 4.3: a backend weaker than the strongest level is a degradation,
+    // A backend weaker than the strongest level is a degradation,
     // reported once per dimension here so it stays at startup volume. The
     // `ready` info line below carries the full declaration; these lines carry
     // what each shortfall costs the business. Both are needed: one for the
@@ -114,8 +114,8 @@ export async function startServer(deps: StartupDeps): Promise<StartupResult> {
       executor: new DispatcherExecutor({ dispatcher }),
       capabilities: checked.capabilities,
     };
-    // SPEC 6.2 step 2: every Extension is checked against the backend and
-    // registered before Portal can deliver anything (INV-010).
+    // Every Extension is checked against the backend and
+    // registered before Portal can deliver anything.
     const skippedExtensions = await registerExtensions(
       options.extensions,
       dispatcher,
@@ -134,7 +134,7 @@ export async function startServer(deps: StartupDeps): Promise<StartupResult> {
         'no extension registered: every extension was skipped',
       );
     }
-    // SPEC 6.2 step 3 is the caller's: the readiness barrier is crossed only
+    // The readiness barrier is the caller's: it is crossed only
     // once a request handler exists and the process is active, which cannot be
     // known here. The caller logs and sends `ready` together, so this line would
     // otherwise claim readiness before the wire did.
@@ -152,12 +152,12 @@ export async function startServer(deps: StartupDeps): Promise<StartupResult> {
 
 /**
  * Checks each Extension against the backend declaration and registers the
- * ones it satisfies (SPEC 4.3, INV-010). Returns how many were skipped.
+ * ones it satisfies. Returns how many were skipped.
  *
  * A skipped Extension never has its `register` called, so none of its
  * handlers exist; one Extension being skipped does not affect the others. A
  * `required` Extension that fails is different: the process cannot run
- * without it, so startup is refused before `ready` (SPEC 6.2 step 2).
+ * without it, so startup is refused before `ready`.
  */
 async function registerExtensions(
   extensions: readonly Extension[],
@@ -170,7 +170,7 @@ async function registerExtensions(
     const unmet = unmetRequirements(capabilities, extension.requires ?? {});
     if (unmet.length === 0) {
       // The Extension never sees the dispatcher, so it cannot forget (or
-      // override) the name its handlers are logged under (SPEC 7.1).
+      // override) the name its handlers are logged under.
       const registrar: ExtensionRegistrar = {
         register: (method, handler, options) => {
           dispatcher.register(method, handler, {

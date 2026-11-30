@@ -23,7 +23,7 @@ export const CROSS_PROBE_DELAY_MS = 5;
 export const PORTAL_READY_TIMEOUT_MS = 15_000;
 export const SERVER_PID_TIMEOUT_MS = 5000;
 /**
- * ADR-0004's bound for an external `ConnectionLayer.stop()` at the Portal's
+ * The bound for an external `ConnectionLayer.stop()` at the Portal's
  * 5s shutdown grace: C + max(C, core close budget + slack) + C ~= 35s. Waiting
  * less would kill a Portal that is closing legally.
  */

@@ -1,5 +1,5 @@
 /**
- * Server-initiated events (ADR-0008). A handler buffers these during a
+ * Server-initiated events. A handler buffers these during a
  * request; the framework sends them only after the request commits, so an
  * event never announces a state that rolled back.
  *
@@ -17,8 +17,8 @@ export interface BufferedServerEvent {
   /**
    * Every address this one emission goes to, in the order the caller named
    * them. A single-target emission is a one-element list; a broadcast shares
-   * one entry, one IPC message and one `eventId` across all of its targets
-   * (ADR-0009), so duplicate ids deliver twice — exactly like repeating the
+   * one entry, one IPC message and one `eventId` across all of its targets,
+   * so duplicate ids deliver twice — exactly like repeating the
    * single-target call.
    */
   readonly targets: readonly ServerEventTarget[];

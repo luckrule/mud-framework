@@ -13,7 +13,7 @@ import type {
  *
  * `remainingMs` is passed in rather than read from the Portal's bookkeeping:
  * the Portal's deadline is authoritative, so the Server is given the time
- * actually left, not the original budget (INV-007). The caller computes it,
+ * actually left, not the original budget. The caller computes it,
  * which keeps this free of `PendingRequest`'s shape.
  */
 export function requestMessage(
@@ -39,9 +39,9 @@ export function failure(code: string, message: string): ExecutorOutcome {
 }
 
 /**
- * Builds one Server->Portal event message (ADR-0008). Every target the
+ * Builds one Server->Portal event message. Every target the
  * emission addresses rides this one message — a broadcast costs one send and
- * one payload crossing, and the Portal expands it (ADR-0009). `eventId` is
+ * one payload crossing, and the Portal expands it. `eventId` is
  * assigned by the caller and stays `${requestId}:${index}`; this function
  * only adds the message discriminator, so the id format has one owner.
  */
@@ -59,7 +59,7 @@ export function eventMessage(
 }
 
 /**
- * Builds the handshake answer that starts the two-phase activation (ADR-0007).
+ * Builds the handshake answer that starts the two-phase activation.
  */
 export function preparedMessage(pid: number): PreparedMessage {
   return { type: 'prepared', pid };

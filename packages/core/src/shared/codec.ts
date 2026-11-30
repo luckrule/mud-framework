@@ -1,8 +1,8 @@
 /**
  * Wire format between a client and the connection layer. Deliberately minimal:
  * an id for correlating the reply, a method naming a handler, and an opaque
- * payload the handler interprets. Session routing and replay sit above this
- * (SPEC 5.2), so they do not appear here.
+ * payload the handler interprets. Session routing and replay sit above this,
+ * so they do not appear here.
  */
 import { isRecord, messageOf } from './validation.ts';
 
@@ -28,7 +28,7 @@ export type ResponseEnvelope = { id: string } & (
 );
 
 /**
- * A Server-initiated event on the wire (ADR-0008). Discriminated by `kind`,
+ * A Server-initiated event on the wire. Discriminated by `kind`,
  * which responses deliberately do not carry: their shape is unchanged, so a
  * client that only understands responses keeps working and a frame without
  * `kind` is still one.

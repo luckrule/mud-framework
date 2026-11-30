@@ -7,7 +7,7 @@ export interface ExecutorRequest extends RequestIdentity {
   payload: unknown;
   /**
    * The caller's own deadline, which may only tighten the executor's configured
-   * ceiling (SPEC 3.4). A remote executor also forwards the remaining budget
+   * ceiling. A remote executor also forwards the remaining budget
    * and tries to cancel, but the other side may still be executing or
    * committing.
    */
@@ -16,7 +16,7 @@ export interface ExecutorRequest extends RequestIdentity {
 
 /**
  * A Session change a handler declared and the framework applied only after the
- * request succeeded (SPEC 2). Unbind is a separate member rather than a null
+ * request succeeded. Unbind is a separate member rather than a null
  * id: "this request ended the binding" and "this request bound nothing" are
  * different outcomes, and a failed request must produce neither.
  */
@@ -43,7 +43,7 @@ export type ExecutorOutcome =
        * Events the handler buffered, in emission order. Present only on a
        * success and only within the Server process: they are not part of the
        * IPC result (they travel as separate `event` messages after it), so a
-       * Portal-side outcome never carries them (ADR-0008).
+       * Portal-side outcome never carries them.
        */
       events?: readonly BufferedServerEvent[];
     }
@@ -52,7 +52,7 @@ export type ExecutorOutcome =
 /**
  * What an executor reports about its own ability to execute now. `recovering`
  * covers a restart or a pending replacement; `blocked` means recovery is
- * stopped by an unconfirmed writer exit (INV-002); `unknown` is the fallback a
+ * stopped by an unconfirmed writer exit; `unknown` is the fallback a
  * caller uses when the executor cannot answer.
  */
 export type ExecutorHealthState =
@@ -82,7 +82,7 @@ export interface RequestExecutor {
    * executor spawns and handshakes with its Server, an in-process one has
    * nothing to do. Required rather than optional so the compiler forces every
    * caller to start it; a forgotten start used to surface only as requests that
-   * silently waited out their deadline (SPEC 6.2 step 3).
+   * silently waited out their deadline.
    */
   start(): Promise<void>;
   /**
@@ -90,7 +90,7 @@ export interface RequestExecutor {
    * every failure is returned as `{ok: false, error}`. The connection layer
    * serializes request work per connection and waits for this promise, so a
    * call that never settles because the other side died would stall every later
-   * request on that connection (SPEC 3.1, 3.4).
+   * request on that connection.
    */
   execute(request: ExecutorRequest): Promise<ExecutorOutcome>;
   /**
@@ -98,14 +98,14 @@ export interface RequestExecutor {
    * connection closed, or its deadline passed) and releases it, so a later
    * delivery of the same id is a fresh request rather than a replay. Required
    * for the same reason as `start`: an executor that silently ignored it would
-   * keep executing work whose result has no recipient (SPEC 3.6).
+   * keep executing work whose result has no recipient.
    *
    * `code` is the framework error the request ends with; the executor decides
    * how to stop the work, but MUST NOT throw.
    */
   cancel(requestId: string, code: string): Promise<void>;
   /**
-   * Registers a sink for Server-initiated events (ADR-0008) and returns the
+   * Registers a sink for Server-initiated events and returns the
    * unsubscribe function. Events are best-effort: a sink that throws or a
    * delivery that fails must not affect any request's outcome. The Connection
    * layer registers one sink per executor; an executor with no sink drops
@@ -119,8 +119,8 @@ export interface RequestExecutor {
    */
   close(): Promise<void>;
   /**
-   * A synchronous, side-effect-free snapshot of whether `execute` can run now
-   * (SPEC 6.6). Callers use it for deployment probes; it is advisory and may be
+   * A synchronous, side-effect-free snapshot of whether `execute` can run now.
+   * Callers use it for deployment probes; it is advisory and may be
    * stale immediately, so it MUST NOT gate an individual request. It must be
    * safe before `start()`, during `stop()` and while recovering, and must not
    * throw or log on every poll: a failing implementation is reported as

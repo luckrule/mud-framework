@@ -6,7 +6,7 @@ import { messageOf } from '../../shared/validation.ts';
 import type { ServerState } from './server-slot.ts';
 
 /**
- * The process-lifecycle primitives the Portal side of the split (ADR-0002)
+ * The process-lifecycle primitives the Portal side of the split
  * spends on one Server: wrapping a spawn in a `ServerState`, wiring its
  * message/close/exit handlers, and the bounded waits and quiet kills the start,
  * switch, crash and close paths share.
@@ -105,7 +105,7 @@ export function attachServer(
     // `exited` means "known to be gone". An unobserved exit must leave it
     // false so the owner still takes the defensive kill path: claiming it
     // exited would skip the only kill and start a second writer beside a
-    // process that may still be running (INV-002).
+    // process that may still be running.
     if (info.observed) {
       server.exited = true;
     }
@@ -161,8 +161,8 @@ export async function waitForExit(
 /**
  * Confirms a process is gone with one bounded wait → kill → wait. True only
  * when an exit was observed; false leaves the caller holding the reference,
- * because neither a sent kill nor a closed channel proves storage was released
- * (INV-002). `messages` are the caller's own log texts, so each path keeps the
+ * because neither a sent kill nor a closed channel proves storage was released.
+ * `messages` are the caller's own log texts, so each path keeps the
  * line it always had. `stuck` is optional: when omitted, the caller reports the
  * unconfirmed exit structurally (e.g. through a retained process list) instead
  * of a second warn.

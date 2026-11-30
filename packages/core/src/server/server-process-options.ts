@@ -10,13 +10,13 @@ export interface ServerProcessOptions {
   createBackend: () => Promise<StorageBackend> | StorageBackend;
   /**
    * Extensions in registration order. Each is checked against the backend
-   * before its `register` runs (SPEC 4.3).
+   * before its `register` runs.
    */
   extensions: readonly Extension[];
   /** Framework-side request ceiling; effective = min(this, backend max). */
   timeoutMs: number;
   /**
-   * How many events one request may buffer (SPEC 3.8). `ctx.emit` and
+   * How many events one request may buffer. `ctx.emit` and
    * `ctx.emitToSession` share the budget, which resets for each request.
    * Defaults to 1024. Must be a safe integer of at least 1; an invalid value
    * refuses startup. The overflow is an ordinary handler error: caught, the
@@ -24,7 +24,7 @@ export interface ServerProcessOptions {
    */
   maxEventsPerRequest?: number;
   /**
-   * Optional access policy for every registered handler (SPEC 3.7). Forwarded
+   * Optional access policy for every registered handler. Forwarded
    * unchanged to the dispatcher this process creates; returning false refuses
    * a request with `FORBIDDEN` before its transaction opens.
    */
@@ -36,7 +36,7 @@ export interface ServerProcessOptions {
    * At most one `runServerProcess` per OS process may use the real channel:
    * `createProcessChannel` is a process-level singleton and a second one throws.
    * Two Servers in one process would receive each other's requests and both
-   * write to storage (INV-002).
+   * write to storage.
    */
   channel?: IpcChannel;
 }

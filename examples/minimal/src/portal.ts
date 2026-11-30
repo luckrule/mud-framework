@@ -58,8 +58,8 @@ async function main(): Promise<void> {
   const transport = new WsTransport({ port: portalPort });
   const layer = new ConnectionLayer({ transport, executor });
 
-  // The HTTP endpoint is application code: core exposes only the snapshot
-  // (SPEC 6.6). Starting it before the layer means a probe during startup sees
+  // The HTTP endpoint is application code: core exposes only the snapshot.
+  // Starting it before the layer means a probe during startup sees
   // 503 instead of a connection refusal.
   const health = Bun.serve({
     hostname: '127.0.0.1',

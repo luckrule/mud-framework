@@ -95,7 +95,7 @@ export class WsTransport implements Transport {
   }
 
   /**
-   * The validated per-frame send bound (SPEC 3.8). Exposed so the connection
+   * The validated per-frame send bound. Exposed so the connection
    * layer can hold a Session's serial slot at least as long as this transport
    * may take to fail a write, instead of releasing it mid-frame.
    */
@@ -262,7 +262,7 @@ export class WsTransport implements Transport {
     this.connections.delete(ws.data.id);
     if (this.status !== 'started') {
       // Sockets closed by `stop` are not reported: shutdown ordering belongs to
-      // the connection layer (SPEC 6.3), matching the fake transport.
+      // the connection layer, matching the fake transport.
       return undefined;
     }
     return this.invoke(state, (handlers) =>
@@ -286,7 +286,7 @@ export class WsTransport implements Transport {
       return;
     }
     // warn: the connection is dropped but the transport keeps serving others,
-    // which is a degradation rather than a request failure (SPEC 7.1).
+    // which is a degradation rather than a request failure.
     this.dropConnection(state, {
       log: {
         level: 'warn',
@@ -317,7 +317,7 @@ export class WsTransport implements Transport {
       return;
     }
     // warn: one connection is dropped, the transport keeps serving others,
-    // which is a degradation rather than a request failure (SPEC 7.1).
+    // which is a degradation rather than a request failure.
     this.dropConnection(state, {
       log: {
         level: 'warn',

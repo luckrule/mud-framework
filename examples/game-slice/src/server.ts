@@ -10,7 +10,7 @@ import type { GameVersion } from './game.ts';
 import { initializeWorld } from './world.ts';
 
 /**
- * The only storage writer for the slice (INV-002). The Portal never imports
+ * The only storage writer for the slice. The Portal never imports
  * this file's storage or opens the database.
  *
  * `GAME_SLICE_DATA_DIR` lets the integration test and the demo point the
@@ -54,7 +54,7 @@ async function openBackend(): Promise<SqliteBackend> {
     filename: join(directory, DATABASE_FILENAME),
   });
   try {
-    // Runs after `activate` and before `ready` (ADR-0007), so no business
+    // Runs after `activate` and before `ready`, so no business
     // request can arrive before the schema and seeds exist.
     await initializeWorld(backend);
   } catch (error) {

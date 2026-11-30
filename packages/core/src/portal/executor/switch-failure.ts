@@ -31,7 +31,7 @@ export interface SwitchFailureDetails {
   readonly closeAborted: boolean;
   /**
    * Processes whose exit the switch could not confirm. Non-zero means the
-   * writer barrier is up and no restart may begin yet (INV-002).
+   * writer barrier is up and no restart may begin yet.
    */
   readonly pendingExits: number;
   /** Last stderr lines of the failed process, when its spawn captured them. */
@@ -40,8 +40,7 @@ export interface SwitchFailureDetails {
 
 /**
  * A `switchTo` rejection. The `details` fields are the contract for deciding
- * whether a retry is safe; `message` is diagnostic text, not a stable contract
- * (SPEC 6.2).
+ * whether a retry is safe; `message` is diagnostic text, not a stable contract.
  */
 export class ServerSwitchError extends Error {
   readonly details: SwitchFailureDetails;

@@ -15,7 +15,7 @@ export interface ControlledExecutor {
   requests: ExecutorRequest[];
   /** Settles every `hang` call that is waiting. */
   release: () => void;
-  /** Pushes one Server event to the registered sink (ADR-0008). */
+  /** Pushes one Server event to the registered sink. */
   emit: (event: ServerEvent) => void;
   /** How many sinks the layer currently has registered. */
   listenerCount: () => number;

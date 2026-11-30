@@ -74,12 +74,12 @@ export class SessionRouter {
    * Applies an unbind declared by a successful request. Idempotent: a
    * connection that holds nothing is already unbound, so a repeated unbind is
    * a no-op rather than a failure. The Session's unfinished work is untouched —
-   * the terminal barrier does not follow the route (INV-004, SPEC 3.2).
+   * the terminal barrier does not follow the route.
    *
    * The result separates "already unbound" from "another connection took the
    * Session over", which a caller must not treat as a successful unbind: the
    * entry Session in the request is what tells them apart, because the route no
-   * longer names this connection (SPEC 3.2).
+   * longer names this connection.
    */
   unbind(
     connectionId: string,

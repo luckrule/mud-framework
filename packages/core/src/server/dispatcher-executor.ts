@@ -43,9 +43,9 @@ export class DispatcherExecutor implements RequestExecutor {
       // `sessionChange` is present only when the handler changed this request's
       // Session; an unchanged success must not carry an `undefined` field, or
       // the "absent means no change" convention would be indistinguishable from
-      // "changed to nothing" further down the IPC path (SPEC 2). Events follow
+      // "changed to nothing" further down the IPC path. Events follow
       // the same convention and stay in process: the request runner sends them
-      // after the result, not inside it (ADR-0008).
+      // after the result, not inside it.
       const outcome: ExecutorOutcome = { ok: true, result };
       if (sessionChange !== undefined) {
         outcome.sessionChange = sessionChange;
@@ -62,7 +62,7 @@ export class DispatcherExecutor implements RequestExecutor {
   onEvent(): () => void {
     // In-process execution returns events with the outcome; the dispatcher has
     // no out-of-band channel, so there is nothing to subscribe to. The method
-    // exists so every executor has the same surface (ADR-0008).
+    // exists so every executor has the same surface.
     return () => undefined;
   }
 
