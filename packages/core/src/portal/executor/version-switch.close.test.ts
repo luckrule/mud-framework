@@ -66,7 +66,7 @@ describe('IpcExecutor switchTo', () => {
     'close waits for a replacement it abandons while $state',
     async ({ state, startTimeoutMs, closingTimersMs }) => {
       // The replacement received `activate`, so it may hold storage. `doClose`
-      // must not return while it could still write (INV-002); it confirms the
+      // must not return while it could still write; it confirms the
       // exit with the same wait → kill → wait flow it uses for the current
       // Server.
       jest.useFakeTimers();

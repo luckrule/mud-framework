@@ -252,7 +252,7 @@ describe('IpcExecutor close', () => {
   test('a throwing sink on the drain timeout summary still closes', async () => {
     // The summary sits before failAllPending, shutdownServer(), status =
     // 'closed' and rejectStart: a throw there would skip all of them and leave
-    // the Server holding storage (INV-002).
+    // the Server holding storage.
     const spawned: FakeServerProcess[] = [];
     const lines: string[] = [];
     let sinkThrows = 0;
@@ -400,7 +400,7 @@ describe('IpcExecutor close', () => {
 
   test('kills a server that acknowledges closed but never exits', async () => {
     // `closed` means "finished writing", not "the process is gone". close() must
-    // not return while the process may still hold the storage (INV-002).
+    // not return while the process may still hold the storage.
     jest.useFakeTimers();
     try {
       const h = harness({ timeoutMs: 5000, exitOnShutdown: false });

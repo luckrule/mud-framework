@@ -72,8 +72,7 @@ describe('two-process crash recovery', () => {
       const url = urlOf(portal);
 
       // One socket for the whole exchange: the connection survives the Server
-      // crash, so the reply comes from the replay rather than a reconnect
-      // (INV-012).
+      // crash, so the reply comes from the replay rather than a reconnect.
       const socket = await openClient(url);
       try {
         const frame = await callOnSocket(socket, {
@@ -121,7 +120,7 @@ describe('two-process crash recovery', () => {
       // once. The interrupted attempt rolled back, so the replay does not hit
       // `ON CONFLICT DO NOTHING` either; that guard is for a client retry,
       // which keeps `clientRequestId` but arrives with a new `requestId`. A
-      // non-transactional side effect can still run twice on replay (INV-011).
+      // non-transactional side effect can still run twice on replay.
       const reader = SqliteBackend.open({ filename: database.path });
       try {
         const stored = await reader.transaction(async (tx) => ({

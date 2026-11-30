@@ -50,7 +50,7 @@ describe('runServerProcess two-phase activation', () => {
     expect(results(h.messages)).toEqual([]);
     expect(h.created()).toBe(0);
     // One flag for both, so a pre-ready request and a pre-ready cancel cannot
-    // each produce a line: the volume must not track the input rate (SPEC 7.1).
+    // each produce a line: the volume must not track the input rate.
     const logs = h.logs();
     expect(
       logs.filter(
@@ -83,7 +83,7 @@ describe('runServerProcess two-phase activation', () => {
     await tick();
 
     // A cancel before the barrier is the same fault as a request before it, so
-    // it shares the one flag instead of adding a line per message (SPEC 7.1).
+    // it shares the one flag instead of adding a line per message.
     const cancels = h
       .logs()
       .filter((line) => line.code === 'CANCEL_BEFORE_READY');
@@ -204,7 +204,7 @@ describe('readiness barrier ordering', () => {
   test('executes a request buffered before ready that is flushed on ready', async () => {
     // The bug this covers: `ready` was sent before the request handler was
     // installed. Portal flushes its buffer synchronously when it sees `ready`
-    // (SPEC 6.2 entitles it to deliver immediately), so the request arrived
+    // and may deliver immediately, so the request arrived
     // while the pre-activation handler was still installed, was ignored, and
     // ended as FRAMEWORK_TIMEOUT with no replay. Over the in-memory channel the
     // flush lands inside the `ready` delivery, so this reproduces every run.

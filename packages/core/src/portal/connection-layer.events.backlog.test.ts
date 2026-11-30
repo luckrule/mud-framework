@@ -544,8 +544,8 @@ describe('ConnectionLayer event backlog bounds', () => {
     held.release();
     await tick();
 
-    // The same Session comes back on a fresh connection (ids are never reused,
-    // SPEC 5.2) and the layer serves it normally.
+    // The same Session comes back on a fresh connection (ids are never reused)
+    // and the layer serves it normally.
     h.transport.connect('c2');
     await h.transport.receive('c2', '{"id":"login","method":"bind"}');
     await h.transport.receive('c2', '{"id":"after","method":"work"}');

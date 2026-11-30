@@ -218,7 +218,7 @@ async function runSignalScenario(scenario: SignalScenario): Promise<void> {
  * The Portal is killed as a real OS process while a real Server child is
  * running. The Server must learn about the death (IPC disconnect or the
  * parent-liveness poll) and exit on its own; a surviving process would be a
- * second storage writer beside the next Server (INV-002). The fixture is
+ * second storage writer beside the next Server. The fixture is
  * `fixtures/portal-entry.ts`, and the behaviour under test is the whole
  * deployment path, not a mocked channel.
  *

@@ -486,7 +486,7 @@ describe('Dispatcher.timeout', () => {
   });
 
   test('rejects a timeout above the largest setTimeout delay', () => {
-    // Bun clamps a timer delay above 2^31-1 to 1ms (SPEC 3.8): the longest
+    // Bun clamps a timer delay above 2^31-1 to 1ms: the longest
     // request deadline would become the shortest.
     const backend = new MemoryStorageBackend();
 

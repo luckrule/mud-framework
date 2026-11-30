@@ -25,7 +25,7 @@ function connectionEvent(eventId: string, connectionId = 'c1'): ServerEvent {
   };
 }
 
-describe('ConnectionLayer shutdown (SPEC 6.3)', () => {
+describe('ConnectionLayer shutdown', () => {
   test('still closes the executor when transport.stop throws, and a retry is idempotent (2b)', async () => {
     const order: string[] = [];
     const { executor, closeCalls } = scriptedExecutor(order);
@@ -628,7 +628,7 @@ describe('ConnectionLayer shutdown (SPEC 6.3)', () => {
   });
 });
 
-describe('ConnectionLayer shutdown drops requests that never started (SPEC 3.8, 6.3)', () => {
+describe('ConnectionLayer shutdown drops requests that never started', () => {
   test('drops a request queued behind an unfinished event frame, once and by name', async () => {
     const h = sessionHarness({
       shutdownTimeoutMs: 20,
@@ -732,7 +732,7 @@ describe('ConnectionLayer shutdown drops requests that never started (SPEC 3.8, 
     await sleep(0);
 
     // The started request ran to completion and was answered; it is not a
-    // shutdown casualty (SPEC 6.3 step 2).
+    // shutdown casualty.
     expect(h.controlled.started).toContain('work');
     expect(c1Frames).toEqual([{ id: 'a1', ok: true, result: 'work' }]);
     expect(h.controlled.finished).toContain('work');

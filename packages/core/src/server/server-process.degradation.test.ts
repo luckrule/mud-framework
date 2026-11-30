@@ -98,7 +98,7 @@ describe('runServerProcess capability degradation warnings', () => {
     await tick();
 
     expect(results(harness.messages)).toHaveLength(3);
-    // Log volume must not scale with traffic (SPEC 4.3, 7.1).
+    // Log volume must not scale with traffic.
     expect(degradationWarnings(harness.logs())).toHaveLength(atStartup);
     expect(atStartup).toBe(1);
     await harness.stop();

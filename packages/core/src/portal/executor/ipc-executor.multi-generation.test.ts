@@ -26,7 +26,7 @@ interface DeliveredRequest {
 }
 
 /**
- * Deliveries grouped by connection. SPEC 6.5 orders a connection's
+ * Deliveries grouped by connection. Recovery preserves the order of a connection's
  * unacknowledged requests; it says nothing about the order between
  * connections, so only the per-connection sequence is asserted here.
  */
@@ -118,7 +118,7 @@ describe('IpcExecutor multi-generation recovery', () => {
       await flushMicrotasks();
       // Only the 0ms restart timer has been armed: this shows the restart is not
       // a synchronous spawn, not that the exit was awaited. The single-writer
-      // gate (INV-002) is covered by the test below.
+      // gate is covered by the test below.
       expect(h.servers).toHaveLength(1);
 
       // Arrive while no Server is live: buffered, not failed.
@@ -266,7 +266,7 @@ describe('IpcExecutor multi-generation recovery', () => {
       await startPromise;
 
       // The link dies but the process survives SIGKILL: restarting beside it
-      // would give the storage two writers (INV-002).
+      // would give the storage two writers.
       gen1.closeChannel();
       await flushMicrotasks();
       expect(gen1.killCount).toBe(1);
@@ -420,7 +420,7 @@ describe('IpcExecutor multi-generation recovery', () => {
       await flushMicrotasks();
 
       // The request stays in the unacknowledged buffer: a closed generation is
-      // not a delivery target even while the slot still names it (SPEC 6.5).
+      // not a delivery target even while the slot still names it.
       expect(sent.filter((entry) => entry.type === 'request')).toEqual([]);
       expect(settled).toBe(false);
 
@@ -488,7 +488,7 @@ describe('IpcExecutor multi-generation recovery', () => {
       await flushMicrotasks();
 
       // Budget spent: the request reaches a terminal state instead of another
-      // delivery (SPEC 6.5).
+      // delivery.
       expect(deliveredByConnection(gen3)).toEqual({});
       expect(failureOf(await p).code).toBe('FRAMEWORK_REPLAY_EXHAUSTED');
       const exhausted = h

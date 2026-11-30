@@ -134,8 +134,8 @@ describe('IpcExecutor timeout', () => {
     first.crash();
     await flushTicks();
     const second = serverAt(h, 1);
-    // A longer ceiling must not reopen the budget the Portal already promised
-    // (SPEC 3.4): the replay still gets what is left of the original deadline.
+    // A longer ceiling must not reopen the budget the Portal already promised:
+    // the replay still gets what is left of the original deadline.
     second.send(readyMessage(60_000));
     await flushTicks();
 

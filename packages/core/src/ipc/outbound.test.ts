@@ -15,7 +15,7 @@ const request: ExecutorRequest = {
 describe('requestMessage', () => {
   test('uses the remaining budget rather than the original ceiling', () => {
     // The Portal's deadline is authoritative: a replay that arrives late gets
-    // what is left, not the budget it started with (INV-007).
+    // what is left, not the budget it started with.
     const message = requestMessage(request, 120, 2);
 
     expect(message.timeoutMs).toBe(120);

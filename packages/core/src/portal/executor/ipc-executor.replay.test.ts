@@ -35,7 +35,7 @@ describe('IpcExecutor replay', () => {
     second.send(readyMessage());
     await flushTicks();
 
-    // Same id, incremented replay count (SPEC 7.3): the replay is the same
+    // Same id, incremented replay count: the replay is the same
     // Request, not a new one.
     const [replay] = requestMessages(second);
     expect(replay?.requestId).toBe('req-1');
@@ -86,7 +86,7 @@ describe('IpcExecutor replay', () => {
     third.send(readyMessage());
     await flushTicks();
 
-    // Budget spent: no third delivery, a terminal state instead (SPEC 6.5).
+    // Budget spent: no third delivery, a terminal state instead.
     expect(requestMessages(third)).toHaveLength(0);
     const outcome = await outcomePromise;
     expect(failureOf(outcome).code).toBe('FRAMEWORK_REPLAY_EXHAUSTED');
@@ -196,7 +196,7 @@ describe('IpcExecutor replay', () => {
 
     // Absolute epoch milliseconds, not the relative `durationMs`: it falls in
     // the window the request was accepted in, which is what lets the two
-    // processes align their logs on the original receipt (SPEC 7.3).
+    // processes align their logs on the original receipt.
     const receivedAt = replays.map((line) => line.receivedAt);
     for (const stamp of receivedAt) {
       if (typeof stamp !== 'number') {

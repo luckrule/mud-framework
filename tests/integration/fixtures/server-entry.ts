@@ -77,7 +77,7 @@ function recordAttempt(path: string, requestId: string): number {
 }
 
 /**
- * Every requirement is met by `SqliteBackend` (SPEC 4.3): full transactions,
+ * Every requirement is met by `SqliteBackend`: full transactions,
  * snapshot reads and unique constraints. The handler returns the bound Session
  * in its own payload because the wire result carries only the handler value;
  * `ctx.bindSession` commits the route, and the next request on the connection
@@ -94,8 +94,7 @@ function playersExtension(): Extension {
     register: (registrar) => {
       // The login entry is the one handler that may create a Session: it runs
       // without one and declares the bind. `fail` is a test hook that binds and
-      // then throws, so a test can prove a failed login leaves no route behind
-      // (SPEC 2).
+      // then throws, so a test can prove a failed login leaves no route behind.
       registrar.register(
         'player.create',
         async (ctx, payload) => {
@@ -118,7 +117,7 @@ function playersExtension(): Extension {
         },
         { access: 'public', mayChangeSession: true },
       );
-      // Session-gated by default (SPEC 3.7): reaching it without a Session must
+      // Session-gated by default: reaching it without a Session must
       // fail before the handler runs.
       registrar.register('player.whoami', (ctx) =>
         Promise.resolve({ sessionId: ctx.sessionId ?? null }),
@@ -137,7 +136,7 @@ function playersExtension(): Extension {
       });
       // Also session-gated by default. The authorize hook in `runServerProcess`
       // rejects this method, so the probe row is evidence the policy stopped it
-      // before the handler ran (SPEC 3.7).
+      // before the handler ran.
       registrar.register('player.forbidden', async (ctx) => {
         await ctx.storage.execute(
           'CREATE TABLE IF NOT EXISTS probes (request_id TEXT NOT NULL)',
@@ -164,7 +163,7 @@ function playersExtension(): Extension {
 
 /**
  * SQLite declares `concurrency: single`, so this extension is skipped as
- * optional and refuses startup as required (SPEC 4.3, SPEC 6.2 step 2).
+ * optional and refuses startup as required.
  */
 function pooledOnlyExtension(required: boolean): Extension {
   return {
@@ -207,8 +206,7 @@ const extensions: Extension[] = [
     name: 'notes',
     register: (dispatcher) => {
       // The notes handlers are transport/replay probes, not business methods:
-      // none of them reads or changes a Session, so they opt out explicitly
-      // (SPEC 3.7).
+      // none of them reads or changes a Session, so they opt out explicitly.
       dispatcher.register('echo', (_ctx, payload) => Promise.resolve(payload), {
         access: 'public',
       });
@@ -312,7 +310,7 @@ const extensions: Extension[] = [
             // `clientRequestId`, not `requestId`, is the business idempotency
             // key: `requestId` is minted per Request and only stable across
             // that Request's own replays, so a client retry would carry a new
-            // one, while `clientRequestId` stays the same (SPEC 6.4).
+            // one, while `clientRequestId` stays the same.
             //
             // This test never reaches the conflict branch: the interrupted
             // attempt's transaction rolled back, so the replay inserts a

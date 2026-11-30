@@ -184,7 +184,7 @@ describe('runServerProcess requests', () => {
       },
     ]);
     // `DispatcherExecutor` omits the key entirely for an unbound success, so
-    // "absent" is literally what "unbound" looks like in the result (SPEC 2).
+    // "absent" is literally what "unbound" looks like in the result.
     // `toBeUndefined` would also pass on a present-but-undefined key, i.e. on
     // the shape this asserts against, so the assertion is on the key's
     // presence.
@@ -234,7 +234,7 @@ describe('runServerProcess requests', () => {
 
   test('ignores a request that arrives before hello', async () => {
     // ADR-0007: nothing can run before `ready`, and a Portal that delivers
-    // early is out of protocol (SPEC 6.2). The fault is logged instead of
+    // early is out of protocol. The fault is logged instead of
     // silently tolerated.
     const harness = startServer({
       autoHandshake: false,
@@ -254,7 +254,7 @@ describe('runServerProcess requests', () => {
 
   test('logs REQUEST_BEFORE_READY once, not once per request', async () => {
     // The timing fault stays diagnosable without letting the log volume track
-    // the request rate (SPEC 7.1).
+    // the request rate.
     const harness = startServer({
       autoHandshake: false,
       extensions: [{ name: 'echo', register: echoRegistration }],

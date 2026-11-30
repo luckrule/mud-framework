@@ -22,7 +22,7 @@ function countingDispatcher(): {
   return { backend, dispatcher, lines };
 }
 
-describe('Dispatcher access gate (SPEC 3.7)', () => {
+describe('Dispatcher access gate', () => {
   test('a default handler requires a session instead of entering a transaction', async () => {
     const { backend, dispatcher } = countingDispatcher();
     let calls = 0;

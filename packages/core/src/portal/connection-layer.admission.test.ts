@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 
 import { sessionHarness } from '../testing/connection-layer.ts';
 
-describe('ConnectionLayer connection admission (SPEC 6.1)', () => {
+describe('ConnectionLayer connection admission', () => {
   test('passes the semantic connection-limit reason to the transport', async () => {
     const { transport, layer } = sessionHarness({ maxConnections: 1 });
     await layer.start();

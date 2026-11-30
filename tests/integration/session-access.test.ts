@@ -15,7 +15,7 @@ import {
  * Access control over the real path: a WebSocket client, a real Portal child
  * and a real Server child running the `extension-trial` fixture. The assertions
  * use only the wire envelope and the business rows the fixture writes, never
- * framework internals (SPEC 3.7).
+ * framework internals.
  */
 const REQUEST_TIMEOUT_MS = 5000;
 
@@ -211,7 +211,7 @@ describe('session access over a real WebSocket and IPC', () => {
         });
 
         // The handler reached bindSession, but the failed request must not
-        // commit the route (SPEC 2).
+        // commit the route.
         const whoami = await callOnSocket(
           socket,
           {

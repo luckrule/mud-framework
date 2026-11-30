@@ -33,11 +33,11 @@ for (const value of Object.values(wireCodes)) {
 }
 
 describe('wire code table', () => {
-  test('matches the SPEC 7.2 snapshot exactly, in order', () => {
-    // The external wire contract (SPEC 7.2, INV-014), written out rather than
+  test('matches the wire code snapshot exactly, in order', () => {
+    // The external wire contract, written out rather than
     // derived from the table: a deletion, rename or reorder breaks downstream
     // clients, so it must fail here until someone edits this snapshot on
-    // purpose. Adding a code appends it here and in SPEC 7.2.
+    // purpose. Adding a code appends it here.
     const snapshot = [
       'FRAMEWORK_TIMEOUT',
       'FRAMEWORK_QUEUE_FULL',
@@ -69,7 +69,7 @@ describe('wire code table', () => {
 
   test('no two codes share a value', () => {
     // A second name for an existing string is a silent alias: both would appear
-    // distinct in code while downstream sees one code, which INV-014 forbids.
+    // distinct in code while downstream sees one code.
     expect(new Set(codeValues).size).toBe(codeValues.length);
   });
 
@@ -114,7 +114,7 @@ describe('failureLogLevel', () => {
 
   test('logs the expected access refusals at warn', () => {
     // They are framework codes, but a refusal is an expected outcome and must
-    // not page anyone (SPEC 7.1, 7.2).
+    // not page anyone.
     for (const code of [AUTH_REQUIRED, FORBIDDEN]) {
       expect(isFrameworkCode(code)).toBe(true);
       expect(failureLogLevel({ code })).toBe('warn');

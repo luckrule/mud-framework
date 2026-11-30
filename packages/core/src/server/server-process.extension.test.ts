@@ -59,7 +59,7 @@ describe('runServerProcess extension capabilities', () => {
 
   test('skips an extension whose requirements are unmet, and none of its handlers exist', async () => {
     // The defect this covers: a business requiring `transactions: full` ran
-    // silently on a `none` backend (INV-010).
+    // silently on a `none` backend.
     const backend = new MemoryStorageBackend({
       capabilities: { transactions: 'none' },
     });
@@ -160,7 +160,7 @@ describe('runServerProcess extension capabilities', () => {
 
     const error = await startupFailure(harness.done);
 
-    // SPEC 6.2 step 2: the process cannot run without it, so no `ready` and a
+    // The process cannot run without it, so no `ready` and a
     // ServerStartupError for the caller to map to a non-zero exit.
     expect(error.reason).toContain('banking');
     expect(messageTypes(harness.messages)).toEqual(['prepared']);

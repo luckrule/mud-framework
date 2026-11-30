@@ -30,7 +30,7 @@ describe('createProcessChannel singleton', () => {
   test('refuses a second channel in the same process', () => {
     // `process.send` and the `message`/`disconnect` events are process-global,
     // so a second channel would add a second listener and deliver every inbound
-    // message to both — two Servers executing the same request (INV-002).
+    // message to both — two Servers executing the same request.
     //
     // `bun test` has no `process.send`, so construction logs `IPC_UNAVAILABLE`;
     // a throwing logger proves that warn cannot change the singleton result.
@@ -111,7 +111,7 @@ describe('runServerProcess lifecycle', () => {
     );
     await tick();
 
-    // SPEC 7.1: an expected business refusal must not be recorded at error
+    // An expected business refusal must not be recorded at error
     // level. `PLAYER_NOT_FOUND` is not a framework code, so it is a refusal.
     const failures = harness
       .logs()
@@ -126,7 +126,7 @@ describe('runServerProcess lifecycle', () => {
   test('aborts within a fixed short budget when the channel closes with a stuck handler', async () => {
     // The bug this covers: the abort budget was `2 * timeoutMs`, which is four
     // minutes at `timeoutMs = 60s`. A Portal that died is not waiting for this
-    // process, and every extra second is a second of two writers (INV-002).
+    // process, and every extra second is a second of two writers.
     const release = Promise.withResolvers<void>();
     const inner = new MemoryStorageBackend();
     const backend: StorageBackend = {

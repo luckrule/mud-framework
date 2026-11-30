@@ -40,7 +40,7 @@ function harness(
   return { backend, dispatcher, lines };
 }
 
-describe('Dispatcher access policy (SPEC 3.7)', () => {
+describe('Dispatcher access policy', () => {
   test('a false decision refuses the request before the transaction', async () => {
     const { backend, dispatcher, lines } = harness(() => false);
     let calls = 0;

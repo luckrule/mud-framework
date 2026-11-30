@@ -191,7 +191,7 @@ describe('ConnectionLayer event send bound resolution', () => {
   test('bounds the write strictly wider than the transport declaration', () => {
     // The transport's own timeout is the verdict that explains a stalled write,
     // so this layer's fallback must outlast it rather than race it. Equal
-    // bounds would let the less specific "did not settle" win (SPEC 3.8).
+    // bounds would let the less specific "did not settle" win.
     const layer = layerWithTransport(
       new FakeTransport({ sendTimeoutMs: 60_000 }),
     );

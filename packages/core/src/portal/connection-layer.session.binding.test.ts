@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { sleep } from '../testing/common.ts';
 import { harness, lastFrame } from '../testing/connection-layer.ts';
 
-describe('ConnectionLayer session routing (SPEC 3.2, INV-004)', () => {
+describe('ConnectionLayer session routing', () => {
   test('a successful unbind removes the route before the next request', async () => {
     const { transport, dispatcher, layer } = await harness();
     dispatcher.register(
@@ -97,7 +97,7 @@ describe('ConnectionLayer session routing (SPEC 3.2, INV-004)', () => {
 
       if (mode === 'timed-out') {
         // The abandoned handler returns after the deadline; it must not apply
-        // its change then either (SPEC 2: only a successful request commits).
+        // its change then either (only a successful request commits).
         await handlerDone.promise;
       }
 
@@ -247,7 +247,7 @@ describe('ConnectionLayer session routing (SPEC 3.2, INV-004)', () => {
       result: 'bye',
     });
     // A repeat is still a successful no-op: the router cannot tell "never
-    // bound" from "already unbound" (SPEC 3.2).
+    // bound" from "already unbound".
     await transport.receive('c1', '{"id":"2","method":"logout"}');
     expect(lastFrame(transport, 'c1')).toEqual({
       id: '2',

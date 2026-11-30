@@ -58,7 +58,7 @@ describe('ConnectionLayer request', () => {
     await Promise.all([first, second]);
 
     // The second request must not even start before the first has finished:
-    // its writes have to be visible to it (SPEC 3.1).
+    // its writes have to be visible to it.
     expect(log).toEqual(['a:start', 'a:end', 'b:start', 'b:end']);
     expect(transport.sentTo('c1').map(parseFrame)).toEqual([
       { id: '1', ok: true, result: 'a' },
@@ -207,7 +207,7 @@ describe('ConnectionLayer request', () => {
 
   // One case per `return false` branch of `isExecutorOutcome` that the tests
   // above do not reach. Every case asserts a reply, because a rejected outcome
-  // that produced no frame is exactly the silent drop SPEC 3.5 forbids.
+  // that produced no frame would be a silent drop.
   //
   // Two inputs are chosen to make their branch observable rather than merely
   // exercised: `error: null` has no readable fields, so without the
@@ -443,7 +443,7 @@ describe('ConnectionLayer request', () => {
     await transport.receive('c1', '{"id":"r2","method":"look"}');
     await transport.receive('c1', '{"id":"r3","method":"look"}');
 
-    // SPEC 7.1: an expected business refusal must not be recorded at error
+    // An expected business refusal must not be recorded at error
     // level, or every "player not found" pages someone.
     const failures = lines
       .map(parseFrame)

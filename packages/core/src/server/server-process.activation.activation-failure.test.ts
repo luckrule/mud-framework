@@ -84,7 +84,7 @@ describe('runServerProcess two-phase activation', () => {
     expect(
       h.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
     ).toHaveLength(1);
-    // The storage this start opened must not outlive it (INV-002).
+    // The storage this start opened must not outlive it.
     expect(() => backend.transaction(() => Promise.resolve())).toThrow(
       /storage backend is closed/,
     );
@@ -139,7 +139,7 @@ describe('runServerProcess two-phase activation', () => {
     const error = await rejectionOf(h.done);
     expect(error).toBeInstanceOf(ServerChannelClosedError);
     expect(error.message).toContain('portal gone');
-    // The storage opened during the start must not outlive it (INV-002).
+    // The storage opened during the start must not outlive it.
     expect(() => backend.transaction(() => Promise.resolve())).toThrow(
       /storage backend is closed/,
     );

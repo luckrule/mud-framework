@@ -348,7 +348,7 @@ describe('Dispatcher.session', () => {
     await sleep(60);
 
     // The transaction is expired, so a binding made after the deadline is
-    // rejected like any other late write (SPEC 3.3, 3.4).
+    // rejected like any other late write.
     expect(bindError).toMatch(/expired/);
   });
 
