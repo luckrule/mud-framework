@@ -44,7 +44,7 @@ describe('runServerProcess shutdown', () => {
 
     // The accepted request still reports before `closed`, the late one is
     // refused with a stable code, and the backend is closed before the
-    // announcement. `prepared` is the two-phase handshake (ADR-0007).
+    // announcement. `prepared` is the two-phase handshake.
     expect(events).toEqual([
       'message.prepared',
       'message.ready',

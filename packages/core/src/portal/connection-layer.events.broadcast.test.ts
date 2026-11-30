@@ -7,7 +7,7 @@ import { parseFrame, tick } from '../testing/common.ts';
 import { sessionHarness } from '../testing/layer-harness.ts';
 
 /**
- * One Server emission addressed to several Sessions (ADR-0009): one encode,
+ * One Server emission addressed to several Sessions: one encode,
  * N deliveries, per-target drops, and the serial slot per Session unchanged.
  */
 

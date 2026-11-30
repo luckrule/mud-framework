@@ -23,7 +23,7 @@ describe('IpcExecutor handshake', () => {
     const startPromise = h.executor.start();
     const server = serverAt(h, 0);
 
-    // ADR-0007: the fake answers `hello` with `prepared`, so the two-phase
+    // The fake answers `hello` with `prepared`, so the two-phase
     // handshake is already complete before the first await.
     expectHandshake(server);
 

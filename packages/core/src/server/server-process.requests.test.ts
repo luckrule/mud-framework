@@ -233,7 +233,7 @@ describe('runServerProcess requests', () => {
   });
 
   test('ignores a request that arrives before hello', async () => {
-    // ADR-0007: nothing can run before `ready`, and a Portal that delivers
+    // Nothing can run before `ready`, and a Portal that delivers
     // early is out of protocol. The fault is logged instead of
     // silently tolerated.
     const harness = startServer({

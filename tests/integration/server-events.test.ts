@@ -16,7 +16,7 @@ import {
 } from './support/two-process-harness.ts';
 
 /**
- * Server-initiated events over the real two-process path (ADR-0008): a WebSocket
+ * Server-initiated events over the real two-process path: a WebSocket
  * client, a real Portal and a real Server child running the `extension-trial`
  * fixture. Assertions use the wire frames and Portal log lines only.
  */

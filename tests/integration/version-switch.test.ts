@@ -25,7 +25,7 @@ import {
  * SQLite file. The unit tests drive it through the in-memory channel pair, so
  * the parts only the deployment path can break — spawning a second Bun child,
  * waiting for the old one to actually exit, `activate` reaching a process that
- * has not opened storage yet — are not covered there (ADR-0007).
+ * has not opened storage yet — are not covered there.
  */
 const REQUEST_TIMEOUT_MS = 10_000;
 const START_TIMEOUT_MS = 10_000;
@@ -227,7 +227,7 @@ describe('version switch with real processes', () => {
         expect(dropped()).toBe(false);
 
         // The order the switch promises: the old process is retired before the
-        // replacement is activated (ADR-0007 step 2 before step 3). Both lines
+        // replacement is activated. Both lines
         // are required, so a missing one cannot turn the ordering check into a
         // tautology.
         const retiredAt = lineIndex(
