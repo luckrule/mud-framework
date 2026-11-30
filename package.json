@@ -12,7 +12,7 @@
     "lint": "oxlint --deny-warnings .",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "bun test --parallel",
-    "test:unit": "bun test packages --parallel",
+    "test:unit": "bun test ./packages ./scripts ./examples ./benchmarks --parallel",
     "test:integration": "bun test tests/integration --parallel",
     "bench:logger": "bun run benchmarks/logger.ts",
     "bench:game": "bun run benchmarks/game/index.ts",
