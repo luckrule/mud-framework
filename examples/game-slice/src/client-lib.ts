@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
  */
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-const CLOSE_WAIT_MS = 1000;
+export const CLOSE_WAIT_MS = 1000;
 const MAX_QUEUED_EVENTS = 1000;
 
 export interface GameEvent {

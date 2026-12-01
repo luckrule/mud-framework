@@ -10,6 +10,8 @@ import {
 import { SqliteBackend } from '../../packages/storage-sqlite/src/index.ts';
 
 import {
+  CLEANUP_EXIT_TIMEOUT_MS,
+  CLEANUP_PID_TIMEOUT_MS,
   POLL_INTERVAL_MS,
   PORTAL_EXIT_TIMEOUT_MS,
   PORTAL_FIXTURE,
@@ -30,11 +32,27 @@ import {
   serverReadyPids,
   serverStopLine,
   STREAM_CLOSE_TIMEOUT_MS,
+  STORE_TIMEOUT_MS,
   storeOneRow,
   waitForGone,
   waitForServerReadyPids,
 } from './support/portal-death-harness.ts';
 import type { CleanupResult } from './support/portal-death-harness.ts';
+import { realProcessTestTimeout } from './support/two-process-harness.ts';
+
+const PORTAL_CLEANUP_BUDGET_MS =
+  3 * CLEANUP_EXIT_TIMEOUT_MS + // Portal exit, Server exit and stderr close.
+  CLEANUP_PID_TIMEOUT_MS +
+  2 * POLL_INTERVAL_MS; // PID lookup and Server-exit polling can overshoot.
+const SIGNAL_SCENARIO_WAITS_MS = [
+  READY_TIMEOUT_MS,
+  SERVER_READY_LOG_TIMEOUT_MS + POLL_INTERVAL_MS,
+  STORE_TIMEOUT_MS, // Client connection.
+  STORE_TIMEOUT_MS, // Store reply.
+  PORTAL_EXIT_TIMEOUT_MS,
+  SERVER_EXIT_TIMEOUT_MS + POLL_INTERVAL_MS,
+  STREAM_CLOSE_TIMEOUT_MS,
+];
 
 type PortalMode = 'graceful' | 'default';
 
@@ -239,11 +257,21 @@ describe('Portal death does not orphan the Server', () => {
       async () => {
         await runSignalScenario(scenario);
       },
-      60_000,
+      realProcessTestTimeout({
+        waitsMs: SIGNAL_SCENARIO_WAITS_MS,
+        cleanupMs: PORTAL_CLEANUP_BUDGET_MS,
+      }),
     );
   }
 
-  test('a failed handshake still kills the Server before the database is removed', async () => {
-    await runBrokenHandshake();
-  }, 30_000);
+  test(
+    'a failed handshake still kills the Server before the database is removed',
+    async () => {
+      await runBrokenHandshake();
+    },
+    realProcessTestTimeout({
+      waitsMs: [READY_TIMEOUT_MS],
+      cleanupMs: PORTAL_CLEANUP_BUDGET_MS,
+    }),
+  );
 });
