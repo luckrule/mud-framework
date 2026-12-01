@@ -274,12 +274,29 @@ export interface SwitchReply {
   readonly error: string | undefined;
 }
 
-export async function requestSwitch(controlUrl: string): Promise<SwitchReply> {
-  const response = await withDeadline(
-    fetch(controlUrl, { method: 'POST' }),
-    CONTROL_TIMEOUT_MS,
-    'POST /switch',
-  );
+export async function requestSwitch(
+  controlUrl: string,
+  timeoutMs = CONTROL_TIMEOUT_MS,
+): Promise<SwitchReply> {
+  // Headers can arrive long before the body ends, so the deadline covers the
+  // whole exchange; the abort releases whatever is still in flight after it.
+  const controller = new AbortController();
+  try {
+    return await withDeadline(
+      exchangeSwitch(controlUrl, controller.signal),
+      timeoutMs,
+      'POST /switch',
+    );
+  } finally {
+    controller.abort();
+  }
+}
+
+async function exchangeSwitch(
+  controlUrl: string,
+  signal: AbortSignal,
+): Promise<SwitchReply> {
+  const response = await fetch(controlUrl, { method: 'POST', signal });
   const text = await response.text();
   let parsed: unknown;
   try {

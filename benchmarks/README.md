@@ -16,7 +16,7 @@
 
 ## 游戏热路径
 
-[`game/index.ts`](game/index.ts) 测单客户端顺序 look、不同客户端数的并发 look、往返 move、say 响应与接收事件延迟，以及空闲时 kill Server 到首个成功响应的恢复耗时；每客户端至多一个在途请求，无法取得 Server PID 时跳过恢复项。
+[`game/index.ts`](game/index.ts) 测单客户端顺序 look、不同客户端数的并发 look、往返 move、say 响应与接收事件延迟，以及空闲时 kill Server 到首个成功响应的恢复耗时；每客户端至多一个在途请求。恢复轮询在确认原 Server 已退出或替代 Server 就绪后才发请求，被杀 Server 的响应不计为恢复；发不出 kill 或已 kill 但超时未观测到恢复时非零退出，无法取得 Server PID 时标注跳过。
 
 默认启动真实 Portal + Server + WebSocket + SQLite，数据放临时目录；设置 `BENCH_URL` 或 `GAME_SLICE_URL` 时复用 Portal，不再启动或终止其进程，也不测恢复。
 
@@ -28,7 +28,7 @@
 
 - 报告切换耗时、控制端点往返、三段成功请求延迟、失败 / 超时 / 掉线与错误码；失败和超时不进入延迟分布，超时分列 client / framework，无成功样本不记零延迟。
 - 默认开启双客户端 say 探针；序号仅在成功后推进，接收端报告同 epoch 的缺口与重复；重复可能来自超时后重试，不能据此区分重复执行与重复投递。
-- 装配、连接、切换拒绝、清理失败或基线 / 窗口无样本时非零退出；请求错误、超时、掉线、事件缺口仅报告。
+- 装配、连接、切换拒绝、控制请求超时（含响应体读取与解析）、清理失败或基线 / 窗口无样本时非零退出；请求错误、超时、掉线、事件缺口仅报告。
 
 配置见 [`game/switch/support.ts`](game/switch/support.ts)：`SWITCH_CLIENTS`、`SWITCH_INTERVAL_MS`、`SWITCH_DURATION_SEC`（含 warmup）、`SWITCH_WARMUP_SEC`、`SWITCH_DATA_DIR`、`SWITCH_KEEP=1`、`SWITCH_EVENTS=0`、`REQUEST_TIMEOUT_MS`。
 
@@ -40,7 +40,7 @@
 
 - 每客户端至多一个在途请求；sender 执行命令，listener 只接收事件。`realistic` 使用随机 think time，`saturate` 不等待；`who` 计入 `game.look` 读路径。
 - say 的序号仅在成功后推进，失败重试复用序号；按 sender / 房间 epoch 统计缺口与重复，另计接收者换房、过期 epoch。事件延迟由同机 `Date.now()` 对齐，分辨率为毫秒。
-- 延迟直方图分位数取桶上界，min / max 单独精确记录；ops/s 的分母为各生成器测量窗口的并集；`deliveries/say` 以成功 say 为分母，超时但已提交时可能大于 1。
+- 延迟直方图分位数取桶上界，min / max 单独精确记录；60 s 以上的溢出桶没有上界，落在其中的分位数只标下界（`>60000.0`）；无样本时不记零延迟，延迟显示 `no samples`，room.say 窗口表的空窗显示 `n/a`；ops/s 的分母为各生成器测量窗口的并集；`deliveries/say` 以成功 say 为分母，超时但已提交时可能大于 1。
 - `room.say` 另按发送时间分入测量起点对齐的 5 分钟窗口，使用半开测量区间；JSON 仅保存有样本窗口，报告补齐中间空窗。
 - Linux 下采样 Portal / Server 的 RSS 与 fd；可用 `LOAD_RESOURCE_JSONL` 输出采样，文件在运行开始时截断，进程退出或读取失败时指标可缺失。
 - 默认启用计数 Server，统计 IPC 帧数 / JSON 字节数与 sender 请求耗时，结果包含 setup、login、logout；性能比较须使用相同 `LOAD_SERVER_STATS` 配置，崩溃或重启时统计可能缺失或只含最后一个 Server。

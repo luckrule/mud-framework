@@ -177,7 +177,7 @@ describe('windowed event aggregation', () => {
       BASE_MS + 2 * EVENT_WINDOW_MS,
     ]);
     expect(windows.map((window) => window.histogram.count)).toEqual([1, 0, 2]);
-    expect(windows[1]?.histogram.summary().p50Ns).toBe(0);
+    expect(windows[1]?.histogram.summary().p50.ns).toBe(0);
     expectWindowCoverage(aggregate);
   });
 

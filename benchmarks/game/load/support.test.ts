@@ -486,6 +486,51 @@ describe('LOAD_SERVER_STATS', () => {
   });
 });
 
+describe('histogram percentiles', () => {
+  const lastEdgeNs = 60_000_000_000;
+
+  test('a rank in the overflow bucket is a lower bound, not a value below the minimum', () => {
+    const histogram = new Histogram();
+    histogram.record(70_000_000_000);
+
+    expect(histogram.summary()).toEqual({
+      count: 1,
+      minNs: 70_000_000_000,
+      p50: { ns: lastEdgeNs, lowerBound: true },
+      p95: { ns: lastEdgeNs, lowerBound: true },
+      p99: { ns: lastEdgeNs, lowerBound: true },
+      maxNs: 70_000_000_000,
+      overflow: 1,
+    });
+  });
+
+  test('only ranks that land in the overflow bucket are lower bounds', () => {
+    const histogram = new Histogram();
+    for (let index = 0; index < 98; index += 1) {
+      histogram.record(1_000_000);
+    }
+    histogram.record(70_000_000_000);
+    histogram.record(80_000_000_000);
+    const summary = histogram.summary();
+
+    expect(summary.p95.lowerBound).toBe(false);
+    expect(summary.p95.ns).toBeGreaterThanOrEqual(1_000_000);
+    expect(summary.p95.ns).toBeLessThan(lastEdgeNs);
+    expect(summary.p99).toEqual({ ns: lastEdgeNs, lowerBound: true });
+    expect(summary.overflow).toBe(2);
+  });
+
+  test('a sample on the last edge still has an upper bound', () => {
+    const histogram = new Histogram();
+    histogram.record(lastEdgeNs);
+
+    expect(histogram.summary()).toMatchObject({
+      p99: { ns: lastEdgeNs, lowerBound: false },
+      overflow: 0,
+    });
+  });
+});
+
 describe('event latency windows', () => {
   const base = 1_700_000_000_000;
 
