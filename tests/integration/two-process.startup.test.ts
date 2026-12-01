@@ -8,7 +8,7 @@ import {
   tempDatabase,
 } from 'mud-framework-test-support';
 
-import type { ServerExitInfo } from '../../packages/core/src/index.ts';
+import type { ServerExitStatus } from '../../packages/core/src/index.ts';
 import { createInMemoryChannelPair } from '../../packages/core/src/ipc/channel.ts';
 import { SqliteBackend } from '../../packages/storage-sqlite/src/index.ts';
 
@@ -102,7 +102,7 @@ describe('two-process startup and stop', () => {
         behavior: 'echo',
       });
       const [channel] = createInMemoryChannelPair();
-      const exited = Promise.withResolvers<ServerExitInfo>();
+      const exited = Promise.withResolvers<ServerExitStatus>();
       const killed = Promise.withResolvers<void>();
       const target = {
         ...portal,
@@ -177,7 +177,7 @@ describe('two-process startup and stop', () => {
         behavior: 'echo',
       });
       const [channel] = createInMemoryChannelPair();
-      const exit: ServerExitInfo = { code: 0, signal: null, observed: true };
+      const exit: ServerExitStatus = { code: 0, signal: null, observed: true };
       const original = new Error('original assertion failure');
       const removeFailure = new Error('remove failed');
       let kills = 0;

@@ -6,17 +6,10 @@ import type { IpcChannel } from './channel.ts';
  * nothing was seen, not because the process exited without them. Callers must
  * treat an unobserved exit as "the process may still be alive".
  */
-export interface ServerExitInfo {
+export interface ServerExitStatus {
   readonly code: number | null;
   readonly signal: string | null;
   readonly observed: boolean;
-  /**
-   * The last stderr lines, when the spawn was asked to capture them. Absent
-   * under the default `inherit` mode, which is why this is optional: a startup
-   * failure's real cause (a syntax error, a missing module) otherwise exists
-   * only on the Portal's console and cannot reach a caller programmatically.
-   */
-  readonly stderrTail?: readonly string[];
 }
 
 /**
@@ -32,27 +25,30 @@ export interface ServerExitInfo {
  */
 export interface SpawnedServer {
   channel: IpcChannel;
-  /** Resolves once the child process is gone, or once that cannot be observed. */
-  exited: Promise<ServerExitInfo>;
+  /**
+   * Resolves once the child process is gone, or once that cannot be observed.
+   * A spawn that captures stderr resolves it only once its tail is final.
+   */
+  exited: Promise<ServerExitStatus>;
   /**
    * The exit recorded so far, readable synchronously. `undefined` means "no
    * exit has been recorded yet", not "this spawn cannot report one".
    *
-   * `exited` resolves on the same event, but its continuation runs a microtask
-   * later and the channel's `onClose` fires synchronously first: without a
-   * synchronous read the crash line reports `exitCode: null` and the real code
-   * survives only inside the free-text reason. Required because every spawn
-   * can answer it — the caller has no asynchronous fallback for the
+   * When the exit closes the channel, `onClose` runs before `exited` resolves:
+   * without a synchronous read the crash line reports `exitCode: null` and the
+   * real code survives only inside the free-text reason. Required because every
+   * spawn can answer it — the caller has no asynchronous fallback for the
    * channel-close path.
    */
-  lastExit(): ServerExitInfo | undefined;
+  lastExit(): ServerExitStatus | undefined;
   /**
-   * Live captured stderr, available before the exit is recorded. `undefined`
-   * when capture is off. A failure path that kills a process it is still
-   * holding (a switch timing out on `ready`) reads this, because the exit — and
-   * with it `lastExit().stderrTail` — can only be recorded after the kill.
+   * The captured stderr tail, and its only channel; absent when the spawn does
+   * not capture. Every call returns a frozen snapshot of the lines so far. Once
+   * `exited` has resolved it returns the final tail, drained from the pipe,
+   * which no longer changes. A startup failure's real cause (a syntax error, a
+   * missing module) otherwise exists only on the Portal's console.
    */
-  stderrTail?: () => readonly string[] | undefined;
+  stderrTail?: () => readonly string[];
   /** Forcible termination, used when graceful shutdown stalls. */
   kill(): void;
 }

@@ -1,7 +1,7 @@
 /**
  * The time budgets the Portal spends on a Server, kept apart from the state
  * machine that spends them: the defaults, the constants the close formula is
- * built from, and the formula itself.
+ * built from, the formula itself, and the stderr waits.
  */
 
 /** Max replays of one request before it reaches a terminal state. */
@@ -51,6 +51,24 @@ export const EXIT_WAIT_TIMEOUT_MS = 2000;
  * hop, so "the Server used its whole budget" is the observable outcome.
  */
 export const SHUTDOWN_ACK_SLACK_MS = 250;
+
+/**
+ * Bounds how long exit reporting waits for the stderr pipe to drain. Bun
+ * reports the exit independently of the pipe, so without this the tail a
+ * consumer reads can be empty; a grandchild can keep the pipe open forever, so
+ * the wait has to be bounded — the tail is diagnostic, not evidence.
+ */
+export const STDERR_DRAIN_GRACE_MS = 250;
+
+/**
+ * How long a failed switch waits for a replacement that already died to report
+ * its exit. Bounded because the exit confirms storage was released but the
+ * stderr tail is only a diagnostic: an unobservable exit must not delay the
+ * rejection. It outlasts the drain grace because the tail is final only once
+ * `exited` resolves, and the 250ms on top covers the channel close that wakes
+ * the switch arriving before the exit report that starts the drain.
+ */
+export const SWITCH_STDERR_GRACE_MS = STDERR_DRAIN_GRACE_MS + 250;
 
 /**
  * Bounds concurrent unacknowledged requests within their deadlines. Portal-side

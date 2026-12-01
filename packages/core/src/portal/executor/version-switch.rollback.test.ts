@@ -2,7 +2,7 @@ import { describe, expect, jest, test } from 'bun:test';
 
 import type { IpcChannel } from '../../ipc/channel.ts';
 import { IpcChannelClosedError } from '../../ipc/channel.ts';
-import type { ServerExitInfo, SpawnedServer } from '../../ipc/spawn-port.ts';
+import { STDERR_DRAIN_GRACE_MS } from '../../shared/budget.ts';
 import { rejectionOf } from '../../testing/common.ts';
 import {
   flushMicrotasks,
@@ -428,36 +428,119 @@ describe('IpcExecutor switchTo', () => {
     await h.executor.close();
   });
 
-  test('waits for the exit promise before snapshotting the stderr tail', async () => {
-    // `exited` is set synchronously when the channel closes, but the real spawn
-    // resolves the exit promise only after the stderr pipe is drained. Returning
-    // early on the flag would snapshot a tail that is still missing its last
-    // lines — exactly the diagnostic this rejection exists to carry.
+  test('freezes its own copy of the tail a custom spawn hands out', async () => {
+    // `switchTo({spawn})` is an extension point: nothing stops its accessor
+    // from handing out an array it keeps changing.
     const h = switchable({ startTimeoutMs: 500 });
     await started(h);
+    const lines = ['error: first line'];
 
-    const tail = ['error: first line'];
-    const base = h.makeServer({
-      silentOnHello: true,
-      closeChannelOnExit: true,
-      stderrTail: tail,
+    const error = await rejectionOf(
+      h.executor.switchTo({
+        spawn: () => {
+          const handle = labelledServer(h, 'new', { silentOnHello: true });
+          const spawned = h.servers.at(-1);
+          setTimeout(() => {
+            spawned?.crash(1);
+          }, 0);
+          return { ...handle, stderrTail: () => lines };
+        },
+      }),
+    );
+    lines.push('error: late line');
+
+    if (!isServerSwitchError(error)) {
+      throw new Error(`expected a ServerSwitchError, got: ${error.message}`);
+    }
+    expect(error.details.stderrTail).toEqual(['error: first line']);
+    expect(Object.isFrozen(error.details.stderrTail)).toBe(true);
+    await h.executor.close();
+  });
+
+  test('waits for the exit promise before snapshotting the stderr tail', async () => {
+    // A descendant holding the pipe makes the drain run out its grace, and the
+    // disconnect that wakes the switch can come before the exit report that
+    // starts the drain: the line the drain completes must still reach the
+    // rejection, the diagnostic it exists to carry.
+    jest.useFakeTimers();
+    try {
+      const h = switchable({ startTimeoutMs: 500 });
+      await started(h);
+      const lines = ['error: first line'];
+      const switching = rejectionOf(
+        h.executor.switchTo({
+          spawn: () =>
+            h.makeServer({
+              label: 'new',
+              silentOnHello: true,
+              // A real kill is reported later; recording it at once would start
+              // the drain at the disconnect.
+              killExits: false,
+              stderrTail: lines,
+              stderrDrainMs: STDERR_DRAIN_GRACE_MS,
+            }),
+        }),
+      );
+      const replacement = serverAt(h, 1);
+      replacement.closeChannel();
+      await flushMicrotasks();
+      jest.advanceTimersByTime(1);
+      replacement.crash(1);
+      // Up to the drain's last millisecond: a switch that stopped waiting has
+      // read the tail by now.
+      jest.advanceTimersByTime(STDERR_DRAIN_GRACE_MS - 1);
+      await flushMicrotasks();
+      lines.push('error: last line');
+      jest.advanceTimersByTime(1);
+      const error = await switching;
+
+      if (!isServerSwitchError(error)) {
+        throw new Error(`expected a ServerSwitchError, got: ${error.message}`);
+      }
+      expect(error.details.stderrTail).toEqual([
+        'error: first line',
+        'error: last line',
+      ]);
+      await h.executor.close();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('carries the tail captured so far for a replacement killed before its exit is reported', async () => {
+    // A replacement abandoned at the prepare timeout is still running and a
+    // real kill is reported later, so the rejection is built before any exit
+    // is recorded.
+    const h = switchable({ startTimeoutMs: 40 });
+    await started(h);
+
+    const error = await rejectionOf(
+      h.executor.switchTo({
+        spawn: () =>
+          h.makeServer({
+            label: 'new',
+            silentOnHello: true,
+            killExits: false,
+            stderrTail: ['error: still loading'],
+          }),
+      }),
+    );
+    const replacement = serverAt(h, 1);
+
+    if (!isServerSwitchError(error)) {
+      throw new Error(`expected a ServerSwitchError, got: ${error.message}`);
+    }
+    expect({
+      kills: replacement.killCount,
+      lastExit: replacement.handle.lastExit(),
+      tail: error.details.stderrTail,
+    }).toStrictEqual({
+      kills: 1,
+      lastExit: undefined,
+      tail: ['error: still loading'],
     });
-    const exit = Promise.withResolvers<ServerExitInfo>();
-    void base.exited.then((info) => {
-      setTimeout(() => {
-        tail.push('error: last line');
-        exit.resolve(info);
-      }, 10);
-      return undefined;
-    });
-    const spawn: SpawnedServer = { ...base, exited: exit.promise };
-
-    const switching = h.executor.switchTo({ spawn: () => spawn });
-    h.servers.at(-1)?.crash(1);
-    const error = await rejectionOf(switching);
-
-    expect(error.message).toContain('error: first line');
-    expect(error.message).toContain('error: last line');
+    // The kill lands, so `close()` can confirm the exit.
+    replacement.crash(1);
     await h.executor.close();
   });
 

@@ -361,33 +361,25 @@ describe('version switch failure paths with real processes', () => {
         expect(details.closeAborted).toBe(false);
         expect(details.pendingExits).toBe(0);
 
-        await until(
-          () =>
-            details.stderrTail?.some((line) =>
-              line.includes('server process failed: boot failed'),
-            ) === true,
-          WAIT_MS,
-          'stderr tail to carry the boot failure',
-        );
         const tail = details.stderrTail;
         if (tail === undefined) {
           throw new Error('the rejection carried no stderr tail');
         }
+        expect(tail.join('\n')).toContain('server process failed: boot failed');
         expect(tail.length).toBeLessThanOrEqual(5);
         expect(error.message).toContain('server process failed: boot failed');
         // Not the timeout path: the replacement died, which is a different
         // operational story from a slow start.
         expect(error.message).not.toContain('within');
 
-        // The details hand out a snapshot. The spawn keeps the live tail
-        // array, so a mutation arriving after the switch settled would
-        // otherwise rewrite a rejection the caller is already handling.
+        // The rejection outlives the switch, so nothing may rewrite its tail.
+        expect(Object.isFrozen(tail)).toBe(true);
         if (replacement === undefined) {
           throw new Error('the switch never spawned a replacement');
         }
-        const liveTail = replacement.lastExit()?.stderrTail;
-        expect(liveTail).toBeDefined();
-        expect(tail).not.toBe(liveTail);
+        const capturedTail = replacement.stderrTail?.();
+        expect(capturedTail).toBeDefined();
+        expect(tail).not.toBe(capturedTail);
         const settledLength = tail.length;
         await sleep(LATE_TAIL_WINDOW_MS);
         expect(tail.length).toBe(settledLength);
@@ -789,17 +781,15 @@ describe('version switch failure paths with real processes', () => {
         expect(details.promoted).toBe(false);
         expect(details.closeAborted).toBe(false);
         expect(details.pendingExits).toBeGreaterThanOrEqual(1);
-        // The staged process is killed at this moment, so the exit record is
-        // not written yet: the diagnostic has to come from the live capture,
-        // and still reach the rejection the caller reads.
-        await until(
-          () =>
-            details.stderrTail?.some((line) =>
-              line.includes('stub: prepared but never activating'),
-            ) === true,
-          WAIT_MS,
-          'stderr tail to carry the stub diagnostic',
+        // The tail is read at the kill, before any exit is recorded.
+        const tail = details.stderrTail;
+        if (tail === undefined) {
+          throw new Error('the rejection carried no stderr tail');
+        }
+        expect(tail.join('\n')).toContain(
+          'stub: prepared but never activating',
         );
+        expect(Object.isFrozen(tail)).toBe(true);
         expect(error.message).toContain('stub: prepared but never activating');
 
         const stagedPid = lastPid(portal.logs, READY_TIMEOUT_WARN);
