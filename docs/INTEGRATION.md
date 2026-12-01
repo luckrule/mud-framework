@@ -83,3 +83,4 @@
 - 事件退订、执行器关闭、传输关闭依次执行，前一步失败不跳过后续步骤；单项失败直接传播，多项失败时按此顺序用 `AggregateError` 报告。启动失败的清理失败只记录日志，调用方得到原始启动错误，之后的 `stop()` 仍报告这些失败；重复 `stop()` 返回同一结果，`stopped` 或 `listening: false` 不证明资源已释放。
 - 外部停止预算覆盖连接层排空、执行器关闭、传输关闭三段；`IpcExecutor.closeBudgetMs` 仅覆盖执行器，预算来源见 [`budget.ts`](../packages/core/src/shared/budget.ts) 与 [`connection-layer-options.ts`](../packages/core/src/portal/connection-layer-options.ts)。
 - Portal 丢失后 Server 尝试有界排空与关闭后端，入口 Promise reject；Portal 内存中的未确认输入随之丢失。
+- 启动中的 `shutdown`、链路断开与父进程丢失不等待启动完成：`shutdown` 以其 `timeoutMs` 为界，后两者与启动失败的清理以固定中止预算 [`ABORT_TIMEOUT_MS`](../packages/core/src/server/server-shutdown.ts) 为界；未返回的 Extension `register` 被放弃，预算内未返回的 `createBackend` 所建后端在返回后关闭。入口 Promise 结算不代表后端已关闭。

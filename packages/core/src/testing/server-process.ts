@@ -175,6 +175,13 @@ export function numberField(
   return value;
 }
 
+/** The names of a log line's own fields, without the logger's `level`, `time` and `msg`. */
+export function fieldsOf(line: Record<string, unknown> | undefined): string[] {
+  return Object.keys(line ?? {})
+    .filter((key) => key !== 'level' && key !== 'time' && key !== 'msg')
+    .toSorted();
+}
+
 export function echoRegistration(registrar: ExtensionRegistrar): void {
   registrar.register('echo', (_ctx, payload) => Promise.resolve(payload), {
     access: 'public',

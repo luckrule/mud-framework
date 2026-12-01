@@ -249,6 +249,8 @@ describe('runServerProcess shutdown', () => {
     // The dispatcher already answered the request at `timeoutMs` while the
     // handler kept running, so nothing is left in flight to name here.
     expect(closeTimeouts[0]?.pendingRequests).toBe(0);
+    // The code alone says the close overran; a pending creation has its own.
+    expect(closeTimeouts[0]).not.toHaveProperty('stage');
     release.resolve();
     await tick();
   });
