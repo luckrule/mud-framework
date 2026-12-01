@@ -23,10 +23,10 @@ export const READY_TIMEOUT_MS = 15_000;
 /** Allows the layer drain, executor close budget and process-scheduling slack. */
 export const PORTAL_EXIT_TIMEOUT_MS = 30_000;
 export const SERVER_EXIT_TIMEOUT_MS = 10_000;
-const CLEANUP_EXIT_TIMEOUT_MS = 3000;
-const CLEANUP_PID_TIMEOUT_MS = 2000;
+export const CLEANUP_EXIT_TIMEOUT_MS = 3000;
+export const CLEANUP_PID_TIMEOUT_MS = 2000;
 export const STREAM_CLOSE_TIMEOUT_MS = 2000;
-const STORE_TIMEOUT_MS = 5000;
+export const STORE_TIMEOUT_MS = 5000;
 export const SERVER_READY_LOG_TIMEOUT_MS = 5000;
 export const POLL_INTERVAL_MS = 50;
 const STDERR_TAIL_LINES = 20;

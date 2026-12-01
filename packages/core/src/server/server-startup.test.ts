@@ -15,14 +15,14 @@ import type { ServerProcessOptions } from './server-process.ts';
 import {
   type StartupDeps,
   type StartupResult,
+  ServerStartup,
   ServerStartupError,
-  startServer,
 } from './server-startup.ts';
 
 interface Harness {
   /** The Portal end: observes what startup sent. */
   portal: IpcChannel;
-  /** The Server end handed to `startServer`. */
+  /** The Server end handed to `ServerStartup`. */
   channel: IpcChannel;
   messages: unknown[];
   logs: () => Record<string, unknown>[];
@@ -56,6 +56,7 @@ function harness(extensions: readonly Extension[] = []): Harness {
         ...overrides,
       },
       logger,
+      onFailure: () => undefined,
     }),
   };
 }
@@ -71,15 +72,15 @@ function echoExtension(name = 'echo'): Extension {
   };
 }
 
-describe('startServer', () => {
+describe('ServerStartup', () => {
   test('returns the runtime and sends nothing', async () => {
     const backend = new MemoryStorageBackend({
       capabilities: { concurrency: 'pooled' },
     });
     const test1 = harness([echoExtension()]);
-    const result: StartupResult = await startServer(
+    const result: StartupResult = await new ServerStartup(
       test1.deps({ createBackend: () => backend }),
-    );
+    ).run();
 
     // The readiness barrier belongs to the caller: sending it here would cross
     // it before a request handler exists, and Portal is entitled to deliver the
@@ -118,7 +119,7 @@ describe('startServer', () => {
       },
     ]);
 
-    const { runtime } = await startServer(test1.deps());
+    const { runtime } = await new ServerStartup(test1.deps()).run();
     const outcome = await runtime.executor.execute({
       requestId: 'req-1',
       connectionId: 'c1',
@@ -148,7 +149,7 @@ describe('startServer', () => {
     // handler installed here would deliver requests before the caller can say
     // the process is active.
     const test1 = harness([echoExtension()]);
-    const { runtime } = await startServer(test1.deps());
+    const { runtime } = await new ServerStartup(test1.deps()).run();
 
     test1.portal.send(requestMessage());
     await Promise.resolve();
@@ -163,17 +164,20 @@ describe('startServer', () => {
       capabilities: { maxTransactionDurationMs: Number.NaN },
     });
     const test1 = harness([echoExtension()]);
-
-    const error = await rejectionOf(
-      startServer(test1.deps({ createBackend: () => backend })),
+    const startup = new ServerStartup(
+      test1.deps({ createBackend: () => backend }),
     );
+
+    const error = await rejectionOf(startup.run());
 
     if (!(error instanceof ServerStartupError)) {
       throw new Error(`expected ServerStartupError, got ${error.name}`);
     }
     expect(error.reason).toContain('maxTransactionDurationMs');
     expect(received(test1.messages)).toEqual([]);
-    // The backend was created, so it must not stay open.
+    // The backend was created, so it must not stay open. `close` hands back
+    // the close the failure already began.
+    await startup.close();
     expect(() => backend.capabilities()).toThrow(/closed/);
     expect(
       test1.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
@@ -184,13 +188,13 @@ describe('startServer', () => {
     const test1 = harness();
 
     const error = await rejectionOf(
-      startServer(
+      new ServerStartup(
         test1.deps({
           createBackend: () => {
             throw new Error('disk unavailable');
           },
         }),
-      ),
+      ).run(),
     );
 
     expect(error).toBeInstanceOf(ServerStartupError);
@@ -209,7 +213,7 @@ describe('startServer', () => {
       let created = 0;
 
       const error = await rejectionOf(
-        startServer(
+        new ServerStartup(
           test1.deps({
             createBackend: () => {
               created += 1;
@@ -217,7 +221,7 @@ describe('startServer', () => {
             },
             maxEventsPerRequest: value as number,
           }),
-        ),
+        ).run(),
       );
 
       if (!(error instanceof ServerStartupError)) {
@@ -236,7 +240,7 @@ describe('startServer', () => {
     const test1 = harness();
     let created = 0;
 
-    const { runtime } = await startServer(
+    const { runtime } = await new ServerStartup(
       test1.deps({
         createBackend: () => {
           created += 1;
@@ -244,7 +248,7 @@ describe('startServer', () => {
         },
         maxEventsPerRequest: 2,
       }),
-    );
+    ).run();
 
     expect(created).toBe(1);
     await runtime.executor.close();

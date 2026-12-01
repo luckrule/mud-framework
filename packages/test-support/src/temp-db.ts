@@ -15,13 +15,12 @@ export interface TempDatabase {
 export function tempDatabase(
   options: {
     readonly prefix?: string;
-    readonly filename?: string;
   } = {},
 ): TempDatabase {
   const directory = mkdtempSync(join(tmpdir(), options.prefix ?? 'mud-test-'));
   return {
     directory,
-    path: join(directory, options.filename ?? 'server.sqlite'),
+    path: join(directory, 'server.sqlite'),
     remove(): void {
       rmSync(directory, { recursive: true, force: true });
     },

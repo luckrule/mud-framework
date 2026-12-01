@@ -53,8 +53,8 @@ export const DEFAULT_MAX_EVENTS_PER_REQUEST = 1024;
 
 /**
  * Constructor-time validation, not a per-request check: a bad value is a
- * deployment error and must refuse startup. Called by both `startServer` and
- * the `Dispatcher` constructor, so a JavaScript caller that bypasses the
+ * deployment error and must refuse startup. Called by both `ServerStartup.run`
+ * and the `Dispatcher` constructor, so a JavaScript caller that bypasses the
  * startup path still gets the same refusal. `unknown` because a JavaScript
  * caller can pass anything the type says it cannot. The message names the full
  * contract — a safe integer, not merely a positive one — because

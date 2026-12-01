@@ -21,8 +21,13 @@ import type {
   ServerProcessOptions,
   ServerProcessTestOptions,
 } from './server-process-options.ts';
-import { ABORT_TIMEOUT_MS, ServerShutdown } from './server-shutdown.ts';
-import type { Runtime } from './server-startup.ts';
+import type { ChannelCloseStage, CloseTarget } from './server-shutdown.ts';
+import {
+  ABORT_TIMEOUT_MS,
+  ServerShutdown,
+  runnerOf,
+} from './server-shutdown.ts';
+import type { ServerStartup, StartupAbortTrigger } from './server-startup.ts';
 import { ServerStartupError } from './server-startup.ts';
 
 export type { ServerProcessOptions };
@@ -58,10 +63,10 @@ type Phase =
  * handler execution and the only storage writer.
  *
  * Startup is two-phase: `hello` is answered with `prepared` while no
- * storage exists, and only `activate` runs `startServer` (backend, capability
- * self-check, Extensions, `ready`). A Portal that never activates never makes
- * this process a writer, which is what lets a replacement Server be spawned
- * before the old one released storage.
+ * storage exists, and only `activate` runs `ServerStartup` (backend, capability
+ * self-check, Extensions) and then `ready`. A Portal that never activates never
+ * makes this process a writer, which is what lets a replacement Server be
+ * spawned before the old one released storage.
  *
  * A library function rather than an entry point, because the Extension and the
  * backend belong to the business and the framework ships neither:
@@ -79,6 +84,13 @@ type Phase =
  * - rejects with `ServerStartupError` when activation never reached `ready`, and
  *   with `ServerChannelClosedError` when the link died without `shutdown`: exit
  *   non-zero so the Portal restart policy sees a failure.
+ *
+ * Each outcome arrives within its budget even when `createBackend`, an
+ * Extension's `register` or the backend close never returns: a `shutdown`
+ * within its `timeoutMs`, a dead link, a lost parent or a failed start within
+ * the fixed abort budget. A rejection, like a resolution, does not mean storage
+ * was released: a backend still being created when the budget ran out is
+ * closed once it arrives, and a close that overran keeps running.
  */
 export function runServerProcess(options: ServerProcessOptions): Promise<void> {
   return new ServerProcess(options).run();
@@ -101,8 +113,9 @@ class ServerProcess {
   private readonly channel: IpcChannel;
   private readonly completion = Promise.withResolvers<void>();
   /**
-   * Resolves once the Server is ready, or when an orderly shutdown ended the
-   * process before that happened; rejects when startup failed.
+   * Resolves once the Server is ready, once a stop request has taken over the
+   * start (the stop then settles `completion`), or when an orderly shutdown
+   * ended the process before activation; rejects when startup failed.
    */
   private readonly activation = Promise.withResolvers<void>();
   private readonly shutdown: ServerShutdown;
@@ -116,29 +129,17 @@ class ServerProcess {
    */
   private preReadyInputLogged = false;
   /**
-   * The running backend and dispatcher. Stored because the parent-liveness poll
-   * fires outside the message flow, where the runtime is not a parameter.
+   * What a stop request must close: the start from `activate` on, then the
+   * running Server. Stored because the parent-liveness poll fires outside the
+   * message flow, where neither is a parameter.
    */
-  private runtime: Runtime | undefined;
+  private closeTarget: CloseTarget | undefined;
   /**
-   * The request runner, created together with the runtime. Stored for the same
-   * reason: the parent-liveness poll reaches the drain through `abort`.
+   * Set once no path may try to close the link again: Portal closed it, or
+   * `closeChannel` made its one attempt, a throwing one included. A close is
+   * never retried, so this does not prove the link is closed.
    */
-  private runner: RequestRunner | undefined;
-  /** A `shutdown` that arrived while `startServer` was still running. */
-  private pendingShutdown: ShutdownMessage | undefined;
-  /**
-   * The link died before activation. Recorded because the readiness barrier may
-   * only be crossed later, and a startup that finishes after the death must
-   * close the storage it just opened instead of announcing readiness.
-   */
-  private channelClosedReason: string | undefined;
-  /**
-   * The parent was seen gone while a start was in flight. Same reason as
-   * `channelClosedReason`: the start owns the close and must not announce
-   * readiness to a Portal that no longer exists.
-   */
-  private parentGoneReason: string | undefined;
+  private channelClosed = false;
 
   constructor(options: ServerProcessTestOptions) {
     this.options = options;
@@ -150,9 +151,11 @@ class ServerProcess {
       options.channel ?? createProcessChannel({ logger: this.logger });
     this.shutdown = new ServerShutdown({
       logger: this.logger,
-      channel: this.channel,
       readAbortBudgetMs: () => options.abortTimeoutMs ?? ABORT_TIMEOUT_MS,
       sendQuietly: (message, what) => this.sendQuietly(message, what),
+      closeChannel: (reason, stage) => {
+        this.closeChannel(reason, stage);
+      },
       markShuttingDown: () => {
         this.enterShuttingDown();
       },
@@ -187,7 +190,7 @@ class ServerProcess {
       // early `onClose` handler from logging a second, misleading
       // `IPC_CHANNEL_CLOSED` for the link this line closes.
       this.phase = 'shutting-down';
-      this.channel.close('startup failed');
+      this.closeChannel('startup failed', 'startup');
       throw error;
     }
     try {
@@ -200,53 +203,46 @@ class ServerProcess {
   }
 
   /**
-   * Waits for the handshake and then for activation. The channel
-   * may buffer what arrived before registration, so the handlers go in first.
+   * Waits for the handshake and then for activation.
    *
-   * The parent watch goes in here rather than after `ready`: a prepared Server
-   * holds no storage, but it can still be the process a `SIGKILL`ed Portal left
-   * behind, and nothing else would ever tell it to stop. It is unref'd, so it
-   * does not keep the process alive on its own.
+   * The parent baseline comes before the handlers: registering them replays
+   * buffered messages, and a replayed `hello` answered at once starts the
+   * activation inside that call, so a later baseline may already be the new
+   * parent's. The watch runs from here rather than after `ready`: a prepared
+   * Server holds no storage, but it can still be the process a `SIGKILL`ed
+   * Portal left behind, and nothing else would ever tell it to stop. It is
+   * unref'd, so it does not keep the process alive on its own.
    */
   private async begin(): Promise<void> {
+    this.parentWatch.start();
     this.channel.onMessage((raw) => {
       this.onMessage(raw);
     });
     this.channel.onClose((reason) => {
       this.onChannelClose(reason);
     });
-    this.parentWatch.start();
     await this.activation.promise;
   }
 
   /**
-   * The parent disappeared. Before activation there is no storage to drain, so
-   * the activation is failed and the link closed; once a runtime exists the
-   * close belongs to `abort`. During `starting` the start owns whatever it
-   * opened and closes it when it finishes.
+   * The parent disappeared. Whatever was opened is closed under the abort
+   * budget: the running Server is drained first, a start in flight is released.
+   * Before activation nothing was opened, so the activation is failed and the
+   * link closed.
    */
   private onParentGone(): void {
     if (this.phase === 'shutting-down') {
       return;
     }
-    const wasStarting = this.phase === 'starting';
     const reason = 'the parent process is gone';
     this.enterShuttingDown();
-    this.parentGoneReason = reason;
     this.logger.error(
       { code: 'IPC_PARENT_GONE', reason },
       'parent process gone; server stopping',
     );
-    const runtime = this.runtime;
-    const runner = this.runner;
-    if (runtime !== undefined && runner !== undefined) {
-      void this.shutdown.abort(runtime, runner, reason);
-      return;
-    }
-    if (wasStarting) {
-      // `startServer` is mid-flight and owns what it opened: it closes the
-      // backend and rejects the activation when it finishes, so rejecting here
-      // would let the caller exit the process while that close is in flight.
+    const target = this.closeTarget;
+    if (target !== undefined) {
+      this.abort(target, reason, 'parent-gone');
       return;
     }
     // Before activation there is no storage to drain, but `run()` is
@@ -254,7 +250,41 @@ class ServerProcess {
     // return instead of outliving the Portal that started it. Closing the link
     // is what lets the event loop empty; without it an orphan lingers.
     this.activation.reject(new ServerChannelClosedError(reason));
-    this.channel.close(reason);
+    this.closeChannel(reason, 'abort');
+  }
+
+  /**
+   * Hands the close to the abort. A start it takes over ends here (see
+   * `takeOver`). A running Server's activation stays with its `ready` send,
+   * which is still on the stack when Portal reacts to `ready` at once: a send
+   * that then fails must still end the run as a failed start.
+   */
+  private abort(
+    target: CloseTarget,
+    reason: string,
+    trigger: StartupAbortTrigger,
+  ): void {
+    if ('startup' in target) {
+      this.takeOver(target.startup, trigger, reason);
+    }
+    void this.shutdown.abort(target, reason);
+  }
+
+  /**
+   * Ends a start that a stop takes over, in the same turn: the hooks' signal
+   * aborts before any other code runs, and the start, which checks `released`
+   * between its steps, cannot take one more step, up to sending `ready`, before
+   * the close flow resumes from its first `await`. Its activation ends too, so
+   * `run()` waits for the completion the stop settles; the stop still bounds
+   * the close begun here.
+   */
+  private takeOver(
+    startup: ServerStartup,
+    trigger: StartupAbortTrigger,
+    reason: string,
+  ): void {
+    void startup.release(trigger, reason);
+    this.activation.resolve();
   }
 
   /**
@@ -369,6 +399,12 @@ class ServerProcess {
     );
   }
 
+  /** The request runner; present once the start attached the running Server. */
+  private get runner(): RequestRunner | undefined {
+    const target = this.closeTarget;
+    return target === undefined ? undefined : runnerOf(target);
+  }
+
   /**
    * A request before `ready` cannot run: no backend and no handler exist yet,
    * and the Portal must not deliver before the barrier.
@@ -423,27 +459,33 @@ class ServerProcess {
 
   private onShutdown(message: ShutdownMessage): void {
     if (this.phase === 'shutting-down') {
+      // Also reached during an abort or a failed start's cleanup, so the
+      // reason must not claim an earlier shutdown.
       this.logger.warn(
-        { code: 'SHUTDOWN_IN_PROGRESS', reason: 'shutdown already requested' },
-        'duplicate shutdown ignored',
+        {
+          code: 'SHUTDOWN_IN_PROGRESS',
+          reason: 'the server is already stopping',
+        },
+        'shutdown ignored while stopping',
       );
       return;
     }
-    const runtime = this.runtime;
-    const runner = this.runner;
-    if (runtime !== undefined && runner !== undefined) {
-      this.shutdown.begin(runtime, runner, message);
-      return;
-    }
-    if (this.phase === 'starting') {
-      // Storage is opening right now; closing the link here would leave a
-      // backend no one owns. The start finishes and then closes it.
-      this.phase = 'shutting-down';
-      this.pendingShutdown = message;
-      this.logger.info(
-        { pid: process.pid },
-        'shutdown requested during activation; closing after start',
-      );
+    const target = this.closeTarget;
+    if (target !== undefined) {
+      // Only a start is taken over here; a running Server's activation stays
+      // with its `ready` send (see `abort`).
+      if ('startup' in target) {
+        this.logger.info(
+          { pid: process.pid },
+          'shutdown requested during activation; stopping the start',
+        );
+        this.takeOver(
+          target.startup,
+          'shutdown',
+          'shutdown requested during activation',
+        );
+      }
+      this.shutdown.begin(target, message);
       return;
     }
     // Before activation there is no storage to drain or close, so an
@@ -454,50 +496,62 @@ class ServerProcess {
       'server shut down before activation; no storage was opened',
     );
     this.sendQuietly({ type: 'closed', reason: 'shutdown' }, 'closed');
-    this.channel.close('shutdown complete');
+    this.closeChannel('shutdown complete', 'shutdown');
     this.completion.resolve();
     this.activation.resolve();
   }
 
   /**
-   * The link closed. The reason is always recorded for a start that may still
-   * be in flight: it must close the storage it just opened instead of
-   * announcing readiness to a Portal that is gone.
+   * The link closed without `shutdown`. Whatever was opened is closed under
+   * the abort budget; before activation nothing was, so failing the activation
+   * cannot leave a second writer behind.
    */
   private onChannelClose(reason: string): void {
-    this.channelClosedReason = reason;
+    this.channelClosed = true;
     if (this.phase === 'shutting-down') {
       // Our own `close` at the end of an orderly shutdown, or the close that an
       // abort already issued.
       return;
     }
-    const runtime = this.runtime;
-    const runner = this.runner;
-    if (runtime === undefined || runner === undefined) {
-      // No storage is open before `ready`, so failing here cannot
-      // leave a second writer behind. During `starting` the run
-      // itself closes whatever it just opened; rejecting here as well would let
-      // the caller exit the process while that close is still in flight.
-      this.logger.error(
-        { code: 'IPC_CHANNEL_CLOSED', reason },
-        'ipc channel closed before ready; server stopping',
-      );
-      if (this.phase !== 'starting') {
-        this.enterShuttingDown();
-        this.activation.reject(new ServerChannelClosedError(reason));
-      }
-      return;
-    }
     this.enterShuttingDown();
+    const target = this.closeTarget;
     this.logger.error(
       { code: 'IPC_CHANNEL_CLOSED', reason },
-      'ipc channel closed; server stopping',
+      this.runner === undefined
+        ? 'ipc channel closed before ready; server stopping'
+        : 'ipc channel closed; server stopping',
     );
-    void this.shutdown.abort(runtime, runner, reason);
+    if (target !== undefined) {
+      this.abort(target, reason, 'channel-closed');
+      return;
+    }
+    this.activation.reject(new ServerChannelClosedError(reason));
   }
 
   private enterShuttingDown(): void {
     this.phase = 'shutting-down';
+  }
+
+  /**
+   * Closes the link once, on whichever path ends the process; a link Portal
+   * already closed is not closed again, so a failure is reported only for a
+   * close that was needed. The injected channel is outside code, so a close
+   * that throws is logged instead of escaping into a message handler or the
+   * parent-watch timer.
+   */
+  private closeChannel(closeReason: string, stage: ChannelCloseStage): void {
+    if (this.channelClosed) {
+      return;
+    }
+    this.channelClosed = true;
+    try {
+      this.channel.close(closeReason);
+    } catch (error) {
+      this.logger.error(
+        { code: 'IPC_CLOSE_FAILED', stage, reason: messageOf(error) },
+        'ipc channel could not be closed',
+      );
+    }
   }
 
   private activationDeps(): ActivationDeps {
@@ -506,8 +560,9 @@ class ServerProcess {
       logger: this.logger,
       shutdown: this.shutdown,
       activation: this.activation,
-      beginStarting: () => {
+      beginStarting: (startup) => {
         this.phase = 'starting';
+        this.closeTarget = { startup };
       },
       activate: () => {
         this.phase = 'active';
@@ -517,17 +572,12 @@ class ServerProcess {
       },
       isActive: () => this.phase === 'active',
       attach: (runtime, runner) => {
-        this.runtime = runtime;
-        this.runner = runner;
+        this.closeTarget = { runtime, runner };
       },
-      pendingShutdown: () => this.pendingShutdown,
-      channelClosedReason: () => this.channelClosedReason,
-      parentGoneReason: () => this.parentGoneReason,
       sendBarrier: (message, what) => {
         this.sendBarrier(message, what);
       },
       sendQuietly: (message, what) => this.sendQuietly(message, what),
-      channelClosedError: (reason) => new ServerChannelClosedError(reason),
     };
   }
 

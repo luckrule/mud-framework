@@ -11,7 +11,10 @@ import {
 } from 'mud-framework-test-support';
 
 import { isServerSwitchError } from '../../packages/core/src/index.ts';
-import type { ServerSwitchError } from '../../packages/core/src/index.ts';
+import type {
+  ServerSwitchError,
+  SpawnedServer,
+} from '../../packages/core/src/index.ts';
 import {
   call,
   callOnSocket,
@@ -20,12 +23,14 @@ import {
   observeNextRequest,
   pidsInLogs,
   probeExecutions,
+  realProcessTestTimeout,
   serverPids,
   spawnFor,
   spawnInline,
   spawnWithCommand,
   startupFailure,
   stopQuietly,
+  stopQuietlyBudgetMs,
   urlOf,
 } from './support/two-process-harness.ts';
 import type { LogCapture, Portal } from './support/two-process-harness.ts';
@@ -43,8 +48,14 @@ const SWITCH_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 20_000;
 const WAIT_MS = 5_000;
 const POLL_MS = 20;
-/** Bun's default per-test budget is shorter than a spawn plus a rollback. */
-const TEST_TIMEOUT_MS = 45_000;
+const START_TIMEOUT_MS = 10_000;
+const OPEN_TIMEOUT_MS = 5_000;
+const SHUTDOWN_TIMEOUT_MS = 1_000;
+const LATE_TAIL_WINDOW_MS = 200;
+const RESPAWN_WINDOW_MS = 250;
+const CLEANUP_BUDGET_MS = stopQuietlyBudgetMs({
+  shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS,
+});
 
 const SWITCH_ROLLBACK =
   'server switch failed after the previous server retired; restarting the previous version';
@@ -178,8 +189,8 @@ function portalFor(
     databasePath,
     behavior: 'echo',
     timeoutMs: 5000,
-    startTimeoutMs: options.startTimeoutMs ?? 10_000,
-    shutdownTimeoutMs: 1000,
+    startTimeoutMs: options.startTimeoutMs ?? START_TIMEOUT_MS,
+    shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS,
     maxPending: options.maxPending,
     ...(options.restartBackoffMs === undefined
       ? {}
@@ -197,7 +208,9 @@ describe('version switch failure paths with real processes', () => {
       let failure: unknown;
       try {
         await portal.layer.start();
-        socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
+        socket = await openClient(urlOf(portal), {
+          timeoutMs: OPEN_TIMEOUT_MS,
+        });
         const oldPid = lastPid(portal.logs, 'server ready');
         expect(
           await callOnSocket(
@@ -244,7 +257,16 @@ describe('version switch failure paths with real processes', () => {
         await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
-    TEST_TIMEOUT_MS,
+    realProcessTestTimeout({
+      waitsMs: [
+        START_TIMEOUT_MS,
+        OPEN_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+        SWITCH_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+      ],
+      cleanupMs: CLEANUP_BUDGET_MS,
+    }),
   );
 
   test(
@@ -256,7 +278,9 @@ describe('version switch failure paths with real processes', () => {
       let failure: unknown;
       try {
         await portal.layer.start();
-        socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
+        socket = await openClient(urlOf(portal), {
+          timeoutMs: OPEN_TIMEOUT_MS,
+        });
         const oldPid = lastPid(portal.logs, 'server ready');
 
         const error = await switchFailureOf(
@@ -287,7 +311,15 @@ describe('version switch failure paths with real processes', () => {
         await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
-    TEST_TIMEOUT_MS,
+    realProcessTestTimeout({
+      waitsMs: [
+        START_TIMEOUT_MS,
+        OPEN_TIMEOUT_MS,
+        SWITCH_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+      ],
+      cleanupMs: CLEANUP_BUDGET_MS,
+    }),
   );
 
   test(
@@ -299,18 +331,25 @@ describe('version switch failure paths with real processes', () => {
       let failure: unknown;
       try {
         await portal.layer.start();
-        socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
+        socket = await openClient(urlOf(portal), {
+          timeoutMs: OPEN_TIMEOUT_MS,
+        });
         const oldPid = lastPid(portal.logs, 'server ready');
 
         const startedAt = performance.now();
+        const replacementSpawn = spawnFor(database.path, 'boot-fail', 0, {
+          stderrTailLines: 5,
+        });
+        let replacement: SpawnedServer | undefined;
         const error = await switchFailureOf(
           portal.executor.switchTo({
             // A real child that fails before the handshake: its stderr line is
             // the only description of the cause, so the rejection must carry it
             // rather than leaving it on the Portal's console.
-            spawn: spawnFor(database.path, 'boot-fail', 0, {
-              stderrTailLines: 5,
-            }),
+            spawn: () => {
+              replacement = replacementSpawn();
+              return replacement;
+            },
           }),
         );
         const elapsedMs = performance.now() - startedAt;
@@ -335,6 +374,15 @@ describe('version switch failure paths with real processes', () => {
 
         // The rejection outlives the switch, so nothing may rewrite its tail.
         expect(Object.isFrozen(tail)).toBe(true);
+        if (replacement === undefined) {
+          throw new Error('the switch never spawned a replacement');
+        }
+        const capturedTail = replacement.stderrTail?.();
+        expect(capturedTail).toBeDefined();
+        expect(tail).not.toBe(capturedTail);
+        const settledLength = tail.length;
+        await sleep(LATE_TAIL_WINDOW_MS);
+        expect(tail.length).toBe(settledLength);
 
         expect(isProcessAlive(oldPid)).toBe(true);
         expect(
@@ -357,7 +405,17 @@ describe('version switch failure paths with real processes', () => {
         await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
-    TEST_TIMEOUT_MS,
+    realProcessTestTimeout({
+      waitsMs: [
+        START_TIMEOUT_MS,
+        OPEN_TIMEOUT_MS,
+        SWITCH_TIMEOUT_MS,
+        WAIT_MS,
+        LATE_TAIL_WINDOW_MS,
+        REQUEST_TIMEOUT_MS,
+      ],
+      cleanupMs: CLEANUP_BUDGET_MS,
+    }),
   );
 
   test(
@@ -392,7 +450,10 @@ describe('version switch failure paths with real processes', () => {
         await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
-    TEST_TIMEOUT_MS,
+    realProcessTestTimeout({
+      waitsMs: [START_TIMEOUT_MS, STOP_TIMEOUT_MS],
+      cleanupMs: CLEANUP_BUDGET_MS,
+    }),
   );
 
   test(
@@ -439,7 +500,10 @@ describe('version switch failure paths with real processes', () => {
         await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
-    TEST_TIMEOUT_MS,
+    realProcessTestTimeout({
+      waitsMs: [START_TIMEOUT_MS, WAIT_MS, SWITCH_TIMEOUT_MS],
+      cleanupMs: CLEANUP_BUDGET_MS,
+    }),
   );
 
   test(
@@ -451,7 +515,9 @@ describe('version switch failure paths with real processes', () => {
       let failure: unknown;
       try {
         await portal.layer.start();
-        socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
+        socket = await openClient(urlOf(portal), {
+          timeoutMs: OPEN_TIMEOUT_MS,
+        });
         const oldPid = lastPid(portal.logs, 'server ready');
 
         const error = await switchFailureOf(
@@ -487,7 +553,15 @@ describe('version switch failure paths with real processes', () => {
         await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
-    TEST_TIMEOUT_MS,
+    realProcessTestTimeout({
+      waitsMs: [
+        START_TIMEOUT_MS,
+        OPEN_TIMEOUT_MS,
+        SWITCH_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+      ],
+      cleanupMs: CLEANUP_BUDGET_MS,
+    }),
   );
 
   test(
@@ -502,7 +576,9 @@ describe('version switch failure paths with real processes', () => {
       let failure: unknown;
       try {
         await portal.layer.start();
-        socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
+        socket = await openClient(urlOf(portal), {
+          timeoutMs: OPEN_TIMEOUT_MS,
+        });
         const oldPid = lastPid(portal.logs, 'server ready');
 
         const replacement = holdHello(
@@ -531,7 +607,9 @@ describe('version switch failure paths with real processes', () => {
           WAIT_MS,
           'during request to reach the executor',
         );
-        const witness = await openClient(urlOf(portal), { timeoutMs: 5000 });
+        const witness = await openClient(urlOf(portal), {
+          timeoutMs: OPEN_TIMEOUT_MS,
+        });
         try {
           expect(
             await callOnSocket(
@@ -637,7 +715,7 @@ describe('version switch failure paths with real processes', () => {
           'every logged pid to exit',
         );
         expect(portal.executor.health().state).toBe('closed');
-        await sleep(250);
+        await sleep(RESPAWN_WINDOW_MS);
         expect(portal.spawns()).toBe(spawnsBeforeStop);
       } catch (error) {
         failure = error;
@@ -647,7 +725,27 @@ describe('version switch failure paths with real processes', () => {
         await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
-    TEST_TIMEOUT_MS,
+    realProcessTestTimeout({
+      waitsMs: [
+        START_TIMEOUT_MS,
+        OPEN_TIMEOUT_MS,
+        WAIT_MS,
+        WAIT_MS,
+        OPEN_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+        SWITCH_TIMEOUT_MS,
+        WAIT_MS,
+        WAIT_MS,
+        WAIT_MS,
+        WAIT_MS,
+        REQUEST_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+        STOP_TIMEOUT_MS,
+        WAIT_MS,
+        RESPAWN_WINDOW_MS,
+      ],
+      cleanupMs: CLEANUP_BUDGET_MS,
+    }),
   );
 
   test(
@@ -717,11 +815,15 @@ describe('version switch failure paths with real processes', () => {
           'the rollback Server to become healthy',
         );
         expect(
-          await call(urlOf(portal), {
-            id: 'after',
-            method: 'echo',
-            payload: 'after',
-          }),
+          await call(
+            urlOf(portal),
+            {
+              id: 'after',
+              method: 'echo',
+              payload: 'after',
+            },
+            REQUEST_TIMEOUT_MS,
+          ),
         ).toEqual({ id: 'after', ok: true, result: 'after' });
 
         // The switch sat out its own ready budget instead of failing early or
@@ -739,7 +841,19 @@ describe('version switch failure paths with real processes', () => {
         });
       }
     },
-    TEST_TIMEOUT_MS,
+    realProcessTestTimeout({
+      waitsMs: [
+        // The file default bounds this test's shorter 2000ms start.
+        START_TIMEOUT_MS,
+        SWITCH_TIMEOUT_MS,
+        WAIT_MS,
+        WAIT_MS,
+        WAIT_MS,
+        WAIT_MS,
+        REQUEST_TIMEOUT_MS,
+      ],
+      cleanupMs: CLEANUP_BUDGET_MS,
+    }),
   );
 
   test(
@@ -753,7 +867,9 @@ describe('version switch failure paths with real processes', () => {
       let failure: unknown;
       try {
         await portal.layer.start();
-        socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
+        socket = await openClient(urlOf(portal), {
+          timeoutMs: OPEN_TIMEOUT_MS,
+        });
         const oldPid = lastPid(portal.logs, 'server ready');
 
         const switching = portal.executor.switchTo({
@@ -816,6 +932,17 @@ describe('version switch failure paths with real processes', () => {
         });
       }
     },
-    TEST_TIMEOUT_MS,
+    realProcessTestTimeout({
+      waitsMs: [
+        START_TIMEOUT_MS,
+        OPEN_TIMEOUT_MS,
+        WAIT_MS,
+        STOP_TIMEOUT_MS,
+        SWITCH_TIMEOUT_MS,
+        WAIT_MS,
+        WAIT_MS,
+      ],
+      cleanupMs: CLEANUP_BUDGET_MS,
+    }),
   );
 });

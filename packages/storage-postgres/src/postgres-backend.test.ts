@@ -13,15 +13,18 @@ import {
 } from 'mud-framework-test-support';
 
 import { PostgresBackend } from './index.ts';
-import type { PostgresBackendOptions } from './index.ts';
+import type {
+  PostgresBackendOptions,
+  PostgresConnectOptions,
+} from './index.ts';
 
 const postgresUrl = process.env.MUD_TEST_POSTGRES_URL;
 
-async function dropTable(table: string): Promise<void> {
+async function dropTables(tables: readonly string[]): Promise<void> {
   const cleanup = PostgresBackend.open({ url: postgresUrl });
   try {
     await cleanup.transaction((tx) =>
-      tx.execute(`DROP TABLE IF EXISTS ${table}`),
+      tx.execute(`DROP TABLE IF EXISTS ${tables.join(', ')}`),
     );
   } finally {
     await cleanup.close();
@@ -44,7 +47,7 @@ async function withTable<T>(
   } finally {
     try {
       if (created) {
-        await dropTable(table);
+        await dropTables([table]);
       }
     } finally {
       await backend.close();
@@ -80,6 +83,84 @@ async function waitForSleep(
     await sleep(10);
   }
   throw new Error('the test query did not enter pg_sleep');
+}
+
+/** Accepts connections and never answers, so a connect stays pending. */
+function silentServer() {
+  const firstOpen = Promise.withResolvers<void>();
+  let open = 0;
+  const onAllClosed: (() => void)[] = [];
+  const listener = Bun.listen({
+    hostname: '127.0.0.1',
+    port: 0,
+    socket: {
+      open: () => {
+        open += 1;
+        firstOpen.resolve();
+      },
+      data: () => undefined,
+      close: () => {
+        open -= 1;
+        if (open === 0) {
+          for (const resolve of onAllClosed.splice(0)) {
+            resolve();
+          }
+        }
+      },
+    },
+  });
+  return {
+    url: `postgresql://test@127.0.0.1:${listener.port}/test`,
+    /** Resolves once the client has opened a connection. */
+    firstOpen: firstOpen.promise,
+    /** Resolves once no connection the client opened is still open. */
+    allClosed: (): Promise<void> => {
+      if (open === 0) {
+        return Promise.resolve();
+      }
+      const closed = Promise.withResolvers<void>();
+      onAllClosed.push(closed.resolve);
+      return closed.promise;
+    },
+    stop: () => {
+      listener.stop(true);
+    },
+  };
+}
+
+type ConnectOutcome =
+  | { readonly status: 'resolved' }
+  | { readonly status: 'rejected'; readonly error: unknown };
+
+/** Connects and closes again, reporting only how the connect ended. */
+async function connectOutcome(
+  options: PostgresConnectOptions,
+): Promise<ConnectOutcome> {
+  let backend: PostgresBackend;
+  try {
+    backend = await PostgresBackend.connect(options);
+  } catch (error) {
+    return { status: 'rejected', error };
+  }
+  await backend.close();
+  return { status: 'resolved' };
+}
+
+/**
+ * Settles like `promise`, or with `'pending'` once `ms` passed without it
+ * settling, so a wait that never ends fails on the value instead of the
+ * runner's timeout.
+ */
+function within<T>(promise: Promise<T>, ms: number): Promise<T | 'pending'> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<'pending'>((resolve) => {
+    timer = setTimeout(() => resolve('pending'), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  });
 }
 
 describe('PostgresBackend without a database', () => {
@@ -142,6 +223,61 @@ describe('PostgresBackend without a database', () => {
       await Promise.allSettled([first, second]);
     }
   });
+
+  test('connect rejects with the reason of an aborted signal without connecting', async () => {
+    const server = silentServer();
+    try {
+      const reason = new Error('stopped before the connect');
+
+      const outcome = await Promise.race([
+        connectOutcome({ url: server.url, signal: AbortSignal.abort(reason) }),
+        server.firstOpen.then(() => 'reached the server' as const),
+      ]);
+
+      if (outcome === 'reached the server' || outcome.status !== 'rejected') {
+        throw new Error('connect did not reject before reaching the server');
+      }
+      expect(outcome.error).toBe(reason);
+    } finally {
+      server.stop();
+    }
+  });
+
+  test('connect rejects with the reason of an abort while the server is silent, and closes the pool', async () => {
+    const server = silentServer();
+    try {
+      const controller = new AbortController();
+      const connecting = connectOutcome({
+        url: server.url,
+        signal: controller.signal,
+      });
+      await withDeadline(
+        server.firstOpen,
+        1000,
+        'connect did not reach the server',
+      );
+
+      const reason = new Error('stopped while connecting');
+      controller.abort(reason);
+
+      const outcome = await within(connecting, 1000);
+      if (outcome === 'pending' || outcome.status !== 'rejected') {
+        throw new Error('connect did not reject after abort');
+      }
+      expect(outcome.error).toBe(reason);
+      const poolClosed = server.allClosed().then(() => 'closed' as const);
+      expect(await within(poolClosed, 1000)).toBe('closed');
+    } finally {
+      server.stop();
+    }
+  });
+
+  test('connect rejects when the server refuses the connection', async () => {
+    expect(await connectOutcome({ url })).toMatchObject({
+      status: 'rejected',
+      error: { code: 'ERR_POSTGRES_CONNECTION_REFUSED' },
+    });
+  });
 });
 
 describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
@@ -149,9 +285,9 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
   () => {
     storageBackendContract(
       'PostgresBackend',
-      (table) => ({
+      (tables) => ({
         backend: PostgresBackend.open({ url: postgresUrl, max: 2 }),
-        cleanup: () => dropTable(table),
+        cleanup: () => dropTables(tables),
       }),
       {
         capabilities: {
@@ -170,6 +306,26 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
         closeTimeoutMs: 1000,
       },
     );
+
+    test('connect waits for a connection, and a later abort leaves the backend usable', async () => {
+      const controller = new AbortController();
+      const backend = await PostgresBackend.connect({
+        url: postgresUrl,
+        max: 1,
+        signal: controller.signal,
+      });
+      try {
+        controller.abort(new Error('the start already returned'));
+
+        const rows = await backend.transaction((tx) =>
+          tx.query<{ one: number }>('SELECT 1 AS one'),
+        );
+
+        expect(rows).toEqual([{ one: 1 }]);
+      } finally {
+        await backend.close();
+      }
+    });
 
     test('commits only after the handler returns, using READ COMMITTED', async () => {
       await withTable(async (backend, table) => {
