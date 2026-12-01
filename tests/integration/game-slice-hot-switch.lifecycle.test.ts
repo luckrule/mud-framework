@@ -42,6 +42,24 @@ interface ProcessEntry {
   readonly cmd: string;
 }
 
+function withOwnedStartupPid(
+  contents: string,
+  ownedPids: readonly number[],
+  send: (pid: number) => void,
+): boolean {
+  const pid = Number(contents);
+  if (
+    contents !== String(pid) ||
+    !Number.isSafeInteger(pid) ||
+    pid <= 0 ||
+    !ownedPids.includes(pid)
+  ) {
+    return false;
+  }
+  send(pid);
+  return true;
+}
+
 /**
  * Only processes carrying this test run's tag: the integration suite runs in
  * parallel, and another test's real Portal/Server must not count as ours.
@@ -70,7 +88,7 @@ function taggedProcesses(tag: string): ProcessEntry[] {
     } catch {
       continue;
     }
-    if (!environ.includes(needle)) {
+    if (!environ.split('\0').includes(needle)) {
       continue;
     }
     let cmd = '';
@@ -464,6 +482,253 @@ describe('hot-switch drill lifecycle', () => {
       rmSync(dataDirectory, { recursive: true, force: true });
     }
   });
+
+  test.each([
+    '',
+    ' ',
+    '\n',
+    '0',
+    '-0',
+    '-1',
+    '1.5',
+    'NaN',
+    'Infinity',
+    '9007199254740992',
+    '42\n',
+    '01',
+    '0x2a',
+    '4.2e1',
+  ])('startup gate rejects %j before a signal can be sent', (contents) => {
+    const sent: number[] = [];
+    const accepted = withOwnedStartupPid(
+      contents,
+      [Number(contents)],
+      (pid) => {
+        sent.push(pid);
+      },
+    );
+    expect({ accepted, sent }).toEqual({ accepted: false, sent: [] });
+  });
+
+  test('startup gate never signals a PID outside the current test tag', () => {
+    const sent: number[] = [];
+    const accepted = withOwnedStartupPid('42', [], (pid) => {
+      sent.push(pid);
+    });
+    expect({ accepted, sent }).toEqual({ accepted: false, sent: [] });
+  });
+
+  test('startup gate excludes a process with only a matching tag prefix', async () => {
+    const tag = `gate-owner-${process.pid}-${Date.now()}`;
+    const child = Bun.spawn({
+      cmd: [
+        process.execPath,
+        '-e',
+        'console.log("ready"); await Bun.sleep(5000);',
+      ],
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'inherit',
+      env: { ...process.env, [TAG_NAME]: `${tag}-other` },
+    });
+    const reader = child.stdout.getReader();
+    try {
+      await withDeadline(reader.read(), 5000, 'tag-prefix fixture ready');
+      const sent: number[] = [];
+      const accepted = withOwnedStartupPid(
+        String(child.pid),
+        taggedProcesses(tag).map(({ pid }) => pid),
+        (pid) => {
+          sent.push(pid);
+        },
+      );
+      expect({ accepted, sent }).toEqual({ accepted: false, sent: [] });
+    } finally {
+      child.kill('SIGKILL');
+      await withDeadline(child.exited, 5000, 'tag-prefix fixture exit');
+      reader.releaseLock();
+    }
+  });
+
+  test('startup gate rechecks ownership before every signal', () => {
+    const sent: number[] = [];
+    const send = (pid: number): void => {
+      sent.push(pid);
+    };
+    expect(withOwnedStartupPid('42', [42], send)).toBe(true);
+    expect(withOwnedStartupPid('42', [], send)).toBe(false);
+    expect(sent).toEqual([42]);
+  });
+
+  test.each(['complete', 'fail while stopped'] as const)(
+    'startup cleanup cannot remove data while an unannounced Server still holds stdout (%s)',
+    async (outcome) => {
+      const sandbox = mkdtempSync(join(tmpdir(), 'drill-unannounced-'));
+      const dataDirectory = mkdtempSync(join(sandbox, TEMP_PREFIX));
+      const tag = `unannounced-${process.pid}-${Date.now()}`;
+      const output = new AbortController();
+      let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
+      let failure: unknown;
+      const code = `
+      const fs = await import('node:fs');
+      const { readdirSync, readFileSync } = fs;
+      const TAG_NAME = ${JSON.stringify(TAG_NAME)};
+      const taggedProcesses = ${taggedProcesses.toString()};
+      const withOwnedStartupPid = ${withOwnedStartupPid.toString()};
+      const tag = process.env[TAG_NAME];
+      if (!tag) throw new Error('startup probe test tag is required');
+      const ownedPids = () => taggedProcesses(tag).map(({ pid }) => pid);
+      const signalServer = (pid, signal) => {
+        if (!withOwnedStartupPid(String(pid), ownedPids(), current => process.kill(current, signal))) {
+          throw new Error('invalid or unowned startup Server PID');
+        }
+      };
+      const { withDeadline } = await import('mud-framework-test-support');
+      const { cleanUp } = await import(process.argv[1]);
+      const { spawnPortal } = await import(process.argv[2]);
+      const sandbox = process.argv[3];
+      const dataDirectory = process.argv[4];
+      const gate = process.env.HOT_SWITCH_STARTUP_GATE;
+      const handle = spawnPortal(dataDirectory);
+      void handle.ready.catch(() => undefined);
+      let serverPid;
+      try {
+        await withDeadline((async () => {
+          while (!fs.existsSync(gate)) await Bun.sleep(5);
+          if (!withOwnedStartupPid(fs.readFileSync(gate, 'utf8'), ownedPids(), pid => { serverPid = pid; })) {
+            throw new Error('invalid or unowned startup gate PID');
+          }
+          while (!/^State:\\s+T/m.test(fs.readFileSync('/proc/' + serverPid + '/status', 'utf8'))) {
+            await Bun.sleep(5);
+          }
+        })(), 5000, 'Server before mkdir');
+        if (process.argv[5] === 'fail while stopped') {
+          throw new Error('injected failure while Server is stopped');
+        }
+        const pidsBefore = [...handle.logPids];
+        handle.killNow();
+        await withDeadline(handle.child.exited, 5000, 'starting Portal exit');
+        const allExited = handle.waitExited(5000);
+        const problems = await cleanUp({
+          run: undefined,
+          portal: undefined,
+          process: {
+            ...handle,
+            waitExited: (timeoutMs) => handle.waitExited(Math.min(timeoutMs, 50)),
+          },
+          dataDirectory,
+        });
+        const removedBeforeServerExit = !fs.existsSync(dataDirectory);
+        signalServer(serverPid, 'SIGCONT');
+        const completedWithinBudget = await allExited;
+        await withDeadline(handle.pump, 5000, 'unannounced Server stdout');
+        const recreated = removedBeforeServerExit
+          ? fs.readdirSync(sandbox).filter(name => name.startsWith('game-slice-hot-switch-'))
+          : [];
+        await cleanUp({
+          run: undefined,
+          portal: undefined,
+          process: handle,
+          dataDirectory,
+        });
+        console.log('startup-audit ' + JSON.stringify({
+          pidsBefore,
+          completedWithinBudget,
+          removedBeforeServerExit,
+          recreated,
+          preserved: problems.some(problem => problem.includes('exits unconfirmed')),
+          remaining: fs.readdirSync(sandbox).filter(name => name.startsWith('game-slice-hot-switch-')),
+        }));
+      } catch (error) {
+        if (process.argv[5] !== 'fail while stopped' || !(error instanceof Error) ||
+            error.message !== 'injected failure while Server is stopped') throw error;
+        console.log('startup-audit ' + JSON.stringify({ failedWhileStopped: true }));
+      } finally {
+        handle.killNow();
+        for (const { pid } of taggedProcesses(tag)) {
+          try { signalServer(pid, 'SIGKILL'); } catch {}
+        }
+        await withDeadline(handle.child.exited, 5000, 'probe Portal exit');
+      }
+    `;
+      const child = Bun.spawn({
+        cmd: [
+          process.execPath,
+          '-e',
+          code,
+          join(WORKSPACE, 'examples/game-slice/hot-switch/lifecycle.ts'),
+          join(WORKSPACE, 'examples/game-slice/hot-switch/portal.ts'),
+          sandbox,
+          dataDirectory,
+          outcome,
+        ],
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: {
+          ...process.env,
+          TMPDIR: sandbox,
+          [TAG_NAME]: tag,
+          HOT_SWITCH_STARTUP_GATE: join(sandbox, 'before-mkdir'),
+          GAME_SLICE_SERVER_ENTRY: join(
+            import.meta.dir,
+            'fixtures/game-slice-startup-gate.ts',
+          ),
+        },
+      });
+      try {
+        const stdout = readProcessOutput(child.stdout, EXIT_TIMEOUT_MS, {
+          signal: output.signal,
+        });
+        const stderr = readProcessOutput(child.stderr, EXIT_TIMEOUT_MS, {
+          signal: output.signal,
+        });
+        pumps = Promise.allSettled([stdout, stderr]);
+        const exitCode = await withDeadline(
+          child.exited,
+          EXIT_TIMEOUT_MS,
+          'startup barrier probe',
+        );
+        expect(
+          exitCode,
+          (await stderr).replaceAll(WORKSPACE, '<workspace>'),
+        ).toBe(0);
+        const auditLine = (await stdout)
+          .split('\n')
+          .find((line) => line.startsWith('startup-audit '));
+        expect(auditLine).toBeDefined();
+        const audit: unknown = JSON.parse(
+          auditLine?.slice('startup-audit '.length) ?? 'null',
+        );
+        expect(audit).toEqual(
+          outcome === 'complete'
+            ? {
+                pidsBefore: [],
+                completedWithinBudget: true,
+                removedBeforeServerExit: false,
+                recreated: [],
+                preserved: true,
+                remaining: [],
+              }
+            : { failedWhileStopped: true },
+        );
+        await waitFor(
+          () => taggedProcesses(tag).length === 0,
+          SETTLE_TIMEOUT_MS,
+          'startup probe finalizer Server exits',
+        );
+      } catch (error) {
+        failure = error;
+        throw error;
+      } finally {
+        await finishChild(child, output, pumps, {
+          tag,
+          directory: sandbox,
+          failure,
+        });
+      }
+    },
+    30_000,
+  );
 
   test.each(['unconfirmed', 'survivor', 'throw'] as const)(
     'abort preserves data when exit is %s',
