@@ -12,6 +12,12 @@
     "import",
     "node"
   ],
+  "jsPlugins": [
+    {
+      "name": "mud-framework",
+      "specifier": "./scripts/oxlint/require-disable-reason.mjs"
+    }
+  ],
   "rules": {
     "prefer-array-find": "error",
     "typescript/no-deprecated": "error",
@@ -33,6 +39,7 @@
     "typescript/no-unnecessary-qualifier": "error",
     "typescript/no-unsafe-call": "error",
     "eslint/eqeqeq": "error",
+    "mud-framework/require-disable-reason": "error",
     "eslint/no-return-assign": "error",
     "eslint/no-useless-call": "error",
     "unicorn/prefer-node-protocol": "error",

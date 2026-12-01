@@ -110,6 +110,38 @@ test('CLI ignores prose and syntax examples inside strings and comments', async 
   }
 });
 
+test('CLI leaves reasoned lint disables to Oxlint while retaining other suppression findings', async () => {
+  const repo = fixture();
+  try {
+    repo.write(
+      'suppressions.ts',
+      [
+        '// eslint-disable-next-line no-console -- reason',
+        '// oxlint-disable no-console -- reason',
+        '// @ts-expect-error reason',
+        '// biome-ignore lint: reason',
+        '// prettier-ignore',
+      ].join('\n'),
+    );
+    const result = await repo.run(
+      '--expect',
+      'suppressions.ts',
+      '--allow-unverified',
+    );
+    expect(result.output).not.toContain('[eslint/oxlint-disable]');
+    expect(result.output).not.toContain('eslint-disable');
+    expect(result.output).not.toContain('oxlint-disable');
+    expect(result.output).toContain(
+      'eslint/oxlint lint 豁免由 Oxlint 插件校验',
+    );
+    expect(result.output).toContain('[suppression]');
+    expect(result.output).toContain('命中 3 项');
+    expect(result.exitCode).toBe(1);
+  } finally {
+    repo.cleanup();
+  }
+});
+
 test.each([
   ['annotation', ['const x: an', 'y = 1;'].join(''), 'type-escape'],
   ['assertion', ['const y = z as an', 'y;'].join(''), 'type-escape'],
@@ -124,12 +156,6 @@ test.each([
   ['line directive', ['// @ts-', 'ignore'].join(''), 'suppression'],
   ['error directive', ['// @ts-', 'expect-error'].join(''), 'suppression'],
   ['file directive', ['// @ts-', 'nocheck'].join(''), 'suppression'],
-  [
-    'eslint directive',
-    ['// eslint-', 'disable-next-line'].join(''),
-    'suppression',
-  ],
-  ['oxlint directive', ['/* oxlint-', 'disable */'].join(''), 'suppression'],
   [
     'biome directive',
     ['// biome-', 'ignore lint: reason'].join(''),
@@ -305,7 +331,10 @@ test.each(['untracked', 'modified', 'staged'] as const)(
       );
       for (const result of results) {
         for (let line = 1; line <= lines.length; line++) {
-          expect(result.output).toContain(`${JSON.stringify(path)}:${line} [`);
+          const finding = `${JSON.stringify(path)}:${line} [`;
+          if (line === 7 || line === 8)
+            expect(result.output).not.toContain(finding);
+          else expect(result.output).toContain(finding);
         }
         expect(result.output).not.toContain(value);
         expect(result.output).not.toContain(bearer);

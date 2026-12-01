@@ -26,7 +26,7 @@ const scanRules = [
     id: 'suppression',
     view: 'directives',
     pattern:
-      /@ts-(?:ignore|expect-error|nocheck)\b|(?:eslint|oxlint)-disable\b|(?:biome|prettier)-ignore\b/g,
+      /@ts-(?:ignore|expect-error|nocheck)\b|(?:biome|prettier)-ignore\b/g,
   },
   {
     id: 'test-marker',
