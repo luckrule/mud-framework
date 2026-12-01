@@ -1,6 +1,7 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 
 import { tick } from '../testing/common.ts';
+import { afterMicrotasks } from '../testing/dispatcher.ts';
 import { requestMessage } from '../testing/server-process.ts';
 import { startRunner } from './request-runner.support.ts';
 
@@ -52,6 +53,138 @@ describe('RequestRunner', () => {
       code: 'FRAMEWORK_TIMEOUT',
       requestId: 'req-1',
     });
+  });
+
+  test('an accepted cancel sends nothing even when the executor reports success', async () => {
+    const harness = startRunner();
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    harness.register(
+      'slow',
+      async () => {
+        entered.resolve();
+        await gate.promise;
+        return 'done';
+      },
+      { access: 'public' },
+    );
+    // The real dispatch still runs, so the cancel is genuinely accepted; only
+    // the outcome is replaced, standing in for a layer below that reports
+    // success anyway.
+    const execute = harness.executor.execute.bind(harness.executor);
+    spyOn(harness.executor, 'execute').mockImplementation(async (request) => {
+      await execute(request);
+      return {
+        ok: true,
+        result: 'done',
+        sessionChange: { type: 'bind', sessionId: 'session-1' },
+        events: [
+          {
+            targets: [{ kind: 'connection', connectionId: 'c1' }],
+            event: 'committed',
+            payload: null,
+          },
+        ],
+      };
+    });
+
+    harness.runner.accept(requestMessage({ method: 'slow' }));
+    await entered.promise;
+    harness.runner.cancel({
+      type: 'cancel',
+      requestId: 'req-1',
+      code: 'TRANSPORT_CLOSED',
+    });
+    gate.resolve();
+    await tick();
+
+    const logs = harness.logs();
+    expect(
+      logs.filter((line) => line.msg === 'cancel applied to a running handler'),
+    ).toHaveLength(1);
+    expect(harness.sent).toEqual([]);
+    const suppressed = logs.filter(
+      (line) => line.msg === 'cancelled request finished; result not sent',
+    );
+    expect(suppressed).toHaveLength(1);
+    expect(suppressed[0]).toMatchObject({
+      level: 'warn',
+      code: 'TRANSPORT_CLOSED',
+      requestId: 'req-1',
+    });
+  });
+
+  test('an accepted cancel sends nothing even after the transaction settled', async () => {
+    // The cancel is swept across the microtasks after the handler returns, so
+    // the window between the transaction settling and the success being sent
+    // is hit whatever the exact hop count is.
+    const landed = new Set<string>();
+    for (let hops = 0; hops <= 10; hops += 1) {
+      const harness = startRunner();
+      let cancelSent = false;
+      let committedFirst = false;
+      harness.register(
+        'commit',
+        (ctx) => {
+          ctx.bindSession('session-1');
+          ctx.emit('committed', null);
+          afterMicrotasks(hops, () => {
+            committedFirst = harness.backend.stats().committed === 1;
+            cancelSent = true;
+            harness.runner.cancel({
+              type: 'cancel',
+              requestId: 'req-1',
+              code: 'TRANSPORT_CLOSED',
+            });
+          });
+          return Promise.resolve('done');
+        },
+        { access: 'public', mayChangeSession: true },
+      );
+
+      harness.runner.accept(requestMessage({ method: 'commit' }));
+      await tick();
+      if (!cancelSent) {
+        throw new Error(`the cancel at hop ${hops} never ran`);
+      }
+      const applied = harness
+        .logs()
+        .some((line) => line.msg === 'cancel applied to a running handler');
+      if (applied) {
+        landed.add(committedFirst ? 'after commit' : 'before commit');
+      } else {
+        landed.add('after settlement');
+      }
+
+      // Portal settled the id when it sent the cancel: once the cancel is
+      // applied, no result, Session change or event may follow it.
+      expect({ hops, sent: harness.sent }).toEqual({
+        hops,
+        sent: applied
+          ? []
+          : [
+              {
+                type: 'result',
+                requestId: 'req-1',
+                ok: true,
+                result: 'done',
+                sessionChange: { type: 'bind', sessionId: 'session-1' },
+              },
+              {
+                type: 'event',
+                eventId: 'req-1:0',
+                targets: [{ kind: 'connection', connectionId: 'c1' }],
+                event: 'committed',
+                payload: null,
+              },
+            ],
+      });
+    }
+    // The sweep spans the whole window, from before the commit to after the
+    // request settled.
+    expect(landed).toEqual(
+      new Set(['before commit', 'after commit', 'after settlement']),
+    );
   });
 
   test('cancel applied to a running handler names the Extension', async () => {

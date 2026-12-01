@@ -291,21 +291,14 @@ export class RequestRunner {
       entry.started = true;
       const startedAt = performance.now();
       const outcome = await this.executeSafely(message);
-      if (
-        entry.cancelledCode !== undefined &&
-        !outcome.ok &&
-        outcome.error.code === entry.cancelledCode
-      ) {
-        // Cancelling invalidates the transaction context: the transaction
-        // rolls back on the handler's return only when it never entered (or
-        // never finished) COMMIT, and only to the extent the backend declares.
-        // A COMMIT that already started may still commit, so
-        // the outcome is not proof that nothing was written. Portal settled
-        // this id when it sent the cancel, so a result now would be a late
-        // answer nobody can match and is dropped; the rollback is the visible
-        // outcome. The outcome code is checked, not just the
-        // flag: a cancel that lost the race to the commit left a real success
-        // behind, and suppressing that would hide it.
+      if (entry.cancelledCode !== undefined) {
+        // An accepted cancel is the only terminal state this request may have,
+        // whatever the outcome says. Portal settled the id when it sent the
+        // cancel, so a result now would be a late answer nobody can match, and
+        // its events would announce a request Portal reported as cancelled. A
+        // COMMIT that already started may still have committed (the dispatcher
+        // logs it as `CANCEL_LOST_TO_COMMIT`), so suppressing the outcome is not
+        // proof that nothing was written.
         this.deps.logger.warn(
           {
             ...this.requestFields(message),

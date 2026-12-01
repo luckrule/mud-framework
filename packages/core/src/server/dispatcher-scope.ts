@@ -170,10 +170,10 @@ export const WRITE_ABORTED_MESSAGE =
   'write rejected: an earlier write in this request failed and the backend declares transactions "none" (no rollback), so later writes in this request are aborted';
 
 /**
- * Records a commit that landed after the request already had a terminal state
- * (a cancel or a timeout). Both are the same defect from the operator's side —
- * a write nobody is waiting for — so the line is named for the outcome, not for
- * one of the two causes.
+ * Records a commit whose request ended as a cancel or a timeout, whether the
+ * commit landed after that terminal state or just before the dispatcher acted
+ * on it. A cancel and a timeout are the same defect from the operator's side —
+ * a write nobody is waiting for.
  */
 export function logLostCommit(logger: Logger, startedAt: number): void {
   logger.warn(
@@ -181,7 +181,7 @@ export function logLostCommit(logger: Logger, startedAt: number): void {
       code: 'CANCEL_LOST_TO_COMMIT',
       durationMs: elapsedMs(startedAt),
     },
-    'transaction committed after the request reached a terminal state',
+    'transaction committed but the request ended as a timeout or cancel',
   );
 }
 
