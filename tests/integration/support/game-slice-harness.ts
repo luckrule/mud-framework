@@ -46,14 +46,13 @@ function exitWaitsMs(exitTimeoutMs: number | undefined): {
   };
 }
 
-/**
- * Worst case of `startPortal`, including the cleanup its failure path runs.
- * The listening-line deadline restarts on every line, so this bounds a Portal
- * that stalls, not one that keeps printing other lines.
- */
-export function startPortalBudgetMs(exitTimeoutMs?: number): number {
+/** Worst case of `startPortal`, including the cleanup its failure path runs. */
+export function startPortalBudgetMs(
+  exitTimeoutMs?: number,
+  readyTimeoutMs = READY_TIMEOUT_MS,
+): number {
   return (
-    READY_TIMEOUT_MS +
+    readyTimeoutMs +
     SERVER_PID_TIMEOUT_MS +
     cleanupPortalBudgetMs(exitTimeoutMs)
   );
@@ -224,6 +223,7 @@ export async function startPortal(
   options: {
     command?: string[];
     exitTimeoutMs?: number;
+    readyTimeoutMs?: number;
     /** Required so keeping the data is an explicit no-op, not an omission. */
     remove: () => void;
   },
@@ -255,11 +255,17 @@ export async function startPortal(
 
   let url: string | undefined;
   let stdoutPump: Promise<void> | undefined;
+  const readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS;
+  const readyDeadline = Date.now() + readyTimeoutMs;
   try {
     while (url === undefined) {
+      const remainingMs = readyDeadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new Error(`portal listening line within ${readyTimeoutMs}ms`);
+      }
       const line = await withDeadline(
         stdoutReader.nextLine(),
-        READY_TIMEOUT_MS,
+        remainingMs,
         'portal listening line',
       );
       if (line === undefined) {

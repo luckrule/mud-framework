@@ -23,6 +23,7 @@ const STARTUP_EXIT_TIMEOUT_MS = 100;
 const SURVIVOR_EXIT_TIMEOUT_MS = 20;
 const REMOVAL_EXIT_TIMEOUT_MS = 1000;
 const ORPHAN_EXIT_TIMEOUT_MS = 50;
+const NOISY_READY_TIMEOUT_MS = 250;
 
 describe('game slice Portal budgets', () => {
   test('each harness wait is the sum of its own deadlines', () => {
@@ -61,6 +62,45 @@ describe('game slice Portal lifecycle checks', () => {
     },
     realProcessTestTimeout({
       waitsMs: [startPortalBudgetMs(STARTUP_EXIT_TIMEOUT_MS)],
+      cleanupMs: 0,
+    }),
+  );
+
+  test(
+    'startup keeps one ready deadline while the child prints non-listening lines',
+    async () => {
+      const database = tempDatabase({
+        prefix: 'mud-game-slice-noisy-startup-',
+      });
+      try {
+        const startedAt = performance.now();
+        const error = await rejectionOf(
+          startPortal(database.directory, {
+            command: [
+              process.execPath,
+              '-e',
+              `
+                console.log('starting but not ready');
+                setInterval(() => console.log('still starting'), 20);
+                setTimeout(() => process.exit(0), 1500);
+              `,
+            ],
+            readyTimeoutMs: NOISY_READY_TIMEOUT_MS,
+            exitTimeoutMs: FIXTURE_EXIT_TIMEOUT_MS,
+            remove: () => database.remove(),
+          }),
+        );
+        expect(performance.now() - startedAt).toBeLessThan(1000);
+        expect(error.message).toMatch(/^portal listening line within \d+ms$/);
+        expect(existsSync(database.directory)).toBe(false);
+      } finally {
+        database.remove();
+      }
+    },
+    realProcessTestTimeout({
+      waitsMs: [
+        startPortalBudgetMs(FIXTURE_EXIT_TIMEOUT_MS, NOISY_READY_TIMEOUT_MS),
+      ],
       cleanupMs: 0,
     }),
   );

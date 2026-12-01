@@ -28,6 +28,7 @@ const START_TIMEOUT_MS = 10_000;
 const STUB_STOP_TIMEOUT_MS = 20;
 const START_SETTLE_TIMEOUT_MS = 2000;
 const RESTART_WINDOW_MS = 300;
+const OBSERVED_EXIT_TIMEOUT_MS = 100;
 
 describe('two-process startup and stop', () => {
   test.each(['throw', 'pending'] as const)(
@@ -116,16 +117,16 @@ describe('two-process startup and stop', () => {
       };
       let readers = 0;
       let removals = 0;
-      const stopping = stopQuietly(target, { exitTimeoutMs: 100 }).then(
-        async () => {
-          readers += 1;
-          const reader = SqliteBackend.open({ filename: database.path });
-          await reader.close();
-          database.remove();
-          removals += 1;
-          return undefined;
-        },
-      );
+      const stopping = stopQuietly(target, {
+        exitTimeoutMs: OBSERVED_EXIT_TIMEOUT_MS,
+      }).then(async () => {
+        readers += 1;
+        const reader = SqliteBackend.open({ filename: database.path });
+        await reader.close();
+        database.remove();
+        removals += 1;
+        return undefined;
+      });
       void stopping.catch(() => undefined);
       try {
         const first = await Promise.race([
@@ -158,6 +159,13 @@ describe('two-process startup and stop', () => {
         database.remove();
       }
     },
+    realProcessTestTimeout({
+      waitsMs: [
+        stopQuietlyBudgetMs({ exitTimeoutMs: OBSERVED_EXIT_TIMEOUT_MS }),
+      ],
+      // The finalizer reuses the already-awaited layer stop promise.
+      cleanupMs: 0,
+    }),
   );
 
   test.each(['success', 'failure'] as const)(
