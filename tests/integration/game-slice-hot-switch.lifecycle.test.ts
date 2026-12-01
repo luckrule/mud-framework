@@ -17,6 +17,8 @@ import type {
   PortalProcessHandle,
   RunningPortal,
 } from '../../examples/game-slice/hot-switch/portal.ts';
+import { GameClient } from '../../examples/game-slice/src/client-lib.ts';
+import { parsePortalLine } from '../../examples/game-slice/src/portal-log.ts';
 import { killPids, readProcessOutput } from './support/two-process-harness.ts';
 
 /**
@@ -33,6 +35,7 @@ const EXIT_TIMEOUT_MS = 20_000;
 const SETTLE_TIMEOUT_MS = 10_000;
 const PORT_PROBE_TIMEOUT_MS = 500;
 const POLL_INTERVAL_MS = 25;
+const STDOUT_DROP_GRACE_MS = 250;
 
 interface ProcessEntry {
   readonly pid: number;
@@ -83,7 +86,7 @@ function taggedProcesses(tag: string): ProcessEntry[] {
   return found;
 }
 
-function tempDirs(directory = tmpdir()): Set<string> {
+function tempDirs(directory: string): Set<string> {
   return new Set(
     readdirSync(directory).filter((name) => name.startsWith(TEMP_PREFIX)),
   );
@@ -194,11 +197,15 @@ async function finishChild(
   }
 }
 
+/**
+ * `directory` is the test's own TMPDIR: the shared one also holds concurrent
+ * runs' directories under the same prefix.
+ */
 async function expectNoLifecycleLeftovers(
   output: string,
   dirsBefore: ReadonlySet<string>,
   tag: string,
-  directory = tmpdir(),
+  directory: string,
 ): Promise<void> {
   const leaked = [...tempDirs(directory)].filter(
     (name) => !dirsBefore.has(name),
@@ -208,6 +215,63 @@ async function expectNoLifecycleLeftovers(
     expect(await portOpen(port)).toBe(false);
   }
   expect(taggedProcesses(tag)).toEqual([]);
+}
+
+interface PortalAddresses {
+  readonly url: string;
+  readonly controlUrl: string;
+}
+
+/** Both addresses from the Portal's own stdout, once both lines are complete. */
+function portalAddresses(output: string): PortalAddresses | undefined {
+  let url: string | undefined;
+  let controlUrl: string | undefined;
+  // The last piece may be a partial line whose URL is still cut short.
+  for (const line of output.split('\n').slice(0, -1)) {
+    const parsed = parsePortalLine(line);
+    if (parsed?.kind === 'listening') {
+      url = parsed.url;
+    } else if (parsed?.kind === 'control') {
+      controlUrl = parsed.url;
+    }
+  }
+  return url === undefined || controlUrl === undefined
+    ? undefined
+    : { url, controlUrl };
+}
+
+/**
+ * Makes the running Portal write a log line: a switch logs through the
+ * executor's logger, a login's Session binding through the connection
+ * layer's. The Portal may stop before it answers either; only the line counts.
+ */
+async function logAfterStartup(
+  trigger: 'switch' | 'login',
+  addresses: PortalAddresses,
+  timeoutMs: number,
+): Promise<void> {
+  if (trigger === 'switch') {
+    await withDeadline(
+      fetch(addresses.controlUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ version: 'v2' }),
+      })
+        .then((response) => response.text())
+        .catch(() => ''),
+      timeoutMs,
+      'switch request',
+    );
+    return;
+  }
+  const client = await GameClient.connect({ url: addresses.url, timeoutMs });
+  try {
+    await client
+      .call('game.login', { name: 'late-epipe' })
+      .catch(() => undefined);
+  } finally {
+    await client.close();
+  }
 }
 
 describe('hot-switch drill lifecycle', () => {
@@ -323,7 +387,7 @@ describe('hot-switch drill lifecycle', () => {
     ).toEqual([43210, 43211]);
   });
 
-  test.each(['unconfirmed', 'survivor', 'throw'] as const)(
+  test.each(['unconfirmed', 'null exit code', 'survivor', 'throw'] as const)(
     'cleanup preserves data when stop reports %s',
     async (outcome) => {
       const dataDirectory = mkdtempSync(join(tmpdir(), 'drill-cleanup-'));
@@ -340,7 +404,12 @@ describe('hot-switch drill lifecycle', () => {
             return Promise.reject(new Error('stop failed'));
           }
           return Promise.resolve({
-            exitCode: outcome === 'unconfirmed' ? undefined : 0,
+            exitCode:
+              outcome === 'unconfirmed'
+                ? undefined
+                : outcome === 'null exit code'
+                  ? null
+                  : 0,
             forced: false,
             pids: [process.pid],
             survivors: outcome === 'survivor' ? [process.pid] : [],
@@ -741,8 +810,8 @@ describe('hot-switch drill lifecycle', () => {
 
   test('closing the Portal stdout stops it and its Server', async () => {
     const tag = `epipe-${process.pid}-${Date.now()}`;
-    const dataDirectory = mkdtempSync(join(tmpdir(), TEMP_PREFIX));
-    const dirsBefore = tempDirs();
+    const sandbox = mkdtempSync(join(tmpdir(), 'portal-epipe-'));
+    const dirsBefore = tempDirs(sandbox);
     const deadline = Date.now() + EXIT_TIMEOUT_MS + SETTLE_TIMEOUT_MS;
     const output = new AbortController();
     let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
@@ -754,9 +823,10 @@ describe('hot-switch drill lifecycle', () => {
       stderr: 'pipe',
       env: {
         ...process.env,
+        TMPDIR: sandbox,
         [TAG_NAME]: tag,
         PORTAL_PORT: '0',
-        GAME_SLICE_DATA_DIR: dataDirectory,
+        GAME_SLICE_DATA_DIR: sandbox,
         GAME_SLICE_CONTROL: '1',
       },
     });
@@ -790,16 +860,128 @@ describe('hot-switch drill lifecycle', () => {
         Math.max(1, deadline - Date.now()),
         'tagged processes after a closed stdout',
       );
-      await expectNoLifecycleLeftovers('', dirsBefore, tag);
+      await expectNoLifecycleLeftovers('', dirsBefore, tag, sandbox);
     } catch (error) {
       failure = error;
       throw error;
     } finally {
       await finishChild(child, output, pumps, {
         tag,
-        directory: dataDirectory,
+        directory: sandbox,
         failure,
       });
     }
   }, 60_000);
+
+  test.each(['switch', 'login'] as const)(
+    'closing the Portal stdout after startup stops it and its Server at the next %s log line',
+    async (trigger) => {
+      const tag = `late-epipe-${trigger}-${process.pid}-${Date.now()}`;
+      const dataDirectory = mkdtempSync(join(tmpdir(), TEMP_PREFIX));
+      const deadline = Date.now() + EXIT_TIMEOUT_MS + SETTLE_TIMEOUT_MS;
+      const output = new AbortController();
+      const dropStdout = new AbortController();
+      const published = Promise.withResolvers<PortalAddresses>();
+      let stdout = '';
+      let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
+      let failure: unknown;
+      const child = Bun.spawn({
+        cmd: [process.execPath, 'run', PORTAL],
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: {
+          ...process.env,
+          [TAG_NAME]: tag,
+          PORTAL_PORT: '0',
+          GAME_SLICE_DATA_DIR: dataDirectory,
+          GAME_SLICE_CONTROL: '1',
+        },
+      });
+      try {
+        const stdoutPump = readProcessOutput(
+          child.stdout,
+          deadline - Date.now(),
+          {
+            signal: AbortSignal.any([output.signal, dropStdout.signal]),
+            onText: (text) => {
+              stdout += text;
+              const addresses = portalAddresses(stdout);
+              if (addresses !== undefined) {
+                published.resolve(addresses);
+              }
+            },
+          },
+        );
+        const stderrPump = readProcessOutput(
+          child.stderr,
+          deadline - Date.now(),
+          { signal: output.signal },
+        );
+        pumps = Promise.allSettled([stdoutPump, stderrPump]);
+        void stdoutPump.then(
+          () =>
+            published.reject(new Error('Portal stdout ended before addresses')),
+          (error: unknown) => published.reject(error),
+        );
+        const addresses = await withDeadline(
+          published.promise,
+          Math.max(1, deadline - Date.now()),
+          'Portal addresses',
+        );
+        // Startup is over, so only a later log line can find the pipe closed.
+        dropStdout.abort();
+        await withDeadline(
+          stdoutPump,
+          Math.max(1, deadline - Date.now()),
+          'Portal stdout release',
+        );
+        // Only the trigger may meet the closed pipe. A line the Portal writes
+        // on its own would stop it first, and the switch trigger would swallow
+        // the refused request, so the Portal must still be running and
+        // listening after a grace period.
+        await sleep(STDOUT_DROP_GRACE_MS);
+        expect(child.exitCode).toBeNull();
+        expect(child.signalCode).toBeNull();
+        for (const address of [addresses.url, addresses.controlUrl]) {
+          expect(await portOpen(Number(new URL(address).port))).toBe(true);
+        }
+        await logAfterStartup(
+          trigger,
+          addresses,
+          Math.min(5000, Math.max(1, deadline - Date.now())),
+        );
+        const code = await withDeadline(
+          child.exited,
+          Math.max(1, deadline - Date.now()),
+          'Portal exit after a failed log write',
+        );
+        const stderr = await withDeadline(
+          stderrPump,
+          Math.max(1, deadline - Date.now()),
+          'late closed stdout stderr',
+        );
+        expect(code).not.toBe(0);
+        expect(stderr).toContain('stdout closed');
+        await waitFor(
+          () => taggedProcesses(tag).length === 0,
+          Math.max(1, deadline - Date.now()),
+          'tagged processes after a late closed stdout',
+        );
+        for (const address of [addresses.url, addresses.controlUrl]) {
+          expect(await portOpen(Number(new URL(address).port))).toBe(false);
+        }
+      } catch (error) {
+        failure = error;
+        throw error;
+      } finally {
+        await finishChild(child, output, pumps, {
+          tag,
+          directory: dataDirectory,
+          failure,
+        });
+      }
+    },
+    60_000,
+  );
 });

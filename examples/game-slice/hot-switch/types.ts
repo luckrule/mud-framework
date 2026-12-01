@@ -129,8 +129,14 @@ export interface ControlReply {
   readonly toPid: number | undefined;
 }
 
+/** How a watcher's wait for one probe say ended; the wait never rejects. */
+export type SayObservation =
+  | { readonly ok: true; readonly event: GameEvent }
+  | { readonly ok: false; readonly error: unknown };
+
+/** Both stay unawaited across the switch request, so neither may reject. */
 export interface CrossSwitchProbe {
   readonly marker: string;
   readonly said: Promise<boolean>;
-  readonly observed: Promise<GameEvent>;
+  readonly observed: Promise<SayObservation>;
 }

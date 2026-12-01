@@ -1,4 +1,3 @@
-import type { GameEvent } from '../src/client-lib.ts';
 import type { GameVersion } from '../src/game.ts';
 import { command, sayCommand } from './clients.ts';
 import { POLL_INTERVAL_MS, PROBE_TIMEOUT_MS, TARGET_ROOM } from './config.ts';
@@ -15,13 +14,42 @@ import {
   sayTextOf,
   sleep,
 } from './support.ts';
-import type { CrossSwitchProbe, DrillClient, Run } from './types.ts';
+import type {
+  CrossSwitchProbe,
+  DrillClient,
+  Run,
+  SayObservation,
+} from './types.ts';
 
 /** The in-window say probes, the version probe and the post-switch checks. */
 
 export interface ProbeResult {
   readonly text: string;
   readonly latencyMs: number | undefined;
+}
+
+/**
+ * Starts the watcher's wait before the say goes out, so the event cannot slip
+ * past it. The say can outlast the wait, so the wait's timeout settles here as
+ * a value instead of rejecting before anyone awaits it.
+ */
+function observeSay(
+  anchor: DrillClient,
+  watcher: DrillClient,
+  marker: string,
+): Promise<SayObservation> {
+  return watcher.client
+    .nextEvent(
+      (event) =>
+        event.event === 'room.say' &&
+        fromOf(event) === anchor.name &&
+        sayTextOf(event).includes(marker),
+      PROBE_TIMEOUT_MS,
+    )
+    .then(
+      (event): SayObservation => ({ ok: true, event }),
+      (error: unknown): SayObservation => ({ ok: false, error }),
+    );
 }
 
 export function startCrossSwitchProbe(
@@ -33,36 +61,30 @@ export function startCrossSwitchProbe(
   run.probes += 1;
   return {
     marker,
-    observed: watcher.client.nextEvent(
-      (event) =>
-        event.event === 'room.say' &&
-        fromOf(event) === anchor.name &&
-        sayTextOf(event).includes(marker),
-      PROBE_TIMEOUT_MS,
-    ),
+    observed: observeSay(anchor, watcher, marker),
     said: sayCommand(
       run,
       anchor,
       marker,
       `${anchor.name}:cross:${marker}`,
       marker,
-    ),
+    ).catch((error: unknown) => {
+      fail(
+        run,
+        `${anchor.name}: cross-switch say ${marker} failed: ${messageOf(error)}`,
+      );
+      return false;
+    }),
   };
 }
 
-/** Settles a probe whose switch failed, so no rejection goes unhandled. */
+/** Lets a probe whose switch failed finish before the run moves on. */
 export async function drainCrossProbe(
   cross: CrossSwitchProbe | undefined,
 ): Promise<void> {
-  if (cross === undefined) {
-    return;
+  if (cross !== undefined && (await cross.said)) {
+    await cross.observed;
   }
-  const said = await cross.said;
-  if (said) {
-    await cross.observed.catch(() => undefined);
-    return;
-  }
-  void cross.observed.catch(() => undefined);
 }
 
 /** The injected sample must be submitted inside the window and name its version. */
@@ -80,20 +102,17 @@ export async function settleCrossProbe(
   }
   const said = await cross.said;
   if (!said) {
-    void cross.observed.catch(() => undefined);
     return { text: '', latencyMs: undefined };
   }
-  let event: GameEvent;
-  try {
-    event = await cross.observed;
-  } catch (error) {
+  const observation = await cross.observed;
+  if (!observation.ok) {
     fail(
       run,
-      `${label}: no room.say for the cross-switch probe within ${PROBE_TIMEOUT_MS}ms (${messageOf(error)})`,
+      `${label}: no room.say for the cross-switch probe within ${PROBE_TIMEOUT_MS}ms (${messageOf(observation.error)})`,
     );
     return { text: '', latencyMs: undefined };
   }
-  const text = sayTextOf(event);
+  const text = sayTextOf(observation.event);
   const sample = run.eventSamples.find(
     (candidate) => candidate.marker === cross.marker,
   );
@@ -166,13 +185,7 @@ export async function probeVersion(
 ): Promise<string> {
   const marker = `hs-version-${run.probes}`;
   run.probes += 1;
-  const observed = watcher.client.nextEvent(
-    (event) =>
-      event.event === 'room.say' &&
-      fromOf(event) === anchor.name &&
-      sayTextOf(event).includes(marker),
-    PROBE_TIMEOUT_MS,
-  );
+  const observed = observeSay(anchor, watcher, marker);
   const said = await sayCommand(
     run,
     anchor,
@@ -181,20 +194,17 @@ export async function probeVersion(
     marker,
   );
   if (!said) {
-    void observed.catch(() => undefined);
     return '';
   }
-  let event: GameEvent;
-  try {
-    event = await observed;
-  } catch (error) {
+  const observation = await observed;
+  if (!observation.ok) {
     fail(
       run,
-      `${label}: no room.say for the version probe within ${PROBE_TIMEOUT_MS}ms (${messageOf(error)})`,
+      `${label}: no room.say for the version probe within ${PROBE_TIMEOUT_MS}ms (${messageOf(observation.error)})`,
     );
     return '';
   }
-  const text = sayTextOf(event);
+  const text = sayTextOf(observation.event);
   const expectedText = expectedSayText(expected, marker);
   check(
     run,
