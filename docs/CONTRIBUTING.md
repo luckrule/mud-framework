@@ -10,7 +10,7 @@ PostgreSQL 后端测试需要 `MUD_TEST_POSTGRES_URL`、PostgreSQL 14+、`READ C
 
 ## 本地门禁
 
-`sh scripts/ci.sh --skip-install` 是完整门禁，pre-commit 与 CI 共用该脚本；单项命令见 `package.json`。框架核心测试不依赖真实数据库或网络，真实实现测试放在后端包、传输包或仓库级测试中。
+`sh scripts/ci.sh --skip-install` 是完整门禁，pre-commit 与 CI 共用该脚本；单项命令见 `package.json`。只有结论行为 `CI gates passed` 才表示完整范围已验证；进程环境中 `MUD_TEST_POSTGRES_URL` 未设置或为空时门禁仍可通过，以免阻塞无数据库的本地提交，但结论行改为 `CI gates conditionally passed` 并标注 PostgreSQL 测试范围未验证，该范围以 CI 结果为准。ci.sh 只检查进程环境、不读取 `.env`，变量只写在 `.env` 时即使测试已连接数据库，结论行也标注未验证。框架核心测试不依赖真实数据库或网络，真实实现测试放在后端包、传输包或仓库级测试中。
 
 ## 提交与 PR
 

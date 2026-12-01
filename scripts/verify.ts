@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { isAbsolute, join, normalize, relative, resolve } from 'node:path';
 import { LanguageVariant, SyntaxKind } from 'typescript/unstable/ast';
 import { createScanner } from 'typescript/unstable/ast/scanner';
@@ -8,6 +9,7 @@ interface CommandResult {
   durationMs: number;
   output: string;
   stdout: string;
+  stderr: string;
 }
 
 interface Change {
@@ -21,6 +23,13 @@ interface Counts {
   skipped: number;
 }
 
+interface Snapshot {
+  head: string;
+  changes: Change[];
+  states: Map<string, string>;
+  unreadable: string[];
+}
+
 const credentialNames =
   String.raw`pass(?:word|wd)|p` +
   String.raw`wd|sec` +
@@ -31,13 +40,18 @@ const usage = `用法: bun scripts/verify.ts [--expect a.ts,b.ts] [--expect-file
 路径相对 Git 根目录；清单每行一个路径；空清单或 --expect '' 表示预期无改动。
 预期清单须由协调者提供；工具无法独立验证其可信性。
 含暂存改动的路径必须与工作树一致，否则拒绝通过；扫描与门禁使用工作树。
+门禁前后各取一次快照（HEAD、改动集合及改动路径的类型、执行位与内容）；自身调用 Git 时关闭追踪输出，git status 仍有诊断输出即视为枚举不完整；快照不完整、无法读取或前后不一致时拒绝通过并提示重新核验。
 扫描相对 HEAD 的新增行，未跟踪文件视为全部新增；凭据检查原文，类型及测试标记只检查代码，抑制指令不检查字符串；条件跳过逐项列为未验证，凭据片段脱敏。
-默认未验证项也退出 1；--allow-unverified 仅接受明确列出的未验证，不放行扫描命中、预期偏差、门禁失败或计数解析失败。
+默认未验证项也退出 1；--allow-unverified 仅接受明确列出的未验证，不放行扫描命中、预期偏差、门禁失败、计数解析失败或工作树复核未通过。
 默认执行既有 test 脚本；--test-paths 仅运行指定路径，并将未运行全仓测试列为未验证。
 不安装依赖、不修改文件；参数错误退出 2。`;
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(errorText(error));
 }
 
 function redact(text: string): string {
@@ -58,13 +72,17 @@ function redact(text: string): string {
     );
 }
 
-async function command(cwd: string, argv: string[]): Promise<CommandResult> {
+async function command(
+  cwd: string,
+  argv: string[],
+  env: Record<string, string | undefined> = process.env,
+): Promise<CommandResult> {
   const started = performance.now();
   try {
     const child = Bun.spawn(argv, {
       cwd,
       env: {
-        ...process.env,
+        ...env,
         NO_COLOR: '1',
         FORCE_COLOR: '0',
         GIT_OPTIONAL_LOCKS: '0',
@@ -82,6 +100,7 @@ async function command(cwd: string, argv: string[]): Promise<CommandResult> {
       exitCode,
       durationMs: Math.round(performance.now() - started),
       stdout,
+      stderr,
       output: stdout + '\n' + stderr,
     };
   } catch (error) {
@@ -89,9 +108,26 @@ async function command(cwd: string, argv: string[]): Promise<CommandResult> {
       exitCode: null,
       durationMs: Math.round(performance.now() - started),
       stdout: '',
+      stderr: '',
       output: errorText(error),
     };
   }
+}
+
+// 追踪输出写入 stderr，会被快照当成枚举诊断；trace2 还能由系统或全局配置开启，只有对应环境变量取 0 才能覆盖。
+const gitEnv = {
+  ...Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([name]) => !name.startsWith('GIT_TRACE'),
+    ),
+  ),
+  GIT_TRACE2: '0',
+  GIT_TRACE2_PERF: '0',
+  GIT_TRACE2_EVENT: '0',
+};
+
+function gitCommand(cwd: string, args: string[]): Promise<CommandResult> {
+  return command(cwd, ['git', ...args], gitEnv);
 }
 
 function excerpt(output: string): string {
@@ -144,6 +180,36 @@ function parseStatus(output: string): Change[] {
     .toSorted((left, right) =>
       left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
     );
+}
+
+function errorCode(error: unknown): string | undefined {
+  return error instanceof Error &&
+    'code' in error &&
+    typeof error.code === 'string'
+    ? error.code
+    : undefined;
+}
+
+function pathState(path: string): string {
+  try {
+    const info = lstatSync(path);
+    if (info.isSymbolicLink()) return `链接 ${readlinkSync(path)}`;
+    if (!info.isFile()) return `类型 ${info.mode & 0o170000}`;
+    const hash = createHash('sha256').update(readFileSync(path)).digest('hex');
+    // Git 只记录属主执行位，其余权限位的变化不改变可提交内容。
+    return `${(info.mode & 0o100) === 0 ? '文件' : '可执行文件'} ${hash}`;
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return '不存在';
+    throw error;
+  }
+}
+
+function worktreeChanges(before: Snapshot, after: Snapshot): string[] {
+  const paths = [...new Set([...before.states.keys(), ...after.states.keys()])]
+    .filter((path) => before.states.get(path) !== after.states.get(path))
+    .toSorted()
+    .map((path) => JSON.stringify(path));
+  return before.head === after.head ? paths : ['HEAD', ...paths];
 }
 
 function changeLabel(status: string): string {
@@ -428,8 +494,7 @@ async function scan(
           async (change) =>
             [
               change.path,
-              await command(root, [
-                'git',
+              await gitCommand(root, [
                 '--literal-pathspecs',
                 '--no-pager',
                 'diff',
@@ -542,8 +607,7 @@ async function verify(args: string[]): Promise<number> {
   ];
   const unverified: string[] = [];
   let failed = false;
-  const rootResult = await command(process.cwd(), [
-    'git',
+  const rootResult = await gitCommand(process.cwd(), [
     'rev-parse',
     '--show-toplevel',
   ]);
@@ -564,13 +628,55 @@ async function verify(args: string[]): Promise<number> {
     return 2;
   }
   const git = (...argv: string[]) =>
-    command(root, ['git', '--no-pager', '-c', 'color.ui=false', ...argv]);
+    gitCommand(root, ['--no-pager', '-c', 'color.ui=false', ...argv]);
+  const snapshot = async (): Promise<Snapshot> => {
+    const [head, status] = await Promise.all([
+      git('rev-parse', 'HEAD'),
+      git('status', '--porcelain', '-uall', '-z'),
+    ]);
+    for (const [label, result] of [
+      ['git rev-parse HEAD', head],
+      ['git status --porcelain -uall -z', status],
+    ] as const) {
+      if (result.exitCode !== 0)
+        throw new Error(
+          `${label}: exit=${result.exitCode ?? '未启动'}\n${excerpt(result.output)}`,
+        );
+    }
+    // Git 跳过打不开的目录和 lstat 失败的已跟踪路径时只写诊断且退出 0；诊断文案随 locale 变化、不全带 warning 前缀，所以任何诊断都视为枚举不完整。
+    if (status.stderr.trim() !== '')
+      throw new Error(
+        `git status --porcelain -uall -z: 不能确认改动集合完整（exit=0，但 Git 输出了以下诊断）\n${excerpt(status.stderr)}`,
+      );
+    const changes = parseStatus(status.stdout);
+    const states = new Map<string, string>();
+    const unreadable: string[] = [];
+    for (const change of changes) {
+      try {
+        states.set(
+          change.path,
+          `${change.status} ${pathState(join(root, change.path))}`,
+        );
+      } catch (error) {
+        unreadable.push(
+          `${JSON.stringify(change.path)}（${errorCode(error) ?? '读取失败'}）`,
+        );
+      }
+    }
+    return { head: head.stdout.trim(), changes, states, unreadable };
+  };
+  // 改动集合取自这份快照，扫描、比对与门禁后复核面对同一起点，中间没有未覆盖的空档。
+  const initial = await snapshot().catch(asError);
   report.push('\n## 改动范围');
-  let changes: Change[] | null = null;
+  const changes = initial instanceof Error ? null : initial.changes;
+  if (initial instanceof Error) {
+    failed = true;
+    report.push(`改动集合: 未验证 — ${initial.message}`);
+  } else {
+    report.push(`\ngit rev-parse HEAD:\n${initial.head}`);
+  }
   const scopeCommands = [
-    ['rev-parse', 'HEAD'],
     ['status', '--porcelain', '-uall'],
-    ['status', '--porcelain', '-uall', '-z'],
     ['diff', '--stat'],
     ['diff', 'HEAD', '--stat'],
     ['diff', 'HEAD', '--numstat', '-z'],
@@ -588,14 +694,7 @@ async function verify(args: string[]): Promise<number> {
       );
       continue;
     }
-    if (argv.at(-1) === '-z' && argv[0] === 'status') {
-      try {
-        changes = parseStatus(result.stdout);
-      } catch (error) {
-        failed = true;
-        report.push(`范围解析: 未验证 — ${errorText(error)}`);
-      }
-    } else if (argv.includes('--numstat')) {
+    if (argv.includes('--numstat')) {
       let added = 0;
       let deleted = 0;
       let binary = 0;
@@ -692,7 +791,8 @@ async function verify(args: string[]): Promise<number> {
     failed = true;
     report.push(`依赖清单读取失败 — ${errorText(error)}`);
   }
-  const databaseReady = (process.env.MUD_TEST_POSTGRES_URL ?? '').trim() !== '';
+  // 与 PostgreSQL 测试的 skipIf 条件一致：纯空白也算已设置。
+  const databaseReady = (process.env.MUD_TEST_POSTGRES_URL ?? '') !== '';
   report.push(
     databaseReady
       ? 'PostgreSQL: MUD_TEST_POSTGRES_URL 已设置（不输出值；连通性由测试判定）'
@@ -840,6 +940,45 @@ async function verify(args: string[]): Promise<number> {
   const counts = await runGate('test');
   report.push('\n## 暂存一致性（门禁后）');
   await checkStagedWorktree();
+  report.push('\n## 工作树复核（门禁后）');
+  const final = await snapshot().catch(asError);
+  let recheckFailure: string | null = null;
+  if (
+    initial instanceof Error ||
+    final instanceof Error ||
+    initial.unreadable.length > 0 ||
+    final.unreadable.length > 0
+  ) {
+    failed = true;
+    recheckFailure = '无法完整复核工作树，处理所列原因后重新核验';
+    for (const [label, state] of [
+      ['核验开始时', initial],
+      ['门禁后', final],
+    ] as const) {
+      if (state instanceof Error)
+        report.push(
+          `工作树复核: 未验证 — ${label}的状态不可用 — ${state.message}`,
+        );
+      else if (state.unreadable.length > 0)
+        report.push(
+          `工作树复核: 未验证 — ${label}无法读取 ${state.unreadable.join('、')}，不能确认内容未变`,
+        );
+    }
+  } else {
+    const changed = worktreeChanges(initial, final);
+    if (changed.length > 0) {
+      failed = true;
+      recheckFailure = '核验期间工作树发生变化，请重新核验';
+      report.push(
+        '工作树复核: 未通过 — 核验期间工作树发生变化，本报告不代表当前内容，请重新核验',
+        ...changed.map((item) => `- 变化: ${item}`),
+      );
+    } else {
+      report.push(
+        '工作树复核: 通过（HEAD、改动集合及改动路径的类型、执行位与内容和核验开始时一致）',
+      );
+    }
+  }
   report.push('\n## 测试计数汇总');
   report.push(
     counts === null
@@ -861,11 +1000,13 @@ async function verify(args: string[]): Promise<number> {
   const exitCode =
     failed || (unverified.length > 0 && !config.allowUnverified) ? 1 : 0;
   const conclusion =
-    exitCode !== 0
-      ? '未通过（存在失败、偏差或未接受的未验证项）'
-      : unverified.length > 0
-        ? '有条件通过（接受未验证项，不代表已验证）'
-        : '已验证';
+    recheckFailure !== null
+      ? `未通过（${recheckFailure}）`
+      : exitCode !== 0
+        ? '未通过（存在失败、偏差或未接受的未验证项）'
+        : unverified.length > 0
+          ? '有条件通过（接受未验证项，不代表已验证）'
+          : '已验证';
   report.push(`\n结论: ${conclusion}；exit=${exitCode}`);
   process.stdout.write(redact(report.join('\n')) + '\n');
   return exitCode;

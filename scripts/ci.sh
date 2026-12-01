@@ -21,4 +21,9 @@ bun run typecheck
 echo "==> test"
 bun run test
 
-echo "CI gates passed"
+# 测试退出码不反映 PostgreSQL 测试是否执行；这里只看进程环境，bun test 自行加载的 .env 不在判断范围内。
+if [ -n "${MUD_TEST_POSTGRES_URL:-}" ]; then
+  echo "CI gates passed"
+else
+  echo "CI gates conditionally passed: PostgreSQL 测试范围未验证（进程环境中 MUD_TEST_POSTGRES_URL 未设置或为空；ci.sh 不读取 .env）"
+fi
