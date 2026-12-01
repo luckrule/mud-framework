@@ -42,6 +42,7 @@ export type {
   Extension,
   ExtensionRegistrar,
   HandlerRegistrationOptions,
+  StartupContext,
 } from './server/extension.ts';
 export type {
   Transport,
@@ -132,7 +133,11 @@ export {
   runServerProcess,
   ServerChannelClosedError,
 } from './server/server-process.ts';
-export { ServerStartupError } from './server/server-startup.ts';
+export type { StartupAbortTrigger } from './server/server-startup.ts';
+export {
+  ServerStartupAbortedError,
+  ServerStartupError,
+} from './server/server-startup.ts';
 export type { IpcChannel } from './ipc/channel.ts';
 export { IpcChannelClosedError } from './ipc/channel.ts';
 export type { IpcMessage, IpcParseResult } from './ipc/protocol.ts';

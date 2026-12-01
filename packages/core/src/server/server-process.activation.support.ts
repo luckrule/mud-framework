@@ -7,13 +7,13 @@ import { createJsonLogger } from '../logging/json-logger.ts';
 import type { StorageBackend } from '../storage/types.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import { parseLine, received } from '../testing/server-process.ts';
-import type { Extension } from './extension.ts';
+import type { Extension, StartupContext } from './extension.ts';
 import { runServerProcessWithTestOptions } from './server-process.ts';
 
-interface ActivationHarnessOptions {
+export interface ActivationHarnessOptions {
   extensions?: readonly Extension[];
   /** Gates backend creation so a test can hold the Server in `starting`. */
-  createBackend?: () => Promise<StorageBackend>;
+  createBackend?: (context: StartupContext) => Promise<StorageBackend>;
   /** Forwarded as is; an invalid value fails the start before any backend. */
   maxEventsPerRequest?: number;
   /** Overrides the abort budget so a test need not wait the real 5s. */
@@ -57,9 +57,9 @@ export function activationHarness(options: ActivationHarnessOptions = {}) {
   });
   let created = 0;
   const done = runServerProcessWithTestOptions({
-    createBackend: async () => {
+    createBackend: async (context) => {
       created += 1;
-      return options.createBackend?.() ?? new MemoryStorageBackend();
+      return options.createBackend?.(context) ?? new MemoryStorageBackend();
     },
     extensions: options.extensions ?? [],
     timeoutMs: 1000,

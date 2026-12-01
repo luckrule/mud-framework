@@ -20,8 +20,13 @@ const BUDGET_MS = 20;
 /** Far above every budget under test, so only a wait that never ends fails. */
 const SETTLE_WITHIN_MS = 1000;
 
-/** Counts close calls; with `hangClose` no close ever settles. */
-function countedBackend(options: { hangClose?: boolean } = {}) {
+/**
+ * Counts close calls; with `hangClose` no close ever settles, with
+ * `closeError` every close rejects with it.
+ */
+function countedBackend(
+  options: { hangClose?: boolean; closeError?: Error } = {},
+) {
   const inner = new MemoryStorageBackend();
   let closes = 0;
   const backend: StorageBackend = {
@@ -31,6 +36,9 @@ function countedBackend(options: { hangClose?: boolean } = {}) {
       closes += 1;
       if (options.hangClose === true) {
         await Promise.withResolvers<void>().promise;
+      }
+      if (options.closeError !== undefined) {
+        throw options.closeError;
       }
       await inner.close();
     },
@@ -381,7 +389,69 @@ describe('stop requests while the start is running', () => {
     expect(
       h.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
     ).toEqual([]);
+    expect(
+      h.logs().filter((line) => line.code === 'STORAGE_LATE_CLOSE_FAILED'),
+    ).toEqual([]);
     expect(types(h)).toEqual(['prepared', 'closed']);
+  });
+
+  test('a backend created after the stop ended is logged when its close fails', async () => {
+    const creating = Promise.withResolvers<StorageBackend>();
+    const storage = countedBackend({ closeError: new Error('disk detached') });
+    const h = activationHarness({ createBackend: () => creating.promise });
+    hello(h);
+    activate(h);
+    await tick();
+    h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
+    await withDeadline(
+      h.done,
+      SETTLE_WITHIN_MS,
+      'runServerProcess did not resolve within the shutdown budget',
+    );
+
+    creating.resolve(storage.backend);
+    await tick();
+
+    expect(storage.closes()).toBe(1);
+    const failures = h
+      .logs()
+      .filter((line) => line.code === 'STORAGE_LATE_CLOSE_FAILED');
+    expect(failures).toEqual([
+      expect.objectContaining({ level: 'error', reason: 'disk detached' }),
+    ]);
+    expect(fieldsOf(failures[0])).toEqual(['code', 'reason']);
+    // The flow already ended with STORAGE_CREATE_TIMEOUT; its own close
+    // failure code would make the flow report two outcomes.
+    expect(
+      h.logs().filter((line) => line.code === 'STORAGE_CLOSE_FAILED'),
+    ).toEqual([]);
+  });
+
+  test('a close that fails within the budget is not reported as a late one', async () => {
+    const creating = Promise.withResolvers<StorageBackend>();
+    const storage = countedBackend({ closeError: new Error('disk detached') });
+    const h = activationHarness({ createBackend: () => creating.promise });
+    hello(h);
+    activate(h);
+    await tick();
+    h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
+    creating.resolve(storage.backend);
+
+    await withDeadline(
+      h.done,
+      SETTLE_WITHIN_MS,
+      'runServerProcess did not resolve within the shutdown budget',
+    );
+    await tick();
+
+    expect(
+      h.logs().filter((line) => line.code === 'STORAGE_CLOSE_FAILED'),
+    ).toEqual([
+      expect.objectContaining({ level: 'error', reason: 'disk detached' }),
+    ]);
+    expect(
+      h.logs().filter((line) => line.code === 'STORAGE_LATE_CLOSE_FAILED'),
+    ).toEqual([]);
   });
 
   test('a shutdown that lands as the start returns keeps ready from being sent', async () => {

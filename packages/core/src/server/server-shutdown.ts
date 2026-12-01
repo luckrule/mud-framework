@@ -127,14 +127,13 @@ export class ServerShutdown {
   ): Promise<void> {
     // `settleWithin` consumes a rejection itself, so the failure is read from
     // the result instead of being mapped into a value first.
-    const outcome = await settleWithin(
+    const closing =
       'startup' in target
-        ? target.startup.release()
-        : target.runtime.executor.close(),
-      limitMs,
-    );
+        ? target.startup.close()
+        : target.runtime.executor.close();
+    const outcome = await settleWithin(closing, limitMs);
     if (outcome.status === 'timeout') {
-      this.logOverrun(target, limitMs);
+      this.logOverrun(target, limitMs, closing);
       return;
     }
     if (outcome.status === 'rejected') {
@@ -153,7 +152,11 @@ export class ServerShutdown {
    * storage may still be held. Each line carries only what applies to it: a
    * start accepted no request, so only a running Server names pending ones.
    */
-  private logOverrun(target: CloseTarget, limitMs: number): void {
+  private logOverrun(
+    target: CloseTarget,
+    limitMs: number,
+    closing: Promise<void>,
+  ): void {
     if ('runner' in target) {
       this.deps.logger.error(
         {
@@ -173,6 +176,14 @@ export class ServerShutdown {
         { code: 'STORAGE_CREATE_TIMEOUT', timeoutMs: limitMs },
         'storage backend still being created when the close budget ran out; continuing',
       );
+      // The backend it returns is closed after this flow has ended, so the
+      // flow's own close codes no longer apply to that close.
+      void closing.catch((error: unknown) => {
+        this.deps.logger.error(
+          { code: 'STORAGE_LATE_CLOSE_FAILED', reason: messageOf(error) },
+          'storage backend created after the close budget could not be closed',
+        );
+      });
       return;
     }
     this.deps.logger.error(
