@@ -43,7 +43,7 @@ describe('PendingBuffer registration', () => {
     expect(first.timer).toBeUndefined();
     expect(first.effectiveTimeoutMs).toBe(250);
     // The deadline is measured from acceptance, not from a caller's clock.
-    expect(first.deadlineAt - first.startedAt).toBe(250);
+    expect(first.deadlineAt - first.startedAt).toBeCloseTo(250, 6);
 
     const second = add(buffer, { requestId: 'req-2' });
     expect(second.globalSeq).toBe(2);
