@@ -27,7 +27,7 @@ import {
   ServerShutdown,
   runnerOf,
 } from './server-shutdown.ts';
-import type { ServerStartup } from './server-startup.ts';
+import type { ServerStartup, StartupAbortTrigger } from './server-startup.ts';
 import { ServerStartupError } from './server-startup.ts';
 
 export type { ServerProcessOptions };
@@ -242,7 +242,7 @@ class ServerProcess {
     );
     const target = this.closeTarget;
     if (target !== undefined) {
-      this.abort(target, reason);
+      this.abort(target, reason, 'parent-gone');
       return;
     }
     // Before activation there is no storage to drain, but `run()` is
@@ -259,22 +259,31 @@ class ServerProcess {
    * which is still on the stack when Portal reacts to `ready` at once: a send
    * that then fails must still end the run as a failed start.
    */
-  private abort(target: CloseTarget, reason: string): void {
+  private abort(
+    target: CloseTarget,
+    reason: string,
+    trigger: StartupAbortTrigger,
+  ): void {
     if ('startup' in target) {
-      this.takeOver(target.startup);
+      this.takeOver(target.startup, trigger, reason);
     }
     void this.shutdown.abort(target, reason);
   }
 
   /**
-   * Ends a start that a stop takes over, in the same turn. The start checks
-   * `released` between its steps, and the close flow reaches `release` only
-   * after an `await`: in that gap the start could take one more step, up to
-   * sending `ready`. Its activation ends too, so `run()` waits for the
-   * completion the stop settles; the stop still bounds the close begun here.
+   * Ends a start that a stop takes over, in the same turn: the hooks' signal
+   * aborts before any other code runs, and the start, which checks `released`
+   * between its steps, cannot take one more step, up to sending `ready`, before
+   * the close flow resumes from its first `await`. Its activation ends too, so
+   * `run()` waits for the completion the stop settles; the stop still bounds
+   * the close begun here.
    */
-  private takeOver(startup: ServerStartup): void {
-    void startup.release();
+  private takeOver(
+    startup: ServerStartup,
+    trigger: StartupAbortTrigger,
+    reason: string,
+  ): void {
+    void startup.release(trigger, reason);
     this.activation.resolve();
   }
 
@@ -470,7 +479,11 @@ class ServerProcess {
           { pid: process.pid },
           'shutdown requested during activation; stopping the start',
         );
-        this.takeOver(target.startup);
+        this.takeOver(
+          target.startup,
+          'shutdown',
+          'shutdown requested during activation',
+        );
       }
       this.shutdown.begin(target, message);
       return;
@@ -509,7 +522,7 @@ class ServerProcess {
         : 'ipc channel closed; server stopping',
     );
     if (target !== undefined) {
-      this.abort(target, reason);
+      this.abort(target, reason, 'channel-closed');
       return;
     }
     this.activation.reject(new ServerChannelClosedError(reason));

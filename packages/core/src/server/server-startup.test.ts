@@ -175,9 +175,9 @@ describe('ServerStartup', () => {
     }
     expect(error.reason).toContain('maxTransactionDurationMs');
     expect(received(test1.messages)).toEqual([]);
-    // The backend was created, so it must not stay open. `release` hands back
+    // The backend was created, so it must not stay open. `close` hands back
     // the close the failure already began.
-    await startup.release();
+    await startup.close();
     expect(() => backend.capabilities()).toThrow(/closed/);
     expect(
       test1.logs().filter((line) => line.code === 'SERVER_STARTUP_FAILED'),
