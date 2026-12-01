@@ -1,6 +1,5 @@
 import {
   integerText,
-  latencyText,
   millisecondsText,
   throughputText,
   write,
@@ -15,12 +14,18 @@ import {
   maxEventWindowIndex,
   mixText,
 } from './support.ts';
-import type { CommandName, LatencySummary, LoadResultJson } from './support.ts';
+import type {
+  CommandName,
+  LatencySummary,
+  LoadResultJson,
+  Percentile,
+} from './support.ts';
 
 /**
  * Result aggregation and console reporting. Command histograms are merged
  * bucket-by-bucket across generator processes; the printed percentiles are
- * bucket upper bounds (see `support.ts`), never raw samples.
+ * bucket upper bounds, or `>`-marked lower bounds in the overflow bucket (see
+ * `support.ts`), never raw samples.
  */
 
 export interface AggregateCommand {
@@ -220,6 +225,23 @@ function errorCount(counts: Readonly<Record<string, number>>): number {
   return Object.values(counts).reduce((sum, value) => sum + value, 0);
 }
 
+// An empty histogram summarizes to zeros, which would read as instant replies.
+const NO_SAMPLES = 'no samples';
+
+function percentileText(percentile: Percentile): string {
+  const value = millisecondsText(percentile.ns);
+  return percentile.lowerBound ? `>${value}` : value;
+}
+
+function histogramLatencyText(summary: LatencySummary): string {
+  if (summary.count === 0) {
+    return NO_SAMPLES;
+  }
+  const overflow =
+    summary.overflow === 0 ? '' : `  overflow ${integerText(summary.overflow)}`;
+  return `min ${millisecondsText(summary.minNs)}  p50 ${percentileText(summary.p50)}  p95 ${percentileText(summary.p95)}  p99 ${percentileText(summary.p99)}  max ${millisecondsText(summary.maxNs)}${overflow}`;
+}
+
 export function printPerGenerator(results: readonly LoadResultJson[]): void {
   write('\ngenerators (setup and measurement window per process):');
   for (const result of results) {
@@ -233,35 +255,27 @@ export function printPerGenerator(results: readonly LoadResultJson[]): void {
   }
 }
 
-export function printAggregate(aggregate: Aggregate, config: MainConfig): void {
+export function printAggregate(
+  aggregate: Aggregate,
+  config: MainConfig,
+  emit: (line: string) => void = write,
+): void {
   const windowMs = aggregate.measuredUntilMs - aggregate.measuredFromMs;
   const windowNs = windowMs * 1e6;
   const successes = successCount(aggregate);
   const totalErrors = errorCount(aggregate.errors);
 
-  write(
+  emit(
     `\nresults (senders ${integerText(aggregate.senders)}, listeners ${integerText(aggregate.clients - aggregate.senders)}, warmup excluded, union measurement window ${(windowMs / 1000).toFixed(2)} s):`,
   );
-  write(
+  emit(
     `  successful ops ${integerText(successes)}, ${throughputText(successes, windowNs)}, errors ${integerText(totalErrors)}`,
   );
   for (const command of COMMAND_NAMES) {
     const bucket = aggregate.commands[command];
     const summary = bucket.histogram.summary();
-    const overflow =
-      summary.overflow === 0
-        ? ''
-        : `  overflow ${integerText(summary.overflow)}`;
-    write(
-      `  ${command.padEnd(4)}  n ${integerText(summary.count)}  errors ${integerText(bucket.errors)}  latency ms: ${latencyText(
-        {
-          minNs: summary.minNs,
-          p50Ns: summary.p50Ns,
-          p95Ns: summary.p95Ns,
-          p99Ns: summary.p99Ns,
-          maxNs: summary.maxNs,
-        },
-      )}${overflow}`,
+    emit(
+      `  ${command.padEnd(4)}  n ${integerText(summary.count)}  errors ${integerText(bucket.errors)}  latency ms: ${histogramLatencyText(summary)}`,
     );
   }
 
@@ -274,21 +288,13 @@ export function printAggregate(aggregate: Aggregate, config: MainConfig): void {
     events.saysSent === 0
       ? 'n/a'
       : (events.received / events.saysSent).toFixed(1);
-  write(
-    `  room.say  attempted ${integerText(events.saysAttempted)}  sent ${integerText(events.saysSent)}  failed ${integerText(events.saysFailed)}  received ${integerText(events.received)}  deliveries/say ${perSay}  latency ms: ${latencyText(
-      {
-        minNs: eventSummary.minNs,
-        p50Ns: eventSummary.p50Ns,
-        p95Ns: eventSummary.p95Ns,
-        p99Ns: eventSummary.p99Ns,
-        maxNs: eventSummary.maxNs,
-      },
-    )}${eventSummary.overflow === 0 ? '' : `  overflow ${integerText(eventSummary.overflow)}`}`,
+  emit(
+    `  room.say  attempted ${integerText(events.saysAttempted)}  sent ${integerText(events.saysSent)}  failed ${integerText(events.saysFailed)}  received ${integerText(events.received)}  deliveries/say ${perSay}  latency ms: ${histogramLatencyText(eventSummary)}`,
   );
-  write(
+  emit(
     `  event checks: within-epoch gaps ${integerText(events.gaps)}, duplicates ${integerText(events.duplicates)} (a retried timed-out say, ambiguous with double delivery, not loss), receiver-moved ${integerText(events.staleRoom)}, late-epoch ${integerText(events.lateEpoch)}, unparsed ${integerText(events.unparsed)}`,
   );
-  printEventWindows(events.eventWindows, aggregate.measuredFromMs);
+  printEventWindows(events.eventWindows, aggregate.measuredFromMs, emit);
 
   const queueFull = aggregate.errors.FRAMEWORK_QUEUE_FULL ?? 0;
   const timeouts = aggregate.errors.CLIENT_TIMEOUT ?? 0;
@@ -296,31 +302,31 @@ export function printAggregate(aggregate: Aggregate, config: MainConfig): void {
     events.gaps === 0
       ? 'no event drops detected (no within-epoch sequence gaps)'
       : `${integerText(events.gaps)} event gaps (drops detected)`;
-  write(
+  emit(
     `  stress: queue-full ${integerText(queueFull)}, client timeouts ${integerText(timeouts)}; ${dropText}`,
   );
 
   const codes = Object.entries(aggregate.errors).toSorted(
     (left, right) => right[1] - left[1],
   );
-  write(
+  emit(
     `  errors by code: ${codes.length === 0 ? 'none' : codes.map(([code, count]) => `${code} ${integerText(count)}`).join(', ')}`,
   );
   const rooms = Object.entries(aggregate.rooms).toSorted(
     (left, right) => right[1] - left[1],
   );
-  write(
+  emit(
     `  final rooms: ${rooms.length === 0 ? 'none' : rooms.map(([room, count]) => `${room} ${integerText(count)}`).join(', ')}`,
   );
-  write(
-    `  latency percentiles are histogram bucket upper bounds (5% relative width); room.say times use Date.now (1 ms resolution); mix ${mixText(config.shared.mix)}`,
+  emit(
+    `  latency percentiles are histogram bucket upper bounds (5% relative width), or a lower bound marked '>' for a rank above the 60 s top edge; room.say times use Date.now (1 ms resolution); mix ${mixText(config.shared.mix)}`,
   );
 }
 
 function windowLatencyText(summary: LatencySummary): string {
   return summary.count === 0
     ? 'n/a'
-    : `${millisecondsText(summary.p50Ns)}  ${millisecondsText(summary.p95Ns)}  ${millisecondsText(summary.p99Ns)}  ${millisecondsText(summary.maxNs)}`;
+    : `${percentileText(summary.p50)}  ${percentileText(summary.p95)}  ${percentileText(summary.p99)}  ${millisecondsText(summary.maxNs)}`;
 }
 
 export function printEventWindows(
@@ -360,31 +366,24 @@ function bytesText(bytes: number): string {
 export function printServerStats(
   read: ServerStatsRead,
   senderSessions: number,
+  emit: (line: string) => void = write,
 ): void {
   if (!read.ok) {
-    write(`\nserver ipc/handler stats: unavailable (${read.reason})`);
+    emit(`\nserver ipc/handler stats: unavailable (${read.reason})`);
     return;
   }
   const { ipc, handler } = read.stats;
   const histogram = new Histogram();
   histogram.mergeJson(handler.durationNs);
   const summary = histogram.summary();
-  write(
+  emit(
     `\nserver ipc/handler stats (benchmark-local counting channel, pid ${read.stats.pid}):`,
   );
-  write(
+  emit(
     `  ipc frames: outbound ${integerText(ipc.outboundFrames)} (${bytesText(ipc.outboundBytes)}), inbound ${integerText(ipc.inboundFrames)} (${bytesText(ipc.inboundBytes)})`,
   );
-  write(
-    `  handler for ${integerText(senderSessions)} sender session(s), whole process lifetime: completed ${integerText(handler.completed)}, failed ${integerText(handler.failed)}, duration ms (Server's integer-ms log field, bucket upper bounds): ${latencyText(
-      {
-        minNs: summary.minNs,
-        p50Ns: summary.p50Ns,
-        p95Ns: summary.p95Ns,
-        p99Ns: summary.p99Ns,
-        maxNs: summary.maxNs,
-      },
-    )}`,
+  emit(
+    `  handler for ${integerText(senderSessions)} sender session(s), whole process lifetime: completed ${integerText(handler.completed)}, failed ${integerText(handler.failed)}, duration ms (Server's integer-ms log field, bucket upper bounds): ${histogramLatencyText(summary)}`,
   );
 }
 
@@ -425,6 +424,12 @@ export function printResources(report: ResourceReport): void {
   }
 }
 
+function medianAndTailText(summary: LatencySummary): string {
+  return summary.count === 0
+    ? NO_SAMPLES
+    : `${percentileText(summary.p50)}/${percentileText(summary.p95)} ms`;
+}
+
 export function buildSummary(aggregate: Aggregate, config: MainConfig): string {
   const windowMs = aggregate.measuredUntilMs - aggregate.measuredFromMs;
   const successes = successCount(aggregate);
@@ -436,5 +441,5 @@ export function buildSummary(aggregate: Aggregate, config: MainConfig): string {
     aggregate.events.gaps === 0
       ? 'no event drops detected (sequence gaps 0)'
       : `${integerText(aggregate.events.gaps)} event gaps`;
-  return `summary: ${integerText(config.clients)} clients (${integerText(config.senders)} senders, ${integerText(config.clients - config.senders)} listeners), ${config.shared.mode}, ${integerText(successes)} successful ops in ${(windowMs / 1000).toFixed(1)} s = ${throughputText(successes, windowMs * 1e6)}; look p50/p95 ${millisecondsText(look.p50Ns)}/${millisecondsText(look.p95Ns)} ms; move p50/p95 ${millisecondsText(move.p50Ns)}/${millisecondsText(move.p95Ns)} ms; say p50/p95 ${millisecondsText(say.p50Ns)}/${millisecondsText(say.p95Ns)} ms; room.say p50/p95 ${millisecondsText(event.p50Ns)}/${millisecondsText(event.p95Ns)} ms; errors ${integerText(errorCount(aggregate.errors))}; ${drops}; numbers are observations, not assertions`;
+  return `summary: ${integerText(config.clients)} clients (${integerText(config.senders)} senders, ${integerText(config.clients - config.senders)} listeners), ${config.shared.mode}, ${integerText(successes)} successful ops in ${(windowMs / 1000).toFixed(1)} s = ${throughputText(successes, windowMs * 1e6)}; look p50/p95 ${medianAndTailText(look)}; move p50/p95 ${medianAndTailText(move)}; say p50/p95 ${medianAndTailText(say)}; room.say p50/p95 ${medianAndTailText(event)}; errors ${integerText(errorCount(aggregate.errors))}; ${drops}; numbers are observations, not assertions`;
 }

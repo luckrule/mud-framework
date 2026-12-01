@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
+import { rejectionOf, withDeadline } from 'mud-framework-test-support';
+
 import {
   closeBudget,
   DEFAULT_SHUTDOWN_TIMEOUT_MS,
@@ -13,6 +15,7 @@ import {
   phaseLine,
   phaseText,
   readSwitchConfig,
+  requestSwitch,
   summarizePhase,
 } from './support.ts';
 import type { RequestSample, SwitchMarkers } from './support.ts';
@@ -182,6 +185,57 @@ describe('executor close budget from the Portal', () => {
 test('the external stop budget covers the ADR-0004 bound', () => {
   // C=5000 (Portal config), E=closeBudget(5000)=23250, S=1000, margin=1000.
   expect(portalStopBudgetMs()).toBe(35_250);
+});
+
+describe('switch control request deadline', () => {
+  test('a reply body that never ends is bounded and the request aborted', async () => {
+    const aborted = Promise.withResolvers<void>();
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(request) {
+        request.signal.addEventListener('abort', () => {
+          aborted.resolve();
+        });
+        // Headers and part of the body go out; the body never ends.
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"ok":'));
+            },
+          }),
+        );
+      },
+    });
+    try {
+      const error = await rejectionOf(
+        withDeadline(
+          requestSwitch(new URL('/switch', server.url).href, 50),
+          2000,
+          'requestSwitch to settle',
+        ),
+      );
+      expect(error.message).toBe('POST /switch within 50ms');
+      await withDeadline(aborted.promise, 2000, 'the request abort');
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test('a complete reply is parsed', async () => {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: () => Response.json({ ok: true, durationNs: 1234 }),
+    });
+    try {
+      expect(
+        await requestSwitch(new URL('/switch', server.url).href, 1000),
+      ).toEqual({ ok: true, durationNs: 1234, error: undefined });
+    } finally {
+      await server.stop(true);
+    }
+  });
 });
 
 const MARKERS: SwitchMarkers = {

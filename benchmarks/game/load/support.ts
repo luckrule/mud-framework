@@ -10,8 +10,9 @@ import { isRecord } from '../../../packages/core/src/shared/validation.ts';
  * far too many values to serialize. Each accumulator is a logarithmic
  * histogram (5% relative bucket width, 1 us to 60 s plus an overflow bucket);
  * percentiles are reported as the upper edge of the bucket that holds the
- * rank, so they are accurate to within 5%. Exact min, max and count are kept
- * alongside the buckets.
+ * rank, so they are accurate to within 5%. The overflow bucket has no upper
+ * edge: a rank there is only known to exceed 60 s and is flagged as a lower
+ * bound. Exact min, max and count are kept alongside the buckets.
  */
 
 export type LoadMode = 'realistic' | 'saturate';
@@ -425,12 +426,19 @@ export interface HistogramJson {
   readonly maxNs: number;
 }
 
+export interface Percentile {
+  /** Upper edge of the bucket holding the rank; the last edge if `lowerBound`. */
+  readonly ns: number;
+  /** The rank is in the overflow bucket, so `ns` only bounds it from below. */
+  readonly lowerBound: boolean;
+}
+
 export interface LatencySummary {
   readonly count: number;
   readonly minNs: number;
-  readonly p50Ns: number;
-  readonly p95Ns: number;
-  readonly p99Ns: number;
+  readonly p50: Percentile;
+  readonly p95: Percentile;
+  readonly p99: Percentile;
   readonly maxNs: number;
   /** Samples above the last bucket edge; included in `count`. */
   readonly overflow: number;
@@ -493,9 +501,9 @@ export class Histogram {
     return {
       count: this.totalCount,
       minNs: this.observedMinNs,
-      p50Ns: this.percentileNs(0.5),
-      p95Ns: this.percentileNs(0.95),
-      p99Ns: this.percentileNs(0.99),
+      p50: this.percentile(0.5),
+      p95: this.percentile(0.95),
+      p99: this.percentile(0.99),
       maxNs: this.observedMaxNs,
       overflow: this.counts[HISTOGRAM_BUCKET_COUNT - 1] ?? 0,
     };
@@ -510,19 +518,22 @@ export class Histogram {
     };
   }
 
-  private percentileNs(quantile: number): number {
+  private percentile(quantile: number): Percentile {
     if (this.totalCount === 0) {
-      return 0;
+      return { ns: 0, lowerBound: false };
     }
     const rank = Math.max(1, Math.ceil(quantile * this.totalCount));
     let cumulative = 0;
     for (const [index, value] of this.counts.entries()) {
       cumulative += value;
       if (cumulative >= rank) {
-        return HISTOGRAM_EDGES[index] ?? HISTOGRAM_EDGES.at(-1) ?? LAST_EDGE_NS;
+        const edge = HISTOGRAM_EDGES.at(index);
+        return edge === undefined
+          ? { ns: LAST_EDGE_NS, lowerBound: true }
+          : { ns: edge, lowerBound: false };
       }
     }
-    return LAST_EDGE_NS;
+    return { ns: LAST_EDGE_NS, lowerBound: true };
   }
 }
 
