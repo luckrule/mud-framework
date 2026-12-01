@@ -43,7 +43,7 @@ Portal 是连接层进程，Server 是业务进程；IPC 消息类型见 [`proto
 
 ### 关闭
 
-1. Portal 发送 `{type: 'shutdown', timeoutMs}`，声明 Server 排空请求与关闭后端的整体预算。
+1. Portal 发送 `{type: 'shutdown', timeoutMs}`，声明 Server 排空请求与关闭后端的整体预算；`timeoutMs` 必须是不超过 2147483647（`setTimeout` 的最大延迟）的正数，否则 Server 记录 `INVALID_IPC_MESSAGE` 并忽略这条 `shutdown`。
 2. Server 的有界关闭流程结束后发送 `{type: 'closed', reason: 'shutdown'}`，关闭 IPC 并退出；未激活的 Server 无需打开存储即可关闭，激活后、`ready` 前的 Server 不等待启动完成。
 3. Portal 有界等待确认与进程退出，必要时 kill 后再次有界等待；仍无法确认退出则关闭失败，并保留写者屏障。
 

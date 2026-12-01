@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
+import { MAX_TIMER_DELAY_MS } from '../shared/validation.ts';
 import { expectRejected } from './protocol.support.ts';
 import { parseIpcMessage } from './protocol.ts';
 
@@ -125,6 +126,19 @@ describe('parseIpcMessage', () => {
 
   test('rejects a shutdown budget that is not a number', () => {
     expectRejected({ type: 'shutdown', timeoutMs: '5000' }, 'timeoutMs');
+  });
+
+  test('bounds a shutdown budget by the largest timer delay', () => {
+    expect(
+      parseIpcMessage({ type: 'shutdown', timeoutMs: MAX_TIMER_DELAY_MS }),
+    ).toEqual({
+      ok: true,
+      message: { type: 'shutdown', timeoutMs: MAX_TIMER_DELAY_MS },
+    });
+    expectRejected(
+      { type: 'shutdown', timeoutMs: MAX_TIMER_DELAY_MS + 1 },
+      'timeoutMs',
+    );
   });
 
   test('rejects a negative replayCount', () => {

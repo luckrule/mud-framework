@@ -18,9 +18,12 @@ export interface IpcChannel {
    */
   send(message: IpcMessage): void;
   /**
-   * Registers the inbound handler, replacing any previous one. Messages that
-   * arrived before registration are delivered, in order, at registration time
-   * rather than discarded.
+   * Registers the inbound handler, replacing any previous one. Messages are
+   * delivered one at a time, in arrival order and at most once each: one that
+   * arrives before registration, or while another is being handled, waits its
+   * turn. A handler that throws has consumed that message; the rest stay queued
+   * ahead of later arrivals and resume with the next arrival or registration.
+   * Nothing is delivered once the channel is closed.
    */
   onMessage(handler: (message: unknown) => void): void;
   /**
@@ -44,13 +47,66 @@ export class IpcChannelClosedError extends Error {
   }
 }
 
+/**
+ * The inbound side every `IpcChannel` delegates to, so that implementations
+ * cannot drift apart on the delivery order `onMessage` promises.
+ */
+export interface Inbox {
+  /** Queues `message` behind those still waiting, then delivers in order. */
+  push(message: unknown): void;
+  /** Replaces the handler, then delivers what is waiting. */
+  setHandler(handler: (message: unknown) => void): void;
+  /** Drops what is waiting and ignores later pushes. */
+  close(): void;
+}
+
+export function createInbox(): Inbox {
+  const waiting: unknown[] = [];
+  let handler: ((message: unknown) => void) | undefined;
+  let closed = false;
+  let delivering = false;
+
+  function deliver(): void {
+    // A push or registration from inside a handler leaves the delivery to the
+    // loop already running, which keeps arrival order and reads the newest
+    // handler for each message.
+    if (delivering || handler === undefined) {
+      return;
+    }
+    delivering = true;
+    try {
+      while (waiting.length > 0) {
+        handler(waiting.shift());
+      }
+    } finally {
+      delivering = false;
+    }
+  }
+
+  return {
+    push(message: unknown): void {
+      if (closed) {
+        return;
+      }
+      waiting.push(message);
+      deliver();
+    },
+    setHandler(next: (message: unknown) => void): void {
+      handler = next;
+      deliver();
+    },
+    close(): void {
+      closed = true;
+      waiting.length = 0;
+    },
+  };
+}
+
 export type InMemoryChannelPair = readonly [IpcChannel, IpcChannel];
 
 interface Endpoint {
-  onMessage: ((message: unknown) => void) | undefined;
+  readonly inbox: Inbox;
   onClose: ((reason: string) => void) | undefined;
-  /** Messages that arrived before a handler was registered. */
-  pending: unknown[];
   /** Set once the pair closed; the reason reported to this endpoint. */
   closedReason: string | undefined;
   /** True when this endpoint itself called `close`. */
@@ -64,12 +120,17 @@ export const DEFAULT_CLOSE_REASON = 'closed by local side';
 /**
  * Two connected channels for unit tests, with no process and no serialization.
  *
- * Delivery is synchronous, so a test never has to poll for a message. That is
- * the one behavioural difference from `Bun.spawn` IPC, which delivers on the
- * event loop; tests should therefore not depend on ordering relative to
- * unrelated async work. A handler that throws propagates the throw to the
- * sender (the real channel cannot: Bun logs and drops it), which keeps a
- * broken handler visible instead of silently passing.
+ * Delivery is synchronous, so a test never has to poll for a message, whereas
+ * `Bun.spawn` IPC delivers on the event loop; tests should therefore not depend
+ * on ordering relative to unrelated async work. A handler that throws
+ * propagates the throw to the call that delivered the message, a `send` or a
+ * replaying `onMessage`, which keeps a broken handler visible instead of
+ * silently passing. A message sent to this end from inside a handler is
+ * delivered once that handler returns, to keep arrival order, so its throw
+ * comes out of the outermost call. On the real endpoints a replaying
+ * `onMessage` still gets the throw, but a delivery on arrival has no sender to
+ * throw to, so Bun treats the throw as uncaught: a Server process exits at once
+ * with code 1, while a Portal keeps running and later exits with code 1.
  *
  * Close is a property of the pair, not of one endpoint: there is no half-open
  * state, because a dead Server process takes the link with it. The closing side
@@ -77,18 +138,6 @@ export const DEFAULT_CLOSE_REASON = 'closed by local side';
  */
 export function createInMemoryChannelPair(): InMemoryChannelPair {
   const states: [Endpoint, Endpoint] = [newEndpoint(), newEndpoint()];
-
-  function deliver(target: Endpoint, message: unknown): void {
-    if (target.closedReason !== undefined) {
-      return;
-    }
-    const handler = target.onMessage;
-    if (handler === undefined) {
-      target.pending.push(message);
-      return;
-    }
-    handler(message);
-  }
 
   function notifyClose(target: Endpoint): void {
     const reason = target.closedReason;
@@ -114,9 +163,9 @@ export function createInMemoryChannelPair(): InMemoryChannelPair {
     const resolved = reason ?? DEFAULT_CLOSE_REASON;
     self.closedReason = resolved;
     self.closedLocally = true;
-    self.pending = [];
+    self.inbox.close();
     peer.closedReason = resolved;
-    peer.pending = [];
+    peer.inbox.close();
     notifyClose(peer);
   }
 
@@ -131,19 +180,10 @@ export function createInMemoryChannelPair(): InMemoryChannelPair {
         if (peer.closedReason !== undefined) {
           throw new IpcChannelClosedError(peer.closedReason);
         }
-        deliver(peer, message);
+        peer.inbox.push(message);
       },
       onMessage(handler: (message: unknown) => void): void {
-        self.onMessage = handler;
-        // Dequeue one at a time and only after delivery: a handler that throws
-        // must leave the rest queued for the next registration rather than
-        // losing them, which is what the interface promises. A handler that
-        // closes during replay stops delivery to a closed endpoint.
-        while (self.pending.length > 0 && self.closedReason === undefined) {
-          const message = self.pending[0];
-          handler(message);
-          self.pending.shift();
-        }
+        self.inbox.setHandler(handler);
       },
       onClose(handler: (reason: string) => void): void {
         self.onClose = handler;
@@ -160,9 +200,8 @@ export function createInMemoryChannelPair(): InMemoryChannelPair {
 
 function newEndpoint(): Endpoint {
   return {
-    onMessage: undefined,
+    inbox: createInbox(),
     onClose: undefined,
-    pending: [],
     closedReason: undefined,
     closedLocally: false,
     notified: false,
