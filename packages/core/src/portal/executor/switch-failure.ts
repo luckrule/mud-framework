@@ -9,9 +9,8 @@ export type SwitchFailureStage = 'preparing' | 'retiring' | 'activating';
 /**
  * What a failed `switchTo` left behind, in terms a caller can act on.
  *
- * The same rejection otherwise reads the same whether the old Server is still
- * serving (retry freely) or has been replaced by a rollback that is still
- * starting (retrying now would stack a second attempt on top of it).
+ * A serving previous Server does not imply a retry can start: retained processes
+ * may still block the gate, or a rollback may already be starting.
  */
 export interface SwitchFailureDetails {
   /** Where the switch stopped; see `SwitchFailureStage`. */
@@ -30,8 +29,10 @@ export interface SwitchFailureDetails {
    */
   readonly closeAborted: boolean;
   /**
-   * Processes whose exit the switch could not confirm. Non-zero means the
-   * writer barrier is up and no restart may begin yet.
+   * All processes tracked by the executor slot whose exits are unconfirmed,
+   * including the serving Server and replacements that never received `activate`.
+   * This is the restart gate's count at settlement, not a retry-readiness signal:
+   * `previousServing` can be true while this count is non-zero.
    */
   readonly pendingExits: number;
   /** Last stderr lines of the failed process, when its spawn captured them. */

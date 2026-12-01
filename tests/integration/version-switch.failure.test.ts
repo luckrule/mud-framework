@@ -359,7 +359,7 @@ describe('version switch failure paths with real processes', () => {
         expect(details.rolledBack).toBe(false);
         expect(details.promoted).toBe(false);
         expect(details.closeAborted).toBe(false);
-        expect(details.pendingExits).toBe(0);
+        expect(details.pendingExits).toBe(1);
 
         const tail = details.stderrTail;
         if (tail === undefined) {
@@ -532,7 +532,7 @@ describe('version switch failure paths with real processes', () => {
         expect(details.previousServing).toBe(true);
         expect(details.rolledBack).toBe(false);
         expect(details.promoted).toBe(false);
-        expect(details.pendingExits).toBe(0);
+        expect(details.pendingExits).toBe(1);
         expect(details.stderrTail).toBeUndefined();
 
         // A switch that never reached the handshake leaves the old process as

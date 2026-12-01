@@ -1,7 +1,9 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 
+import { EXIT_WAIT_TIMEOUT_MS } from '../../shared/budget.ts';
 import { rejectionOf } from '../../testing/common.ts';
 import {
+  flushMicrotasks,
   flushTicks,
   readyMessage,
   request,
@@ -13,7 +15,12 @@ import {
 } from '../../testing/ipc-executor.ts';
 import { isServerSwitchError, ServerSwitchError } from './switch-failure.ts';
 import type { SwitchFailureDetails } from './switch-failure.ts';
-import { labelledServer, switchable } from './version-switch.support.ts';
+import {
+  labelledServer,
+  messagesTo,
+  SWITCH_LOST,
+  switchable,
+} from './version-switch.support.ts';
 
 /** The structured failure of a rejection, failing the test if it carries none. */
 async function failureDetails(
@@ -33,7 +40,11 @@ describe('switchTo failure details', () => {
 
     const details = await failureDetails(
       h.executor.switchTo({
-        spawn: () => labelledServer(h, 'new', { silentOnHello: true }),
+        spawn: () =>
+          h.makeServer({
+            silentOnHello: true,
+            closeChannelOnExit: true,
+          }),
       }),
     );
 
@@ -43,7 +54,7 @@ describe('switchTo failure details', () => {
     expect(details.previousServing).toBe(true);
     expect(details.rolledBack).toBe(false);
     expect(details.promoted).toBe(false);
-    expect(details.pendingExits).toBe(0);
+    expect(details.pendingExits).toBe(1);
 
     // The structured view matches the behaviour the tests already assert.
     expect(old.killCount).toBe(0);
@@ -53,13 +64,121 @@ describe('switchTo failure details', () => {
     await h.executor.close();
   });
 
+  test('counts an unactivated replacement with an unconfirmed exit when recovery becomes blocked', async () => {
+    jest.useFakeTimers();
+    const h = switchable();
+    try {
+      const old = await started(h);
+      const switching = h.executor.switchTo({
+        spawn: () =>
+          labelledServer(h, 'new', {
+            silentOnHello: true,
+            killExits: false,
+          }),
+      });
+      old.crash();
+      const details = await failureDetails(switching);
+      const replacement = serverAt(h, 1);
+
+      expect(messagesTo(replacement)).toEqual(['hello']);
+      expect(replacement.killCount).toBeGreaterThanOrEqual(1);
+      expect(replacement.handle.lastExit()).toBeUndefined();
+      jest.advanceTimersByTime(EXIT_WAIT_TIMEOUT_MS + 1);
+      await flushMicrotasks();
+      expect(h.executor.health()).toEqual({ state: 'blocked', ready: false });
+      expect(h.servers).toHaveLength(2);
+      expect(details).toMatchObject({
+        stage: 'preparing',
+        previousServing: false,
+        rolledBack: true,
+        pendingExits: 1,
+      });
+      expect(h.logs().find((line) => line.msg === SWITCH_LOST)).toMatchObject({
+        pendingExits: 1,
+      });
+
+      replacement.crash();
+      await flushMicrotasks();
+      jest.advanceTimersByTime(1);
+      await flushMicrotasks();
+      expect(h.servers).toHaveLength(3);
+      expect(details.pendingExits).toBe(1);
+    } finally {
+      try {
+        for (const server of h.servers) {
+          server.crash();
+        }
+        await h.executor.close();
+      } finally {
+        jest.useRealTimers();
+      }
+    }
+  });
+
+  test('counts the whole slot after prepared timeout while another live server refuses a retry', async () => {
+    jest.useFakeTimers();
+    const h = switchable({ startTimeoutMs: 40 });
+    try {
+      const old = await started(h);
+      const switching = h.executor.switchTo({
+        spawn: () =>
+          labelledServer(h, 'new', {
+            silentOnHello: true,
+            killExits: false,
+          }),
+      });
+      const failed = failureDetails(switching);
+      await flushMicrotasks();
+      jest.advanceTimersByTime(41);
+      const details = await failed;
+      const replacement = serverAt(h, 1);
+
+      expect(messagesTo(replacement)).toEqual(['hello']);
+      expect(replacement.killCount).toBeGreaterThanOrEqual(1);
+      expect(replacement.handle.lastExit()).toBeUndefined();
+      expect(messagesTo(old)).toEqual(['hello', 'activate']);
+      expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
+      const retry = await rejectionOf(
+        h.executor.switchTo({ spawn: () => labelledServer(h, 'retry') }),
+      );
+      expect(retry.message).toMatch(/another live server/);
+      expect(isServerSwitchError(retry)).toBe(false);
+      expect(h.servers).toHaveLength(2);
+      expect(details).toMatchObject({
+        stage: 'preparing',
+        previousServing: true,
+        rolledBack: false,
+        pendingExits: 2,
+      });
+
+      replacement.crash();
+      await flushMicrotasks();
+      await h.executor.switchTo({ spawn: () => labelledServer(h, 'retry') });
+      expect(h.executor.health()).toEqual({ state: 'ready', ready: true });
+      expect(h.servers).toHaveLength(3);
+    } finally {
+      try {
+        for (const server of h.servers) {
+          server.crash();
+        }
+        await h.executor.close();
+      } finally {
+        jest.useRealTimers();
+      }
+    }
+  });
+
   test('reports the failure after the old server retired as rolled back', async () => {
     const h = switchable({ startTimeoutMs: 40 });
     await started(h);
 
     const details = await failureDetails(
       h.executor.switchTo({
-        spawn: () => labelledServer(h, 'new', { readyOnActivate: false }),
+        spawn: () =>
+          h.makeServer({
+            readyOnActivate: false,
+            closeChannelOnExit: true,
+          }),
       }),
     );
 
@@ -67,6 +186,7 @@ describe('switchTo failure details', () => {
     expect(details.previousServing).toBe(false);
     expect(details.rolledBack).toBe(true);
     expect(details.promoted).toBe(false);
+    expect(details.pendingExits).toBe(0);
 
     // The rollback really happened: a third process takes over and serves.
     await waitFor(() => h.servers.length === 3);
@@ -114,6 +234,28 @@ describe('switchTo failure details', () => {
     expect(error).toBeInstanceOf(Error);
     expect(error.message).toMatch(/did not prepare/);
     await h.executor.close();
+  });
+
+  test('documents pendingExits as a settlement snapshot of the whole executor slot', async () => {
+    const source = await Bun.file(
+      new URL('./switch-failure.ts', import.meta.url),
+    ).text();
+    const match =
+      /\/\*\*((?:[^*]|\*(?!\/))*)\*\/\s*readonly pendingExits: number;/.exec(
+        source,
+      );
+    const comment = match?.[1]
+      ?.replaceAll(/\s*\*\s*/g, ' ')
+      .replaceAll(/\s+/g, ' ')
+      .trim();
+
+    expect(comment).toContain(
+      'All processes tracked by the executor slot whose exits are unconfirmed',
+    );
+    expect(comment).toContain(
+      'including the serving Server and replacements that never received `activate`',
+    );
+    expect(comment).toContain('at settlement');
   });
 
   test('guards a structured failure by shape as well as class', () => {
