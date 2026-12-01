@@ -42,7 +42,7 @@ export interface PortalProcessHandle {
   }>;
   readonly pump: Promise<void>;
   killNow(): void;
-  /** True when the child exited within the bound. */
+  /** True when the Portal exited and inherited stdout reached EOF within the bound. */
   waitExited(timeoutMs: number): Promise<boolean>;
 }
 
@@ -115,6 +115,7 @@ export function spawnPortal(dataDirectory: string): PortalProcessHandle {
   }>();
   let url: string | undefined;
   let controlUrl: string | undefined;
+  let stdoutEnded = false;
   const pump = (async (): Promise<void> => {
     const reader = child.stdout.getReader();
     const decoder = new TextDecoder();
@@ -123,6 +124,7 @@ export function spawnPortal(dataDirectory: string): PortalProcessHandle {
       // oxlint-disable-next-line eslint/no-await-in-loop -- reading the next chunk is the operation itself
       const chunk = await reader.read();
       if (chunk.done) {
+        stdoutEnded = true;
         break;
       }
       pending += decoder.decode(chunk.value, { stream: true });
@@ -162,8 +164,19 @@ export function spawnPortal(dataDirectory: string): PortalProcessHandle {
     killNow: () => {
       killChildAndPids(child, logPids);
     },
-    waitExited: async (timeoutMs) =>
-      (await waitForExit(child, timeoutMs)) !== undefined,
+    waitExited: async (timeoutMs) => {
+      try {
+        // An unready Server has no recorded pid but still inherits this pipe.
+        await withDeadline(
+          Promise.all([child.exited, pump]),
+          timeoutMs,
+          'Portal exit and inherited stdout',
+        );
+        return stdoutEnded;
+      } catch {
+        return false;
+      }
+    },
   };
 }
 
