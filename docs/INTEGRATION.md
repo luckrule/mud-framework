@@ -59,7 +59,9 @@
 | `ctx.emitToSessions(ids, event, payload)` | 列表中的各 Session，空列表为 no-op，重复 ID 重复投递 |
 
 - 事件名与 Session ID 非空；三种 API 共用 `maxEventsPerRequest` 额度，广播按一次发射计数；配置须为正的安全整数，溢出调用抛错。
-- 事件只在成功提交后发送，Server 先发结果再发事件；请求失败、超时、取消、回滚或结果 IPC 发送失败时，丢弃本请求的全部事件。
+- 事件随成功结果交付：连接层在应用 Session 变更后、写回响应前入队，因此请求所在连接上响应先于本请求的事件，同一请求先 bind 再发给该 Session 的事件送达新 holder；成功结算后请求方才断开时，其余目标照常投递。
+- 请求失败、超时、取消、回滚，或框架执行器在结算前遇到请求方断开时，丢弃本请求的全部事件；关闭开始后才成功的请求，以及成功响应编码失败、客户端收到 `INTERNAL_ERROR` 的请求，同样丢弃事件。经 IPC 时 payload 须可序列化，否则 Server 只发结果，本请求的事件全部丢失。
+- 自定义 `RequestExecutor` 经 `ExecutorOutcome.events` 交付事件，畸形（含空数组）时整个结果按 `INTERNAL_ERROR` 处理。只有请求在 Portal 以成功结束（结果为 ok 且成功响应编码成功）、且连接层仍在接收事件时，事件才会投递；遵守取消由执行器负责：连接层不复核取消状态，执行器无视取消仍返回成功时事件照常投递。
 - 投递为 best-effort：目标缺失、连接关闭、编码或写出失败时记录并丢弃，不重试、不改变请求结果；重放可产生重复事件。
 - 同一 Session 的 Session 目标事件串行写出，排队期间 takeover 至多改投一次；同一 Connection 的 Connection 目标事件保持发射序，不同目标路径之间无发射序保证。
 - 每连接单写者串行写出结果与事件，优先处理请求，同时限制事件等待的请求数；结果可越过待写事件，不能抢占已开始写出的帧，abort 也不提前释放该帧的串行位。部分拒绝响应不经单写者，规则见下节。
@@ -83,7 +85,7 @@
 - 版本入口由 `spawn` 选择，`switchTo({spawn})` 不解释版本兼容性；切换失败详情 `ServerSwitchError.details` 区分阶段、旧进程服务状态、回滚、提升、退出待确认与关闭接管状态。`details.stderrTail` 取自 `SpawnedServer.stderrTail()`，未实现该访问器的自定义 spawn 不带尾部。切换主动终止的进程（等待 `prepared` 或 `ready` 超时、`close()` 接管）在 details 中给出终止时已捕获的行，不承诺包含尚未由换行、EOF 或排空终结的部分行（partial）。切换等待比排空宽限多出的 250ms 是工程调度余量，不保证任意调度下尾部无丢失；等待预算耗尽时可冻结当时的快照。
 - `stop()` 停止接收新输入，丢弃待写事件并有界排空请求；屏障前已取出的请求可被关闭结算，未取出的请求在排空后丢弃并逐条记录 `REQUEST_DROPPED_AT_SHUTDOWN`，不执行、不回执。
 - Server 的 `closed` 只表示有界关闭流程结束，不代表后端关闭成功或资源已释放；后端关闭失败或等待超时后仍可能发送它，不能用它代替旧写者的进程退出确认。
-- 事件退订、执行器关闭、传输关闭依次执行，前一步失败不跳过后续步骤；单项失败直接传播，多项失败时按此顺序用 `AggregateError` 报告。启动失败的清理失败只记录日志，调用方得到原始启动错误，之后的 `stop()` 仍报告这些失败；重复 `stop()` 返回同一结果，`stopped` 或 `listening: false` 不证明资源已释放。
+- 执行器关闭、传输关闭依次执行，前一步失败不跳过后一步；单项失败直接传播，两项都失败时按此顺序用 `AggregateError` 报告。启动失败的清理失败只记录日志，调用方得到原始启动错误，之后的 `stop()` 仍报告这些失败；重复 `stop()` 返回同一结果，`stopped` 或 `listening: false` 不证明资源已释放。
 - 外部停止预算覆盖连接层排空、执行器关闭、传输关闭三段；`IpcExecutor.closeBudgetMs` 仅覆盖执行器，预算来源见 [`budget.ts`](../packages/core/src/shared/budget.ts) 与 [`connection-layer-options.ts`](../packages/core/src/portal/connection-layer-options.ts)。
 - Portal 丢失后 Server 尝试有界排空与关闭后端，入口 Promise reject；Portal 内存中的未确认输入随之丢失。
 - 启动中的 `shutdown`、链路断开与父进程丢失不等待启动完成：`shutdown` 以其 `timeoutMs` 为界，后两者与启动失败的清理以固定中止预算 [`ABORT_TIMEOUT_MS`](../packages/core/src/server/server-shutdown.ts) 为界。启动钩子的 signal 是协作式的，预算仍是上限：未返回的 Extension `register` 被放弃，预算内未返回的 `createBackend` 所建后端在返回后关闭，该关闭失败记录 `STORAGE_LATE_CLOSE_FAILED`。入口 Promise 结算不代表后端已关闭。

@@ -169,13 +169,13 @@ describe('RequestRunner', () => {
                 ok: true,
                 result: 'done',
                 sessionChange: { type: 'bind', sessionId: 'session-1' },
-              },
-              {
-                type: 'event',
-                eventId: 'req-1:0',
-                targets: [{ kind: 'connection', connectionId: 'c1' }],
-                event: 'committed',
-                payload: null,
+                events: [
+                  {
+                    targets: [{ kind: 'connection', connectionId: 'c1' }],
+                    event: 'committed',
+                    payload: null,
+                  },
+                ],
               },
             ],
       });

@@ -6,7 +6,6 @@
  * channel with structured serialization. The two must not share types or
  * validators, because a change to one must not silently change the other.
  */
-import type { ServerEventTarget } from '../shared/events.ts';
 import type { ExecutorOutcome } from '../shared/executor.ts';
 import type { RequestIdentity } from '../shared/identity.ts';
 import type { StorageCapabilities } from '../storage/types.ts';
@@ -98,6 +97,11 @@ export interface ReadyMessage {
  * fields: the two sides are the same value, and a second declaration only
  * creates a second place to forget a field. Only the envelope (`type`,
  * `requestId`) is added here.
+ *
+ * A success carries the events its request emitted, so an event cannot reach
+ * the Portal apart from the result that decides whether it may be delivered:
+ * a result the Portal discards takes its events with it. Omitted when the
+ * request emitted none.
  */
 export type ResultMessage = {
   readonly type: 'result';
@@ -120,29 +124,6 @@ export interface ClosedMessage {
   readonly reason: string;
 }
 
-/**
- * Server -> Portal: one event a committed request emitted.
- *
- * A separate message rather than a field on `result` because the two have
- * different delivery rules: a result is owed to a waiting caller, an event is
- * best-effort and may be dropped at either process without affecting the
- * request. `eventId` is `${requestId}:${index}`; a replay that emits in the
- * same order produces the same ids, so clients can dedupe.
- *
- * One emission is one message regardless of its width: `targets`
- * lists every address it goes to, so a broadcast crosses once and the Portal
- * expands it. A single-target emission is a one-element list. Every delivery
- * of the emission shares the one `eventId`; dedupe is judged within one
- * connection's stream only.
- */
-export interface EventMessage {
-  readonly type: 'event';
-  readonly eventId: string;
-  readonly targets: readonly ServerEventTarget[];
-  readonly event: string;
-  readonly payload: unknown;
-}
-
 export type IpcMessage =
   | HelloMessage
   | PreparedMessage
@@ -152,7 +133,6 @@ export type IpcMessage =
   | ShutdownMessage
   | ReadyMessage
   | ResultMessage
-  | EventMessage
   | ClosedMessage;
 
 export type IpcParseResult =
@@ -168,6 +148,5 @@ export const KNOWN_TYPES = [
   'shutdown',
   'ready',
   'result',
-  'event',
   'closed',
 ] as const;

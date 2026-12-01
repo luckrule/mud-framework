@@ -76,7 +76,6 @@ describe('ConnectionLayer shutdown', () => {
     const state: { executor: RequestExecutor } = {
       executor: {
         start: () => Promise.resolve(),
-        onEvent: () => () => undefined,
         execute: async () => {
           order.push('execute.start');
           await gate.promise;
@@ -246,7 +245,6 @@ describe('ConnectionLayer shutdown', () => {
     const lines: string[] = [];
     const executor: RequestExecutor = {
       start: () => Promise.resolve(),
-      onEvent: () => () => undefined,
       execute: () => gate.promise.then(() => ({ ok: true, result: null })),
       cancel: () => Promise.resolve(),
       close: () => {
@@ -299,7 +297,6 @@ describe('ConnectionLayer shutdown', () => {
     const order: string[] = [];
     const executor: RequestExecutor = {
       start: () => Promise.resolve(),
-      onEvent: () => () => undefined,
       execute: () => Promise.resolve({ ok: true, result: null }),
       cancel: () => Promise.resolve(),
       closeBudgetMs: closeBudget(MAX_TIMER_DELAY_MS),
@@ -347,7 +344,6 @@ describe('ConnectionLayer shutdown', () => {
     const serverStopped: string[] = [];
     const executor: RequestExecutor = {
       start: () => Promise.resolve(),
-      onEvent: () => () => undefined,
       execute: () => Promise.resolve({ ok: true, result: null }),
       cancel: () => Promise.resolve(),
       closeBudgetMs: 200,
@@ -401,7 +397,6 @@ describe('ConnectionLayer shutdown', () => {
     let closes = 0;
     const executor: RequestExecutor = {
       start: () => Promise.resolve(),
-      onEvent: () => () => undefined,
       execute: () => Promise.resolve({ ok: true, result: null }),
       cancel: () => Promise.resolve(),
       close: () => {
@@ -450,7 +445,6 @@ describe('ConnectionLayer shutdown', () => {
     const failure = new Error('server refused to die');
     const executor: RequestExecutor = {
       start: () => Promise.resolve(),
-      onEvent: () => () => undefined,
       execute: () => Promise.resolve({ ok: true, result: null }),
       cancel: () => Promise.resolve(),
       closeBudgetMs: 30,
@@ -488,7 +482,6 @@ describe('ConnectionLayer shutdown', () => {
     let closes = 0;
     const executor: RequestExecutor = {
       start: () => Promise.resolve(),
-      onEvent: () => () => undefined,
       execute: () => Promise.resolve({ ok: true, result: null }),
       cancel: () => Promise.resolve(),
       close: () => {
@@ -513,68 +506,6 @@ describe('ConnectionLayer shutdown', () => {
     });
     expect(await rejectionOf(layer.stop())).toBe(failure);
     expect(closes).toBe(1);
-    expect(scripted.stopCalls()).toBe(1);
-  });
-
-  test('a throwing event unsubscribe still closes the executor and stops the transport', async () => {
-    const unsubscribeFailure = new Error('unsubscribe failed');
-    const order: string[] = [];
-    const scripted = scriptedExecutor(order);
-    const transport = scriptedTransport(order);
-    const lines: string[] = [];
-    const layer = new ConnectionLayer({
-      transport: transport.transport,
-      executor: {
-        ...scripted.executor,
-        onEvent: () => () => {
-          throw unsubscribeFailure;
-        },
-      },
-      logger: createJsonLogger({ sink: (line) => lines.push(line) }),
-    });
-    await layer.start();
-
-    expect(await rejectionOf(layer.stop())).toBe(unsubscribeFailure);
-    expect(order).toEqual([
-      'executor.start',
-      'transport.start',
-      'executor.close',
-      'transport.stop',
-    ]);
-    expect(
-      lines
-        .map(parseFrame)
-        .find((entry) => entry.msg === 'event unsubscribe failed'),
-    ).toMatchObject({ level: 'error', reason: 'unsubscribe failed' });
-    expect(await rejectionOf(layer.stop())).toBe(unsubscribeFailure);
-    expect(scripted.closeCalls()).toBe(1);
-    expect(transport.stopCalls()).toBe(1);
-  });
-
-  test('reports an unsubscribe failure together with the executor and transport failures', async () => {
-    const unsubscribeFailure = new Error('unsubscribe failed');
-    const executorFailure = new Error('server refused to die');
-    const transportFailure = new Error('socket refused to close');
-    const scripted = scriptedTransport([]);
-    scripted.failStop(transportFailure);
-    const layer = new ConnectionLayer({
-      transport: scripted.transport,
-      executor: {
-        ...scriptedExecutor([]).executor,
-        onEvent: () => () => {
-          throw unsubscribeFailure;
-        },
-        close: () => Promise.reject(executorFailure),
-      },
-      logger: createJsonLogger({ sink: () => undefined }),
-    });
-    await layer.start();
-
-    const failure = await rejectionOf(layer.stop());
-    expect(failure).toBeInstanceOf(AggregateError);
-    expect(failure).toMatchObject({
-      errors: [unsubscribeFailure, executorFailure, transportFailure],
-    });
     expect(scripted.stopCalls()).toBe(1);
   });
 
@@ -625,7 +556,6 @@ describe('ConnectionLayer shutdown', () => {
     let stops = 0;
     const executor: RequestExecutor = {
       start: () => Promise.resolve(),
-      onEvent: () => () => undefined,
       execute: () => Promise.resolve({ ok: true, result: null }),
       cancel: () => Promise.resolve(),
       close: () => Promise.reject(executorFailure),
@@ -702,7 +632,7 @@ describe('ConnectionLayer shutdown drops requests that never started', () => {
     // One event frame is on the wire and never settles: the writer is inside
     // the frame's write, so the request behind it cannot start.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(connectionEvent('e:0'));
+    h.deliver(connectionEvent('e:0'));
     await held.entered;
     const request = h.transport.receive('c1', '{"id":"r1","method":"work"}');
     await sleep(0);
@@ -779,7 +709,7 @@ describe('ConnectionLayer shutdown drops requests that never started', () => {
     // c2's request waits behind a frame that never settles, so its turn never
     // comes: the drain budget runs out with it still queued.
     const held = h.transport.holdSends('c2');
-    h.controlled.emit(connectionEvent('e:0', 'c2'));
+    h.deliver(connectionEvent('e:0', 'c2'));
     await held.entered;
     const waiting = h.transport.receive('c2', '{"id":"b1","method":"work"}');
     await sleep(0);

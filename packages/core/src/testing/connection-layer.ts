@@ -8,4 +8,9 @@ export {
 export type { ControlledExecutor } from './layer-controlled.ts';
 export { controlledExecutor } from './layer-controlled.ts';
 export type { Harness, SessionHarness } from './layer-harness.ts';
-export { harness, lastFrame, sessionHarness } from './layer-harness.ts';
+export {
+  deliverEvent,
+  harness,
+  lastFrame,
+  sessionHarness,
+} from './layer-harness.ts';

@@ -2,7 +2,10 @@ import { describe, expect, test } from 'bun:test';
 
 import type { ServerEvent } from '../shared/events.ts';
 import { parseFrame, sleep, tick } from '../testing/common.ts';
-import { controlledExecutor } from '../testing/connection-layer.ts';
+import {
+  controlledExecutor,
+  deliverEvent,
+} from '../testing/connection-layer.ts';
 import { sessionHarness } from '../testing/connection-layer.ts';
 import type {
   Transport,
@@ -68,10 +71,10 @@ describe('ConnectionLayer event dispatch under load', () => {
 
     // e:0 is on the wire, e:1..e:3 wait in the connection's event queue.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(event({ eventId: 'e:0' }));
-    h.controlled.emit(event({ eventId: 'e:1' }));
-    h.controlled.emit(event({ eventId: 'e:2' }));
-    h.controlled.emit(event({ eventId: 'e:3' }));
+    h.deliver(event({ eventId: 'e:0' }));
+    h.deliver(event({ eventId: 'e:1' }));
+    h.deliver(event({ eventId: 'e:2' }));
+    h.deliver(event({ eventId: 'e:3' }));
     await held.entered;
     await tick();
     expect(h.layer.health().eventBacklog).toMatchObject({ frames: 4 });
@@ -116,7 +119,7 @@ describe('ConnectionLayer event dispatch under load', () => {
 
     // The closed queue left no state behind: a fresh connection delivers.
     h.transport.connect('c2');
-    h.controlled.emit(
+    h.deliver(
       event({
         eventId: 'e:9',
         targets: [{ kind: 'connection', connectionId: 'c2' }],
@@ -138,8 +141,8 @@ describe('ConnectionLayer event dispatch under load', () => {
 
     // se:0 parks in c1's connection queue behind the hung request and holds
     // the Session's serial slot; se:1 waits in the Session queue behind it.
-    h.controlled.emit(sessionEvent('se:0', 'first'));
-    h.controlled.emit(sessionEvent('se:1', 'second'));
+    h.deliver(sessionEvent('se:0', 'first'));
+    h.deliver(sessionEvent('se:1', 'second'));
     await tick();
     expect(h.layer.health().eventBacklog).toMatchObject({ frames: 2 });
 
@@ -165,7 +168,7 @@ describe('ConnectionLayer event dispatch under load', () => {
     // instead of hanging behind frames nobody will ever write.
     h.transport.connect('c2');
     await h.transport.receive('c2', '{"id":"3","method":"bind"}');
-    h.controlled.emit(sessionEvent('se:2', 'next'));
+    h.deliver(sessionEvent('se:2', 'next'));
     await tick();
     expect(
       eventFrames(h.transport, 'c2').map((frame) => frame.eventId),
@@ -182,7 +185,7 @@ describe('ConnectionLayer event dispatch under load', () => {
     h.transport.connect('c1');
 
     const first = h.transport.holdSends('c1');
-    h.controlled.emit(event({ eventId: 'e:0' }));
+    h.deliver(event({ eventId: 'e:0' }));
     await first.entered;
     await sleep(45);
     // The writer drained after the verdict: an idle gap sits between the two
@@ -190,7 +193,7 @@ describe('ConnectionLayer event dispatch under load', () => {
     expect(sendFailures(h.logs())).toHaveLength(1);
 
     const second = h.transport.holdSends('c1');
-    h.controlled.emit(event({ eventId: 'e:1' }));
+    h.deliver(event({ eventId: 'e:1' }));
     await second.entered;
     await sleep(45);
 
@@ -219,14 +222,14 @@ describe('ConnectionLayer event dispatch under load', () => {
     // armed deadline from e:0's turn must not end e:1's write early: e:1's
     // verdict lands at its own bound, 80ms after ITS write started.
     const first = h.transport.holdSends('c1');
-    h.controlled.emit(event({ eventId: 'e:0' }));
-    h.controlled.emit(event({ eventId: 'e:1' }));
+    h.deliver(event({ eventId: 'e:0' }));
+    h.deliver(event({ eventId: 'e:1' }));
     await first.entered;
     const second = h.transport.holdSends('c1');
     await sleep(50);
     first.release();
     await second.entered;
-    h.controlled.emit(event({ eventId: 'e:2' }));
+    h.deliver(event({ eventId: 'e:2' }));
     await tick();
 
     // 40ms into e:1's own 80ms bound: no verdict yet, so e:2 must not have
@@ -258,7 +261,7 @@ describe('ConnectionLayer event dispatch under load', () => {
     h.transport.connect('c1');
 
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(event({ eventId: 'e:0' }));
+    h.deliver(event({ eventId: 'e:0' }));
     await held.entered;
     await sleep(40);
     expect(sendFailures(h.logs())).toHaveLength(1);
@@ -271,7 +274,7 @@ describe('ConnectionLayer event dispatch under load', () => {
     expect(sendFailures(h.logs())).toHaveLength(1);
 
     // The verdict released the slot, so the queue keeps moving.
-    h.controlled.emit(event({ eventId: 'e:1' }));
+    h.deliver(event({ eventId: 'e:1' }));
     await tick();
     expect(
       eventFrames(h.transport, 'c1').map((frame) => frame.eventId),
@@ -315,11 +318,11 @@ describe('ConnectionLayer event dispatch under load', () => {
     await h.layer.start();
     h.transport.connect('c1');
 
-    h.controlled.emit(event({ eventId: 'e:0' }));
+    h.deliver(event({ eventId: 'e:0' }));
     await tick();
-    h.controlled.emit(event({ eventId: 'e:1' }));
+    h.deliver(event({ eventId: 'e:1' }));
     await tick();
-    h.controlled.emit(event({ eventId: 'e:2' }));
+    h.deliver(event({ eventId: 'e:2' }));
     await tick();
 
     expect(
@@ -329,9 +332,6 @@ describe('ConnectionLayer event dispatch under load', () => {
   });
 
   test('starts no write inside the dispatch call', async () => {
-    // The delivery entry point runs on the executor's event-listener stack;
-    // a write that starts there would hand a frame to the transport before
-    // the emission loop finished.
     const spy = new SendSpyTransport();
     const controlled = controlledExecutor();
     const layer = new ConnectionLayer({
@@ -341,7 +341,7 @@ describe('ConnectionLayer event dispatch under load', () => {
     await layer.start();
     spy.connect('c1');
 
-    controlled.emit(event({ eventId: 'e:0' }));
+    deliverEvent(layer, event({ eventId: 'e:0' }));
     expect(spy.sendCalls).toBe(0);
     await tick();
     expect(spy.sendCalls).toBe(1);

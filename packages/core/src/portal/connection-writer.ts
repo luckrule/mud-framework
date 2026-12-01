@@ -226,7 +226,7 @@ export class ConnectionWriter {
       return;
     }
     this.running = true;
-    // Deferred: no write starts inside the executor's event-listener stack.
+    // Deferred: no work starts until the stack that queued it unwinds.
     // `queueMicrotask` schedules the same turn `Promise.resolve().then` would,
     // without the two promise allocations per idle-to-busy transition.
     // `drain` resets `running` in its own `finally`; an escaping rejection is

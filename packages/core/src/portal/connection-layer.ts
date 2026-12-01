@@ -29,7 +29,7 @@ import {
   onConnect as admitConnection,
   onDisconnect as disconnectConnection,
 } from './connection-admission.ts';
-import { deliverServerEvent } from './connection-events.ts';
+import { deliverRequestEvents } from './connection-events.ts';
 import type { LayerHost } from './connection-host.ts';
 import {
   DEFAULT_STOP_TIMEOUT_MS,
@@ -82,13 +82,6 @@ export class ConnectionLayer implements TransportHandlers {
   private readonly router: SessionRouter;
   /** One host object; each module takes the narrow `Pick` it declares. */
   private readonly host: LayerHost;
-  /** Set while the layer is subscribed to the executor's event stream. */
-  private unsubscribeEvents: (() => void) | undefined;
-  /**
-   * Memoised unsubscribe outcome, so a failed start and a later stop report the
-   * same failure without calling outside code twice.
-   */
-  private eventsReleased: { readonly failure: Error | undefined } | undefined;
   /** False from the first instant of shutdown; no event is accepted after it. */
   private eventsOpen = true;
   private status: ConnectionLayerStatus = 'idle';
@@ -153,6 +146,9 @@ export class ConnectionLayer implements TransportHandlers {
       router: this.router,
       executor: this.executor,
       enqueue: (state, work, queued) => state.writer.submit(work, queued),
+      deliverEvents: (requestId, events, logger) => {
+        deliverRequestEvents(host, requestId, events, logger);
+      },
       queueEvent: (state, write) => state.writer.enqueue(write),
       closeForBacklog: (state, overflow) =>
         closeForBacklog(host, state, overflow),
@@ -171,14 +167,6 @@ export class ConnectionLayer implements TransportHandlers {
     this.executorStart = Promise.resolve().then(() => this.executor.start());
     // Readiness must precede listener startup.
     try {
-      // Subscribed before the transport accepts input, so no request can
-      // commit an event that arrives before the sink exists. Best-effort:
-      // delivery failures are the delivery module's to log.
-      this.unsubscribeEvents = this.executor.onEvent((event) => {
-        // Delivery already contains its own failures; this keeps an unexpected
-        // rejection out of the process's unhandled-rejection path.
-        void deliverServerEvent(this.host, event).catch(() => undefined);
-      });
       await this.executorStart;
       if (this.status !== 'starting') {
         throw new Error('connection layer startup interrupted by shutdown');
@@ -188,7 +176,6 @@ export class ConnectionLayer implements TransportHandlers {
       );
       await this.transportStart;
     } catch (error) {
-      this.releaseEvents();
       if (this.status === 'starting') {
         this.status = 'stopped';
       }
@@ -213,30 +200,6 @@ export class ConnectionLayer implements TransportHandlers {
       throw new Error('connection layer startup interrupted by shutdown');
     }
     this.status = 'started';
-  }
-
-  /**
-   * Detaches the event sink once. The unsubscribe is outside code, and a throw
-   * from it must not cost the executor close and transport stop that follow,
-   * so the failure is logged and returned instead of thrown.
-   */
-  private releaseEvents(): Error | undefined {
-    if (this.eventsReleased === undefined) {
-      const unsubscribe = this.unsubscribeEvents;
-      this.unsubscribeEvents = undefined;
-      let failure: Error | undefined;
-      try {
-        unsubscribe?.();
-      } catch (error) {
-        failure = toError(error);
-        this.logger.error(
-          { reason: messageOf(error) },
-          'event unsubscribe failed',
-        );
-      }
-      this.eventsReleased = { failure };
-    }
-    return this.eventsReleased.failure;
   }
 
   /** One close per executor, whether it comes from a failed start or `stop()`. */
@@ -332,11 +295,9 @@ export class ConnectionLayer implements TransportHandlers {
     // Stop accepting input. Synchronous so a message that
     // arrives while the drain is running is refused rather than queued.
     this.status = 'stopping';
-    // Events are additional, not owed: once the layer stops, an
-    // event that would be delivered mid-shutdown is dropped by the executor
-    // instead of racing the transport close.
+    // Events are additional, not owed: a request that succeeds from here on
+    // drops its events with one line rather than racing the transport close.
     this.eventsOpen = false;
-    const unsubscribeFailure = this.releaseEvents();
     // Queued frames cannot be written any more, and shutdown does not wait for
     // the unreliable event path to drain. A frame already handed to
     // the transport is left to its own send bound.
@@ -444,11 +405,9 @@ export class ConnectionLayer implements TransportHandlers {
     } else if (stopped.status === 'rejected') {
       transportFailure = toError(stopped.error);
     }
-    const failures = [
-      unsubscribeFailure,
-      executorFailure,
-      transportFailure,
-    ].filter((failure) => failure !== undefined);
+    const failures = [executorFailure, transportFailure].filter(
+      (failure) => failure !== undefined,
+    );
     if (failures.length > 1) {
       throw new AggregateError(failures, 'connection layer failed to close');
     }

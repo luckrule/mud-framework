@@ -190,6 +190,9 @@ export class DeliveryLedger {
    * `requestSessionId` is envelope metadata for logging only: it must never
    * reach the settled outcome. Splitting it off with `type` and `requestId` is
    * what keeps the outcome equal to `ExecutorOutcome`.
+   *
+   * A discarded success takes its events with it: they belong to a request
+   * the caller saw end without success.
    */
   acceptResult(message: ResultMessage): void {
     const {
@@ -202,22 +205,23 @@ export class DeliveryLedger {
     if (pending === undefined) {
       const fields: LogFields = {
         requestId: message.requestId,
-        reason: 'request is no longer buffered',
+        reason: 'request-not-buffered',
       };
       if (requestSessionId !== undefined) {
         fields.sessionId = requestSessionId;
       }
-      this.logger.debug(fields, 'late result discarded');
+      this.discardLate(message, fields, 'request is no longer buffered');
       return;
     }
     if (pending.deadlineAt <= Date.now()) {
       this.expire(pending);
-      this.logger.debug(
+      this.discardLate(
+        message,
         {
           ...requestLogFields(pending.request),
-          reason: 'deadline passed before the result arrived',
+          reason: 'deadline-expired',
         },
-        'late result discarded',
+        'deadline passed before the result arrived',
       );
       return;
     }
@@ -232,6 +236,26 @@ export class DeliveryLedger {
     }
     this.logger.debug(fields, 'result received');
     this.settle(pending, outcome);
+  }
+
+  /**
+   * One line per discarded result. A result that carried events is a warn:
+   * those notifications are lost, while a bare late result is routine.
+   */
+  private discardLate(
+    message: ResultMessage,
+    fields: LogFields,
+    detail: string,
+  ): void {
+    const count = message.ok ? (message.events?.length ?? 0) : 0;
+    if (count === 0) {
+      this.logger.debug(fields, 'late result discarded');
+      return;
+    }
+    this.logger.warn(
+      { ...fields, code: 'EVENTS_DROPPED', count },
+      `late result discarded with its events: ${detail}`,
+    );
   }
 
   private onDeadline(pending: PendingRequest): void {

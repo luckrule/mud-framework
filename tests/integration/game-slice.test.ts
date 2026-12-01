@@ -532,7 +532,7 @@ describe('game slice demo cleanup', () => {
 });
 
 describe('game slice move replay', () => {
-  test('keeps event ids for fixed membership but reindexes the current members after a logout', async () => {
+  test('replays the same events in the same order for fixed membership and addresses only the current members after a logout', async () => {
     const database = tempDatabase({ prefix: 'mud-game-slice-replay-' });
     const backend = SqliteBackend.open({ filename: database.path });
     let harness: ReturnType<typeof startServer> | undefined;
@@ -593,7 +593,7 @@ describe('game slice move replay', () => {
         expect(outcome).toMatchObject({ requestId, ok: true });
         return {
           outcome,
-          events: messages.filter((message) => message.type === 'event'),
+          events: outcome?.ok === true ? (outcome.events ?? []) : [],
         };
       }
 
@@ -615,15 +615,11 @@ describe('game slice move replay', () => {
       });
       expect(first.events).toEqual([
         {
-          type: 'event',
-          eventId: 'move-request:0',
           targets: [{ kind: 'session', sessionId: 'player:alpha' }],
           event: 'room.left',
           payload,
         },
         {
-          type: 'event',
-          eventId: 'move-request:1',
           targets: [{ kind: 'session', sessionId: 'player:beta' }],
           event: 'room.left',
           payload,
@@ -655,8 +651,6 @@ describe('game slice move replay', () => {
       });
       expect(fewerMembers.events).toEqual([
         {
-          type: 'event',
-          eventId: 'move-request:0',
           targets: [{ kind: 'session', sessionId: 'player:beta' }],
           event: 'room.left',
           payload,

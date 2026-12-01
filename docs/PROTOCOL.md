@@ -14,13 +14,15 @@
 - 请求必须是对象，`id`、`method` 必须是非空字符串；请求与事件帧的 `payload` 均可省略，`payload`、`result` 与事件内容由业务解释。
 - 响应原样回填客户端 `id`，不带 `kind`；`ok` 必填，JSON 编码可省略值为 `undefined` 的 `result`。
 - 客户端 `id` 对应上下文的 `clientRequestId`，不是框架分配的 `requestId`，不得作为可信身份或唯一性凭据。
-- 事件不带请求的 `id`；`eventId` 为 `${requestId}:${index}`，`index` 从 0 开始。
+- 事件不带请求的 `id`；`eventId` 由连接层分配，为 `${requestId}:${index}`，`index` 为请求内的发射序，从 0 开始。
 - 客户端忽略未知帧与未知事件名，不因事件帧断开连接。
 - `INVALID_ENVELOPE` 响应的 `id` 为 `''`；`FRAMEWORK_SHUTDOWN` 响应在输入可解码时回填 `id`，否则使用 `''`。
 
 ## 进程间握手顺序
 
 Portal 是连接层进程，Server 是业务进程；IPC 消息类型见 [`protocol-messages.ts`](../packages/core/src/ipc/protocol-messages.ts)。
+
+成功 `result` 可带非空数组 `events`，元素为 `{targets, event, payload}`，按发射序携带本请求的事件；空数组或任一元素畸形时整条 `result` 被拒收。IPC 没有单独的事件消息，也不传 `eventId`。
 
 ### 启动与恢复
 
@@ -81,6 +83,14 @@ Portal 是连接层进程，Server 是业务进程；IPC 消息类型见 [`proto
 - `EVENT_BACKLOG_HIGH`：`code`、`bytes`、`frames`、`activeConnections`、`warnBytes`。
 - `REFUSAL_BACKLOG_DISCONNECTED`：`code`、`reason`、`connectionId`、`closeReason`、`refusal`、`refusalsInFlight`、`maxRefusalsInFlight`、`requestId`、`clientRequestId`；`refusal` 为超限那条拒绝的错误码，后两项在可得时出现。
 - `REFUSAL_DROPPED`：`code`、`reason`、`connectionId`、`refusal`、`refusalsInFlight`、`maxRefusalsInFlight`、`requestId`、`clientRequestId`；连接已因积压被请求断开时记录超限的拒绝，不再次断开，`reason` 说明已有断开的原因，其余字段同 `REFUSAL_BACKLOG_DISCONNECTED`。
+
+## 事件丢弃日志
+
+一个 `result` 的事件整批丢弃时只记一条 warn 级 `EVENTS_DROPPED`，`count` 为丢弃的事件数，每个 `result` 至多一条；逐目标的投递丢弃另记 `EVENT_DROPPED`。
+
+- Server：`code`、`count`、`reason`、`requestId`、`connectionId`、`clientRequestId`、`sessionId`、`extension`；`reason` 为 `result-send-failed`（`result` 连同事件发送失败、退回只发 `result`），后三项在可得时出现。
+- `IpcExecutor`：`code`、`count`、`reason`、`requestId`、`sessionId`；`reason` 为 `request-not-buffered`（请求已不在未确认缓冲中，丢弃迟到的 `result`）或 `deadline-expired`（请求仍在缓冲中，但到达时已过 deadline）；`sessionId` 在可得时出现，`deadline-expired` 另带 `connectionId` 与可得的 `clientRequestId`；同类丢弃但不带事件的 `result` 只记 debug。
+- 连接层：`code`、`count`、`reason`、`requestId`、`connectionId`、`clientRequestId`、`sessionId`；在请求日志上记录，`reason` 为 `shutdown`（关闭开始后才成功的请求）或 `response-encode-failed`（成功响应编码失败、改为回复 `INTERNAL_ERROR` 的请求），`sessionId` 在请求入口带 Session 时出现。
 
 ## 关闭日志
 

@@ -47,7 +47,6 @@ export function scriptedExecutor(order: string[]): ScriptedExecutor {
         return Promise.resolve();
       },
       execute: () => Promise.resolve({ ok: true, result: null }),
-      onEvent: () => () => undefined,
       cancel: () => Promise.resolve(),
       close: () => {
         closeCalls += 1;

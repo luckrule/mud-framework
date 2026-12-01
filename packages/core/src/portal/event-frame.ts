@@ -137,11 +137,9 @@ function dropTargetId(target: DropTarget): string {
 /**
  * The targets of one emission as log fields. A single-target
  * emission names that target; a broadcast names the first target plus
- * `targetCount`, because the failure it reports — an encode, or a message no
- * one received — covers every target at once. Portal-side event logs have no
- * request entry identity to collide with, so the target id keeps its own
- * name; `targetKind` is the same discriminator the Server side logs, so both
- * sides can be filtered the same way.
+ * `targetCount`, because an encode failure loses the emission for every
+ * target at once. Portal-side event logs have no request entry identity to
+ * collide with, so the target id keeps its own name.
  */
 export function eventTargetFields(
   targets: readonly ServerEventTarget[],

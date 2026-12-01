@@ -73,7 +73,7 @@ describe('ConnectionLayer broadcast delivery', () => {
     await tick();
     const before = codec.eventEncodes;
 
-    h.controlled.emit(broadcast('b:0', ['s1', 's2']));
+    h.deliver(broadcast('b:0', ['s1', 's2']));
     await tick();
 
     // One payload, one encode, two connections receiving it.
@@ -95,8 +95,8 @@ describe('ConnectionLayer broadcast delivery', () => {
     await h.transport.receive('c1', '{"id":"1","method":"bind1"}');
     await h.transport.receive('c2', '{"id":"2","method":"bind2"}');
 
-    h.controlled.emit(broadcast('b:0', ['s1', 's2'], 'first'));
-    h.controlled.emit(broadcast('b:1', ['s1', 's2'], 'second'));
+    h.deliver(broadcast('b:0', ['s1', 's2'], 'first'));
+    h.deliver(broadcast('b:1', ['s1', 's2'], 'second'));
     await tick();
 
     expect(eventFrames(h, 'c1').map((frame) => frame.payload)).toEqual([
@@ -115,7 +115,7 @@ describe('ConnectionLayer broadcast delivery', () => {
     h.transport.connect('c1');
     await h.transport.receive('c1', '{"id":"1","method":"bind"}');
 
-    h.controlled.emit(broadcast('b:0', ['s1', 's1']));
+    h.deliver(broadcast('b:0', ['s1', 's1']));
     await tick();
 
     expect(eventFrames(h, 'c1').map((frame) => frame.eventId)).toEqual([
@@ -129,7 +129,7 @@ describe('ConnectionLayer broadcast delivery', () => {
     await h.layer.start();
     h.transport.connect('c1');
 
-    h.controlled.emit(broadcast('b:0', ['s9', 's10']));
+    h.deliver(broadcast('b:0', ['s9', 's10']));
     await tick();
 
     const drops = dropLines(h.logs());
@@ -154,7 +154,7 @@ describe('ConnectionLayer broadcast delivery', () => {
     await h.layer.start();
     h.transport.connect('c1');
 
-    h.controlled.emit(broadcast('b:0', ['s9', 's9']));
+    h.deliver(broadcast('b:0', ['s9', 's9']));
     await tick();
 
     const drops = dropLines(h.logs());
@@ -194,7 +194,7 @@ describe('ConnectionLayer broadcast delivery', () => {
     h.transport.connect('c1');
     await h.transport.receive('c1', '{"id":"1","method":"bind"}');
 
-    h.controlled.emit(broadcast('b:0', ['s1', 's2']));
+    h.deliver(broadcast('b:0', ['s1', 's2']));
     await tick();
 
     const failures = h

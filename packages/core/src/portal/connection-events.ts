@@ -1,4 +1,10 @@
-import type { ServerEvent, ServerEventTarget } from '../shared/events.ts';
+import type { Logger } from '../logging/types.ts';
+import type {
+  BufferedServerEvent,
+  ServerEvent,
+  ServerEventTarget,
+} from '../shared/events.ts';
+import { createEventId } from '../shared/events.ts';
 import type { EncodedEvent, EventDeliveryHost } from './event-frame.ts';
 import {
   closedReason,
@@ -31,10 +37,8 @@ import { enqueueSessionEvent } from './session-event-queue.ts';
  * count; per-target failures later stay per-target.
  *
  * The write joins the target connection's event queue rather than calling
- * `send` directly. The Server sends a result and then its events on IPC, but
- * the result's reply is written by an async continuation; without a queue a
- * later IPC message could win the race and put an event in front of the
- * response it belongs to.
+ * `send` directly: a request hands its events over while its own work still
+ * runs, and only the queue puts them behind the response they belong to.
  *
  * Ordering between events is narrower than "the order the Server emitted them".
  * Events addressed to the same Session are serialized by that Session's queue,
@@ -59,6 +63,38 @@ export function deliverServerEvent(
     deliveries.push(deliverEncoded(host, event, target, encoded));
   }
   return Promise.all(deliveries).then(() => undefined);
+}
+
+/**
+ * Delivers the events of one success, numbered `${requestId}:${index}` in
+ * emission order. Called after the Session change and before the response,
+ * so a Session the request bound already resolves to its new holder.
+ */
+export function deliverRequestEvents(
+  host: EventDeliveryHost,
+  requestId: string,
+  events: readonly BufferedServerEvent[],
+  logger: Logger,
+): void {
+  if (!host.acceptingEvents()) {
+    // The shutdown summary counts only frames already queued, so a request
+    // that finishes during the drain reports its own.
+    logger.warn(
+      { code: 'EVENTS_DROPPED', count: events.length, reason: 'shutdown' },
+      'request events dropped at shutdown',
+    );
+    return;
+  }
+  for (const [index, event] of events.entries()) {
+    // Delivery logs its own failures; this keeps an unexpected rejection off
+    // the unhandled-rejection path.
+    void deliverServerEvent(host, {
+      eventId: createEventId(requestId, index),
+      targets: event.targets,
+      event: event.event,
+      payload: event.payload,
+    }).catch(() => undefined);
+  }
 }
 
 function deliverEncoded(

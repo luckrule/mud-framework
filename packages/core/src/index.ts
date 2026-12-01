@@ -76,7 +76,6 @@ export type {
 export { JsonCodec } from './shared/codec.ts';
 export type {
   BufferedServerEvent,
-  ServerEvent,
   ServerEventTarget,
 } from './shared/events.ts';
 export type {
