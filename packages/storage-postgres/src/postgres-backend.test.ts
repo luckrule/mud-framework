@@ -17,11 +17,11 @@ import type { PostgresBackendOptions } from './index.ts';
 
 const postgresUrl = process.env.MUD_TEST_POSTGRES_URL;
 
-async function dropTable(table: string): Promise<void> {
+async function dropTables(tables: readonly string[]): Promise<void> {
   const cleanup = PostgresBackend.open({ url: postgresUrl });
   try {
     await cleanup.transaction((tx) =>
-      tx.execute(`DROP TABLE IF EXISTS ${table}`),
+      tx.execute(`DROP TABLE IF EXISTS ${tables.join(', ')}`),
     );
   } finally {
     await cleanup.close();
@@ -44,7 +44,7 @@ async function withTable<T>(
   } finally {
     try {
       if (created) {
-        await dropTable(table);
+        await dropTables([table]);
       }
     } finally {
       await backend.close();
@@ -149,9 +149,9 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
   () => {
     storageBackendContract(
       'PostgresBackend',
-      (table) => ({
+      (tables) => ({
         backend: PostgresBackend.open({ url: postgresUrl, max: 2 }),
-        cleanup: () => dropTable(table),
+        cleanup: () => dropTables(tables),
       }),
       {
         capabilities: {
