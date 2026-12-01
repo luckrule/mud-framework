@@ -93,12 +93,13 @@ if (gate === ${JSON.stringify(options.failGate ?? '')}) {
       stdout: 'pipe',
       stderr: 'pipe',
     });
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(child.stdout).text(),
+    const [bytes, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).arrayBuffer(),
       new Response(child.stderr).text(),
       child.exited,
     ]);
-    return { output: stdout + stderr, exitCode };
+    const stdout = Buffer.from(bytes);
+    return { output: stdout.toString() + stderr, stdout, stderr, exitCode };
   };
   return {
     root,
