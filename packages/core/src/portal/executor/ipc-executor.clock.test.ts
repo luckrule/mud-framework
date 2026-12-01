@@ -36,6 +36,82 @@ async function withClocks(run: (clock: Clock) => Promise<void>): Promise<void> {
 }
 
 describe('IpcExecutor monotonic deadlines', () => {
+  test('rounds a 999.75ms timer delay up without changing the transmitted budget', async () => {
+    await withClocks(async (clock) => {
+      const h = harness({ timeoutMs: 5000 });
+      const startPromise = h.executor.start();
+      const server = serverAt(h, 0);
+      const outcome = h.executor.execute(request());
+      let settled = false;
+      void outcome.then((value) => {
+        settled = true;
+        return value;
+      });
+
+      clock.monotonic = 1000.25;
+      server.send(readyMessage(1000));
+      await startPromise;
+      expect(requestMessages(server)[0]?.timeoutMs).toBe(999.75);
+
+      clock.monotonic = 1999.25;
+      jest.advanceTimersByTime(999);
+      await flushMicrotasks();
+      expect(settled).toBe(false);
+      expect(
+        h.logs().filter((line) => line.msg === 'request timed out'),
+      ).toHaveLength(0);
+
+      clock.monotonic = 2000;
+      jest.advanceTimersByTime(1);
+      expect(failureOf(await outcome).code).toBe('FRAMEWORK_TIMEOUT');
+      await h.executor.close();
+    });
+  });
+
+  test.each([
+    [1000, 999.75],
+    [0.25, 0.125],
+  ])(
+    'rearms an early timer for a %dms budget and settles only at the monotonic deadline',
+    async (budget, earlyElapsed) => {
+      await withClocks(async (clock) => {
+        const h = harness({ timeoutMs: 1000 });
+        const server = await started(h);
+        const outcome = h.executor.execute(request({ timeoutMs: budget }));
+        let settled = false;
+        void outcome.then((value) => {
+          settled = true;
+          return value;
+        });
+        expect(requestMessages(server)[0]?.timeoutMs).toBe(budget);
+
+        clock.monotonic = 1000 + earlyElapsed;
+        jest.advanceTimersByTime(Math.ceil(budget));
+        await flushMicrotasks();
+        expect(settled).toBe(false);
+        expect(
+          h.logs().filter((line) => line.msg === 'request timed out'),
+        ).toHaveLength(0);
+        expect(
+          messagesOf(server).filter((message) => message.type === 'cancel'),
+        ).toHaveLength(0);
+
+        clock.monotonic = 1000 + budget;
+        jest.advanceTimersByTime(1);
+        expect(failureOf(await outcome).code).toBe('FRAMEWORK_TIMEOUT');
+        expect(
+          h.logs().filter((line) => line.msg === 'request timed out'),
+        ).toHaveLength(1);
+        expect(messagesOf(server)).toContainEqual({
+          type: 'cancel',
+          requestId: 'req-1',
+          code: 'FRAMEWORK_TIMEOUT',
+        });
+        await h.executor.close();
+      });
+    },
+  );
+
   test.each([3_600_000, -3_600_000])(
     'keeps the buffered budget and accepts a timely result across a %dms wall-clock jump',
     async (jump) => {

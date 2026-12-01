@@ -175,7 +175,7 @@ export class DeliveryLedger {
     const remaining = Math.max(0, pending.deadlineAt - performance.now());
     pending.timer = setTimeout(() => {
       this.onDeadline(pending);
-    }, remaining);
+    }, Math.ceil(remaining));
   }
 
   /**
@@ -261,6 +261,10 @@ export class DeliveryLedger {
 
   private onDeadline(pending: PendingRequest): void {
     if (this.buffer.get(pending.request.requestId) !== pending) {
+      return;
+    }
+    if (performance.now() < pending.deadlineAt) {
+      this.armTimer(pending);
       return;
     }
     this.expire(pending);
