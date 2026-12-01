@@ -8,8 +8,10 @@ import { DEFAULT_CLOSE_REASON, IpcChannelClosedError } from './channel.ts';
 import type { IpcMessage } from './protocol.ts';
 
 export interface ProcessChannelOptions {
-  /** Defaults to the JSON logger; only used when IPC is unavailable. */
+  /** Defaults to the JSON logger. */
   logger?: Logger;
+  /** Stops the Server under its existing close budget before disconnecting. */
+  onHandlerError?: (reason: string) => void;
 }
 
 /**
@@ -83,6 +85,19 @@ export function createProcessChannel(
     },
     suppressNotifyOnLocalClose: false,
     defaultCloseReason: DEFAULT_CLOSE_REASON,
+    onHandlerError: (error) => {
+      const reason = messageOf(error);
+      logger.error(
+        { code: 'IPC_HANDLER_FAILED', side: 'server', reason },
+        'ipc message handler failed; server generation stopping',
+      );
+      if (options.onHandlerError !== undefined) {
+        options.onHandlerError(reason);
+        return;
+      }
+      process.exitCode = 1;
+      channel.fail(`message handler failed: ${reason}`);
+    },
   });
 
   process.on('message', (message: unknown) => {

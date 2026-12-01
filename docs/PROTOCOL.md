@@ -92,6 +92,16 @@ Portal 是连接层进程，Server 是业务进程；IPC 消息类型见 [`proto
 - `IpcExecutor`：`code`、`count`、`reason`、`requestId`、`sessionId`；`reason` 为 `request-not-buffered`（请求已不在未确认缓冲中，丢弃迟到的 `result`）或 `deadline-expired`（请求仍在缓冲中，但到达时已过 deadline）；`sessionId` 在可得时出现，`deadline-expired` 另带 `connectionId` 与可得的 `clientRequestId`；同类丢弃但不带事件的 `result` 只记 debug。
 - 连接层：`code`、`count`、`reason`、`requestId`、`connectionId`、`clientRequestId`、`sessionId`；在请求日志上记录，`reason` 为 `shutdown`（关闭开始后才成功的请求）或 `response-encode-failed`（成功响应编码失败、改为回复 `INTERNAL_ERROR` 的请求），`sessionId` 在请求入口带 Session 时出现。
 
+## IPC handler 故障日志
+
+`IPC_HANDLER_FAILED` 是 error 级诊断日志码，不属于客户端错误码集合。两侧在 IPC `onMessage` handler 同步抛错时各记录一条：`code`、`side`、`reason`；`side` 为 `server` 或 `portal`，`reason` 为异常的诊断文本，不记录整条消息或 payload。无自定义 logger 时使用 JSON logger；自定义 logger 的失败不改变故障处理。
+
+同步抛错后停止向该 handler 投递，抛错的消息视为已消费，剩余 inbox 丢弃，不因后续到达或重新注册 handler 而恢复。只有运行期尚未进入关闭的世代，handler 故障才触发失败退出或监督恢复：两侧均通知生命周期所有者；Server 的排空与后端关闭共用既有 `ABORT_TIMEOUT_MS`，关闭 IPC 后 `runServerProcess` reject，由入口以 1 退出，不发送正常 shutdown 的 `closed` 确认；Portal 关闭该代链路，进入既有监督恢复，故障不改变 Portal 的退出码。到达时投递和注册时回放适用同一规则。
+
+Server 已进入关闭后发生 IPC handler 故障时，仍记录 `IPC_HANDLER_FAILED`（`side`、`reason`），但不改变该次关闭的结局、入口退出码与 `closed` 通知语义：正常 shutdown 照常发送 `closed`、resolve 并由入口以 0 退出；已有失败不被这次故障覆盖，也不重复结算或重置关闭预算。
+
+这里的“消费”只约束通道投递，不是请求成功确认。Portal 未确认缓冲中仍在 deadline 与 `maxReplays` 内的输入，在旧进程退出被观测、替代世代 ready 后按 INV-012 重放，每次重放照常递增 `replayCount`；不额外重投旧 inbox，也不豁免或重置重放额度。被丢弃的 `result` 携带的事件一起丢弃，事件仍遵循 best-effort 语义。
+
 ## 关闭日志
 
 用于诊断 Server 关闭流程中未按时返回的后端调用、无法关闭的 IPC 链路，以及流程结束后迟到后端的关闭失败；记录后关闭流程照常结束。
@@ -99,4 +109,4 @@ Portal 是连接层进程，Server 是业务进程；IPC 消息类型见 [`proto
 - `STORAGE_CLOSE_TIMEOUT`：`code`、`timeoutMs`、`pendingRequests`、`requestIds`；后两项只在 Server 已安装请求处理器时出现。
 - `STORAGE_CREATE_TIMEOUT`：`code`、`timeoutMs`。
 - `STORAGE_LATE_CLOSE_FAILED`：`code`、`reason`；记录 `STORAGE_CREATE_TIMEOUT` 之后，`createBackend` 才返回的后端关闭失败时记录。此时关闭流程已经结束，所以不用流程内的 `STORAGE_CLOSE_FAILED`，一次关闭流程只报告一种存储结局。
-- `IPC_CLOSE_FAILED`：`code`、`stage`、`reason`；关闭 IPC 抛错时记录，`stage` 为 `shutdown`（有序关闭）、`abort`（父进程丢失后的中止）或 `startup`（启动失败的清理）。Portal 已关闭的链路不再关闭。
+- `IPC_CLOSE_FAILED`：`code`、`stage`、`reason`；关闭 IPC 抛错时记录，`stage` 为 `shutdown`（有序关闭）、`abort`（父进程丢失或 IPC handler 故障后的中止）或 `startup`（启动失败的清理）。Portal 已关闭的链路不再关闭。

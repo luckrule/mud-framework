@@ -147,8 +147,13 @@ class ServerProcess {
       options.logger ??
         createJsonLogger({ bindings: { component: 'server-process' } }),
     );
-    this.channel =
-      options.channel ?? createProcessChannel({ logger: this.logger });
+    const channel =
+      options.channel ??
+      createProcessChannel({
+        logger: this.logger,
+        onHandlerError: (reason) => this.onHandlerError(reason),
+      });
+    this.channel = options.wrapChannel?.(channel) ?? channel;
     this.shutdown = new ServerShutdown({
       logger: this.logger,
       readAbortBudgetMs: () => options.abortTimeoutMs ?? ABORT_TIMEOUT_MS,
@@ -525,6 +530,21 @@ class ServerProcess {
       return;
     }
     this.activation.reject(new ServerChannelClosedError(reason));
+  }
+
+  private onHandlerError(reason: string): void {
+    if (this.phase === 'shutting-down') {
+      return;
+    }
+    this.enterShuttingDown();
+    const failure = `message handler failed: ${reason}`;
+    const target = this.closeTarget;
+    if (target !== undefined) {
+      this.abort(target, failure, 'channel-closed');
+      return;
+    }
+    this.closeChannel(failure, 'abort');
+    this.activation.reject(new ServerChannelClosedError(failure));
   }
 
   private enterShuttingDown(): void {

@@ -50,6 +50,8 @@ export interface ServerProcessOptions {
  * `runServerProcessWithTestOptions`, which is internal to this package.
  */
 export interface ServerProcessTestOptions extends ServerProcessOptions {
+  /** Decorates the real IPC boundary for process-level fault injection. */
+  wrapChannel?: (channel: IpcChannel) => IpcChannel;
   /**
    * Overrides `ABORT_TIMEOUT_MS`, the one deadline an abort or a failed
    * start's cleanup shares across its steps. Exists for tests, which would

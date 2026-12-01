@@ -1,3 +1,7 @@
+import { createJsonLogger } from '../logging/json-logger.ts';
+import { safeLogger } from '../logging/safe-logger.ts';
+import type { Logger } from '../logging/types.ts';
+import { messageOf } from '../shared/validation.ts';
 import type { IpcMessage } from './protocol.ts';
 
 /**
@@ -21,8 +25,8 @@ export interface IpcChannel {
    * Registers the inbound handler, replacing any previous one. Messages are
    * delivered one at a time, in arrival order and at most once each: one that
    * arrives before registration, or while another is being handled, waits its
-   * turn. A handler that throws has consumed that message; the rest stay queued
-   * ahead of later arrivals and resume with the next arrival or registration.
+   * turn. A handler that throws has consumed that message and invalidates the
+   * channel generation; the remaining queue is discarded and never resumed.
    * Nothing is delivered once the channel is closed.
    */
   onMessage(handler: (message: unknown) => void): void;
@@ -118,25 +122,24 @@ interface Endpoint {
 export const DEFAULT_CLOSE_REASON = 'closed by local side';
 
 /**
- * Two connected channels for unit tests, with no process and no serialization.
+ * Portal then Server channels for unit tests, with no process or serialization.
  *
  * Delivery is synchronous, so a test never has to poll for a message, whereas
  * `Bun.spawn` IPC delivers on the event loop; tests should therefore not depend
- * on ordering relative to unrelated async work. A handler that throws
- * propagates the throw to the call that delivered the message, a `send` or a
- * replaying `onMessage`, which keeps a broken handler visible instead of
- * silently passing. A message sent to this end from inside a handler is
- * delivered once that handler returns, to keep arrival order, so its throw
- * comes out of the outermost call. On the real endpoints a replaying
- * `onMessage` still gets the throw, but a delivery on arrival has no sender to
- * throw to, so Bun treats the throw as uncaught: a Server process exits at once
- * with code 1, while a Portal keeps running and later exits with code 1.
+ * on ordering relative to unrelated async work. A handler that throws consumes
+ * its message and closes the generation; queued messages are discarded, and
+ * later arrivals are ignored rather than resumed. A message sent to this end
+ * from inside a handler is delivered once that handler returns, to keep arrival
+ * order; if it throws, the same close-and-discard rule applies.
  *
  * Close is a property of the pair, not of one endpoint: there is no half-open
  * state, because a dead Server process takes the link with it. The closing side
  * is not notified; the peer is, exactly once.
  */
-export function createInMemoryChannelPair(): InMemoryChannelPair {
+export function createInMemoryChannelPair(
+  options: { logger?: Logger } = {},
+): InMemoryChannelPair {
+  const logger = safeLogger(options.logger ?? createJsonLogger());
   const states: [Endpoint, Endpoint] = [newEndpoint(), newEndpoint()];
 
   function notifyClose(target: Endpoint): void {
@@ -154,7 +157,11 @@ export function createInMemoryChannelPair(): InMemoryChannelPair {
     handler(reason);
   }
 
-  function closeFrom(index: 0 | 1, reason: string | undefined): void {
+  function closeFrom(
+    index: 0 | 1,
+    reason: string | undefined,
+    failed = false,
+  ): void {
     const self = states[index];
     const peer = states[1 - index];
     if (self.closedReason !== undefined) {
@@ -162,11 +169,14 @@ export function createInMemoryChannelPair(): InMemoryChannelPair {
     }
     const resolved = reason ?? DEFAULT_CLOSE_REASON;
     self.closedReason = resolved;
-    self.closedLocally = true;
+    self.closedLocally = !failed;
     self.inbox.close();
     peer.closedReason = resolved;
     peer.inbox.close();
     notifyClose(peer);
+    if (failed) {
+      notifyClose(self);
+    }
   }
 
   function createChannel(index: 0 | 1): IpcChannel {
@@ -183,7 +193,21 @@ export function createInMemoryChannelPair(): InMemoryChannelPair {
         peer.inbox.push(message);
       },
       onMessage(handler: (message: unknown) => void): void {
-        self.inbox.setHandler(handler);
+        self.inbox.setHandler((message) => {
+          try {
+            handler(message);
+          } catch (error) {
+            logger.error(
+              {
+                code: 'IPC_HANDLER_FAILED',
+                side: index === 0 ? 'portal' : 'server',
+                reason: messageOf(error),
+              },
+              'ipc message handler failed; server generation stopping',
+            );
+            closeFrom(index, 'message handler failed', true);
+          }
+        });
       },
       onClose(handler: (reason: string) => void): void {
         self.onClose = handler;
