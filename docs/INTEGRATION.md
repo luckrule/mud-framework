@@ -9,7 +9,8 @@
 - 目录、schema、迁移与种子在 Server 的 `createBackend` 中完成，不在 Portal 或 prepared 阶段执行；初始化失败时应用关闭已打开的后端。
 - `runServerProcess` 正常关闭时 resolve，启动失败或 IPC 链路断开时 reject；Server 入口将异常退出映射为非零退出码。
 - 子进程 stdout、stderr 默认继承 Portal 对应流，框架默认日志写 stdout；要求纯结构化输出的装配须分离应用裸输出与日志流。
-- `stderrTailLines` 可捕获并转发子进程 stderr 尾部，通过 `ServerExitInfo.stderrTail` 与切换失败详情提供诊断；它不参与退出确认，捕获模式另有有界排空等待。
+- `stderrTailLines` 捕获并转发子进程 stderr 尾部，尾部只经 `SpawnedServer.stderrTail()` 与切换失败详情提供诊断，不参与退出确认；`exited` 与 `lastExit()` 只报告退出状态。每行只保留前 2000 个码点。转发尽力而为：Portal stderr 写失败只停止转发，不改变 Portal 的退出码与退出观测。
+- 捕获模式下 Server 退出后有界等待 stderr 排空，宽限到期即停止读取并发起关闭管道读端，之后 `exited` 才 resolve。`stderrTail()` 每次返回冻结快照，`exited` resolve 后返回最终尾部且不再变化。读端可能晚于 `exited` 才关闭：宽限到期后、读端关闭前，后代进程写入 stderr 不报错，但内容既不转发也不记录；读端关闭后，继承该管道的后代进程再写 stderr 会得到 EPIPE，未忽略 SIGPIPE 的进程会被该信号终止。
 
 ## 存储
 
@@ -77,7 +78,7 @@
 
 - Portal 的 `IpcExecutor.timeoutMs` 是从 executor 接纳请求开始的结算上限，接纳前的连接输入队列排队与 Session 屏障等待不计入，接纳后的缓冲与恢复等待计入；发往 Server 的剩余预算与后端事务时限只能收紧它，Server 的请求时限不应小于 Portal 的配置。
 - `maxRestartBackoffMs` 须为不小于 `restartBackoffMs` 的安全整数，范围为 `[1, 2^31−1]` 毫秒；显式 `stableResetMs` 与请求时限、退避上限的关系由调用方保证。
-- 版本入口由 `spawn` 选择，`switchTo({spawn})` 不解释版本兼容性；切换失败详情 `ServerSwitchError.details` 区分阶段、旧进程服务状态、回滚、提升、退出待确认与关闭接管状态。
+- 版本入口由 `spawn` 选择，`switchTo({spawn})` 不解释版本兼容性；切换失败详情 `ServerSwitchError.details` 区分阶段、旧进程服务状态、回滚、提升、退出待确认与关闭接管状态。`details.stderrTail` 取自 `SpawnedServer.stderrTail()`，未实现该访问器的自定义 spawn 不带尾部。切换主动终止的进程（等待 `prepared` 或 `ready` 超时、`close()` 接管）在 details 中给出终止时已捕获的行，不承诺包含尚未由换行、EOF 或排空终结的部分行（partial）。切换等待比排空宽限多出的 250ms 是工程调度余量，不保证任意调度下尾部无丢失；等待预算耗尽时可冻结当时的快照。
 - `stop()` 停止接收新输入，丢弃待写事件并有界排空请求；屏障前已取出的请求可被关闭结算，未取出的请求在排空后丢弃并逐条记录 `REQUEST_DROPPED_AT_SHUTDOWN`，不执行、不回执。
 - Server 的 `closed` 只表示有界关闭流程结束，不代表后端关闭成功或资源已释放；后端关闭失败或等待超时后仍可能发送它，不能用它代替旧写者的进程退出确认。
 - 事件退订、执行器关闭、传输关闭依次执行，前一步失败不跳过后续步骤；单项失败直接传播，多项失败时按此顺序用 `AggregateError` 报告。启动失败的清理失败只记录日志，调用方得到原始启动错误，之后的 `stop()` 仍报告这些失败；重复 `stop()` 返回同一结果，`stopped` 或 `listening: false` 不证明资源已释放。

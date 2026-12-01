@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 
 import type { IpcChannel } from '../../ipc/channel.ts';
 import type { IpcMessage } from '../../ipc/protocol.ts';
-import type { ServerExitInfo } from '../../ipc/spawn-port.ts';
+import type { ServerExitStatus } from '../../ipc/spawn-port.ts';
 import { createJsonLogger } from '../../logging/json-logger.ts';
 import { flushMicrotasks } from '../../testing/ipc-executor.ts';
 import type { ShutdownHost } from './executor-shutdown.ts';
@@ -11,7 +11,11 @@ import { ServerSlot } from './server-slot.ts';
 import type { ServerState } from './server-slot.ts';
 import type { SwitchOperation } from './version-switch.ts';
 
-const OBSERVED_EXIT: ServerExitInfo = { code: 0, signal: null, observed: true };
+const OBSERVED_EXIT: ServerExitStatus = {
+  code: 0,
+  signal: null,
+  observed: true,
+};
 
 /** A channel that records the message types the Portal sent to one process. */
 function recordingChannel(sent: IpcMessage[]): IpcChannel {
@@ -65,7 +69,7 @@ describe('executor shutdown', () => {
     const slot = new ServerSlot<SwitchOperation>();
     slot.beginStart();
 
-    const currentExit = Promise.withResolvers<ServerExitInfo>();
+    const currentExit = Promise.withResolvers<ServerExitStatus>();
     let current: ServerState;
     const currentSent: IpcMessage[] = [];
     const currentChannel: IpcChannel = {
@@ -92,7 +96,7 @@ describe('executor shutdown', () => {
     });
     slot.trackSpawning(current);
 
-    const abandonedExit = Promise.withResolvers<ServerExitInfo>();
+    const abandonedExit = Promise.withResolvers<ServerExitStatus>();
     const abandoned = serverState({
       exitPromise: abandonedExit.promise,
       pid: 2002,

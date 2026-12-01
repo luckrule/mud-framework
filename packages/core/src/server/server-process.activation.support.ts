@@ -1,7 +1,7 @@
 import type { IpcChannel } from '../ipc/channel.ts';
 import { createInMemoryChannelPair } from '../ipc/channel.ts';
 import { parseIpcMessage } from '../ipc/protocol.ts';
-import type { ServerExitInfo, SpawnedServer } from '../ipc/spawn-port.ts';
+import type { ServerExitStatus, SpawnedServer } from '../ipc/spawn-port.ts';
 import { createJsonLogger } from '../logging/json-logger.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import { parseLine, received } from '../testing/server-process.ts';
@@ -76,9 +76,9 @@ export function types(h: ReturnType<typeof activationHarness>): string[] {
  * is what makes "deliver the instant `ready` arrives" reproducible here.
  */
 export function linkedServer(channel: IpcChannel): SpawnedServer {
-  const exit = Promise.withResolvers<ServerExitInfo>();
-  let info: ServerExitInfo | undefined;
-  const record = (value: ServerExitInfo): void => {
+  const exit = Promise.withResolvers<ServerExitStatus>();
+  let info: ServerExitStatus | undefined;
+  const record = (value: ServerExitStatus): void => {
     if (info !== undefined) {
       return;
     }

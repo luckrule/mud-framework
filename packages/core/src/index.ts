@@ -126,7 +126,7 @@ export {
   ServerSwitchError,
   isServerSwitchError,
 } from './portal/executor/switch-failure.ts';
-export type { ServerExitInfo, SpawnedServer } from './ipc/spawn-port.ts';
+export type { ServerExitStatus, SpawnedServer } from './ipc/spawn-port.ts';
 export type { ServerProcessOptions } from './server/server-process.ts';
 export {
   runServerProcess,

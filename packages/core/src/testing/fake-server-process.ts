@@ -2,7 +2,7 @@ import type { IpcChannel } from '../ipc/channel.ts';
 import { createInMemoryChannelPair } from '../ipc/channel.ts';
 import type { IpcMessage } from '../ipc/protocol.ts';
 import { parseIpcMessage } from '../ipc/protocol.ts';
-import type { ServerExitInfo, SpawnedServer } from '../ipc/spawn-port.ts';
+import type { ServerExitStatus, SpawnedServer } from '../ipc/spawn-port.ts';
 import { preparedMessage, readyMessage } from './ipc-messages.ts';
 
 export interface FakeServerOptions {
@@ -37,10 +37,18 @@ export interface FakeServerOptions {
   /** Reported in `prepared`/`ready`; defaults to 4242. */
   pid?: number;
   /**
-   * stderr tail this process's exit reports, modelling a spawn that captured
-   * its child's stderr. Absent by default, like the real `inherit` mode.
+   * stderr lines `stderrTail()` reports, modelling a spawn that captured its
+   * child's stderr: it follows this array until `exited` resolves, then keeps
+   * the tail it had. Absent by default, like the real `inherit` mode.
    */
   stderrTail?: readonly string[];
+  /**
+   * Resolve `exited` this long after the exit is recorded, as a spawn that
+   * captures stderr does while its pipe drains: `lastExit()` and the channel
+   * close still happen at the exit. Absent by default: `exited` resolves at
+   * the exit.
+   */
+  stderrDrainMs?: number;
   /** Shared event log for cross-process ordering assertions. */
   timeline?: string[];
   /** Prefix for this process's timeline entries. */
@@ -61,7 +69,7 @@ export class FakeServerProcess {
   readonly received: unknown[] = [];
   readonly handle: SpawnedServer;
   private readonly channel: IpcChannel;
-  private readonly exit = Promise.withResolvers<ServerExitInfo>();
+  private readonly exit = Promise.withResolvers<ServerExitStatus>();
   private readonly autoCloseOnShutdown: boolean;
   private readonly exitOnShutdown: boolean;
   private readonly autoPrepare: boolean;
@@ -72,13 +80,15 @@ export class FakeServerProcess {
   private readonly readyOnActivate: boolean;
   private readonly pid: number;
   private readonly stderrTail: readonly string[] | undefined;
+  private readonly stderrDrainMs: number | undefined;
   private readonly timeline: string[] | undefined;
   private readonly label: string;
   private readonly holdRequests: boolean;
   /** Request ids delivered while `holdRequests` is on, in arrival order. */
   private readonly held: string[] = [];
   private exitRecorded = false;
-  private exitInfo: ServerExitInfo | undefined;
+  private exitStatus: ServerExitStatus | undefined;
+  private finalTail: readonly string[] | undefined;
   private requestCount = 0;
   private closeOnRequestAt: number | undefined;
   private kills = 0;
@@ -95,16 +105,23 @@ export class FakeServerProcess {
     this.readyOnActivate = options.readyOnActivate ?? false;
     this.pid = options.pid ?? 4242;
     this.stderrTail = options.stderrTail;
+    this.stderrDrainMs = options.stderrDrainMs;
     this.timeline = options.timeline;
     this.label = options.label ?? `server-${String(this.pid)}`;
     this.holdRequests = options.holdRequests ?? false;
     this.channel = server;
+    const stderrTail = options.stderrTail;
     this.handle = {
       channel: portal,
       exited: this.exit.promise,
       // The real spawn records the exit before it notifies the channel close, so
       // this is populated by the time `onClose` runs.
-      lastExit: () => this.exitInfo,
+      lastExit: () => this.exitStatus,
+      ...(stderrTail === undefined
+        ? {}
+        : {
+            stderrTail: () => this.finalTail ?? Object.freeze([...stderrTail]),
+          }),
       kill: () => {
         this.kills += 1;
         // A real SIGKILL ends the process. Without this the executor would pay
@@ -212,14 +229,14 @@ export class FakeServerProcess {
   /** Records a real exit after a delay, modelling a slow SIGKILL. */
   exitAfter(
     delayMs: number,
-    info: ServerExitInfo = {
+    status: ServerExitStatus = {
       code: null,
       signal: 'SIGKILL',
       observed: true,
     },
   ): void {
     setTimeout(() => {
-      this.recordExit(info);
+      this.recordExit(status);
     }, delayMs);
   }
 
@@ -227,15 +244,12 @@ export class FakeServerProcess {
     return this.kills;
   }
 
-  private recordExit(info: ServerExitInfo): void {
+  private recordExit(status: ServerExitStatus): void {
     if (this.exitRecorded) {
       return;
     }
     this.exitRecorded = true;
-    this.exitInfo =
-      this.stderrTail === undefined
-        ? info
-        : { ...info, stderrTail: this.stderrTail };
+    this.exitStatus = status;
     this.mark('exit');
     if (this.closeChannelOnExit) {
       // Mirrors `spawnBunServer`: `markClosed` runs before `exit.resolve`, so
@@ -243,6 +257,21 @@ export class FakeServerProcess {
       // continuation has not run yet.
       this.channel.close('server process exited');
     }
-    this.exit.resolve(this.exitInfo);
+    const drainMs = this.stderrDrainMs;
+    if (drainMs === undefined) {
+      this.settleExit(status);
+      return;
+    }
+    setTimeout(() => {
+      this.settleExit(status);
+    }, drainMs);
+  }
+
+  /** `exited` resolves here, and a spawn's tail is final from then on. */
+  private settleExit(status: ServerExitStatus): void {
+    if (this.stderrTail !== undefined) {
+      this.finalTail = Object.freeze([...this.stderrTail]);
+    }
+    this.exit.resolve(status);
   }
 }

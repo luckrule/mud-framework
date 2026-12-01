@@ -1,6 +1,9 @@
 import type { SpawnedServer } from '../../ipc/spawn-port.ts';
 import type { Logger } from '../../logging/types.ts';
-import { SHUTDOWN_ACK_SLACK_MS } from '../../shared/budget.ts';
+import {
+  SHUTDOWN_ACK_SLACK_MS,
+  SWITCH_STDERR_GRACE_MS,
+} from '../../shared/budget.ts';
 import { settleWithin } from '../../shared/timeout.ts';
 import {
   clampTimerDelay,
@@ -23,13 +26,6 @@ export interface SwitchBarrier {
   resolve: () => void;
   seen: boolean;
 }
-
-/**
- * How long a failed switch waits for a replacement that already died to report
- * its exit. Bounded because the exit confirms storage was released but the stderr
- * tail is only a diagnostic: an unobservable exit must not delay the rejection.
- */
-const SWITCH_STDERR_GRACE_MS = 250;
 
 /**
  * One `switchTo` in flight. It owns the staged process and the previous one,
@@ -330,7 +326,7 @@ export class VersionSwitch {
 
   /**
    * Gives a replacement that died on its own a bounded moment to report its
-   * exit, so the rejection can carry its stderr tail.
+   * exit: a spawn's `stderrTail()` is final only once `exited` has resolved.
    *
    * The channel can close before the exit is recorded, and the loss is what
    * wakes the switch: without this the tail is read one turn too early and is
@@ -745,16 +741,10 @@ export class VersionSwitch {
   ): ServerSwitchError {
     const previousServing = !(op.previousGone || op.previousLost);
     const failed = abandoned ?? op.staged;
-    // Live first: a process the switch just killed (the `ready` timeout) has no
-    // exit record yet, so its captured stderr is only reachable through the
-    // spawn. The recorded tail covers a process that died on its own.
-    const tail = failed?.stderrTail?.() ?? failed?.lastExit()?.stderrTail;
-    // The spawn shares one live array between every record it reports, and the
-    // stderr pipe can still append to it. A rejection outlives the switch, so it
-    // carries a snapshot rather than a view that keeps changing under the
-    // caller.
-    const snapshot = tail === undefined ? undefined : [...tail];
-    return new ServerSwitchError(withStderrTail(cause.message, snapshot), {
+    // A custom spawn's accessor may hand out an array it keeps changing.
+    const live = failed?.stderrTail?.();
+    const tail = live === undefined ? undefined : Object.freeze([...live]);
+    return new ServerSwitchError(withStderrTail(cause.message, tail), {
       stage: op.phase,
       // A close-aborted switch leaves the previous Server as the current one,
       // but the executor is shutting down: reporting it as serving would tell a
@@ -766,7 +756,7 @@ export class VersionSwitch {
       // Only a process whose exit is still unconfirmed blocks a restart; one
       // that was recorded earlier and has since exited does not.
       pendingExits: op.exitsPending.filter((server) => !server.exited).length,
-      ...(snapshot === undefined ? {} : { stderrTail: snapshot }),
+      ...(tail === undefined ? {} : { stderrTail: tail }),
     });
   }
 
