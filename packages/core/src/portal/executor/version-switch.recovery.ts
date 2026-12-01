@@ -107,15 +107,14 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
     }
     const reason = op.failure === undefined ? 'unknown' : messageOf(op.failure);
     if (op.previousGone || op.previousLost) {
-      // The same count `switchFailure` reports: only an unconfirmed exit blocks
-      // the rollback restart, so an exited process is neither counted nor
-      // re-tracked.
+      // Keep the switch-owned cleanup list; reporting also includes unactivated
+      // processes retained by the slot's restart gate.
       const pendingExits = op.exitsPending.filter((server) => !server.exited);
       this.deps.logger.warn(
         {
           reason,
           phase: op.phase,
-          pendingExits: pendingExits.length,
+          pendingExits: this.deps.slot.pendingExits.length,
         },
         op.previousLost
           ? 'server switch failed because the previous server was lost; restarting the previous version'
@@ -143,9 +142,9 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
    * Wraps a switch failure with what it leaves behind, so a caller can tell a
    * safe retry from a rollback already in flight without reading the message.
    *
-   * The facts are read from `op` at the moment the switch settles; the recovery
-   * branch below acts on the same state, so the two cannot disagree about
-   * whether the previous Server is still serving.
+   * The facts are read from the operation and slot when the switch settles;
+   * recovery uses the same state to decide whether the previous Server can
+   * serve and which exits still block a restart.
    */
   private switchFailure(
     op: SwitchOperation,
@@ -166,9 +165,7 @@ export class VersionSwitchRecovery extends VersionSwitchPhases {
       rolledBack: !op.closeAborted && !op.promoted && !previousServing,
       promoted: op.promoted,
       closeAborted: op.closeAborted,
-      // Only a process whose exit is still unconfirmed blocks a restart; one
-      // that was recorded earlier and has since exited does not.
-      pendingExits: op.exitsPending.filter((server) => !server.exited).length,
+      pendingExits: this.deps.slot.pendingExits.length,
       ...(tail === undefined ? {} : { stderrTail: tail }),
     });
   }
