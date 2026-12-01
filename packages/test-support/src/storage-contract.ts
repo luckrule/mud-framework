@@ -11,7 +11,10 @@ import { deferred, tick } from './timing.ts';
 
 export interface StorageContractFixture {
   backend: StorageBackend;
-  /** Persistent databases need independent cleanup after the backend closes. */
+  /**
+   * Persistent databases need independent cleanup after the backend closes,
+   * dropping every table the factory received.
+   */
   cleanup?: () => Promise<void>;
 }
 
@@ -27,7 +30,7 @@ export interface StorageContractOptions {
 }
 
 export type StorageContractFactory = (
-  table: string,
+  tables: readonly string[],
 ) => StorageContractFixture | Promise<StorageContractFixture>;
 
 interface Row {
@@ -37,6 +40,9 @@ interface Row {
 
 const select = (table: string): string =>
   `SELECT id, name FROM ${table} ORDER BY id`;
+
+const createTable = (table: string): string =>
+  `CREATE TABLE ${table} (id INTEGER PRIMARY KEY, name TEXT UNIQUE)`;
 
 export function storageBackendContract(
   name: string,
@@ -74,12 +80,17 @@ export function storageBackendContract(
     );
 
   const withBackend = async (
-    run: (backend: StorageBackend, table: string) => Promise<void>,
+    run: (
+      backend: StorageBackend,
+      table: string,
+      other: string,
+    ) => Promise<void>,
   ): Promise<void> => {
     const table = `mud_contract_${crypto.randomUUID().replaceAll('-', '')}`;
-    const fixture = await create(table);
+    const other = `${table}_other`;
+    const fixture = await create([table, other]);
     try {
-      await run(fixture.backend, table);
+      await run(fixture.backend, table, other);
     } finally {
       try {
         await close(fixture.backend);
@@ -92,18 +103,21 @@ export function storageBackendContract(
   };
 
   const withTable = (
-    run: (backend: StorageBackend, table: string) => Promise<void>,
+    run: (
+      backend: StorageBackend,
+      table: string,
+      other: string,
+    ) => Promise<void>,
   ): Promise<void> =>
-    withBackend(async (backend, table) => {
+    withBackend(async (backend, table, other) => {
       await bounded(
-        backend.transaction((tx) =>
-          tx.execute(
-            `CREATE TABLE ${table} (id INTEGER PRIMARY KEY, name TEXT)`,
-          ),
-        ),
-        'execute must create a table',
+        backend.transaction(async (tx) => {
+          await tx.execute(createTable(table));
+          await tx.execute(createTable(other));
+        }),
+        'execute must create tables',
       );
-      await run(backend, table);
+      await run(backend, table, other);
     });
 
   const insert = (table: string): string =>
@@ -193,10 +207,11 @@ export function storageBackendContract(
       }));
 
     test('contract: a successful callback must commit and return its original result', () =>
-      withTable(async (backend, table) => {
+      withTable(async (backend, table, other) => {
         const value = { result: 'original callback result' };
         const result = await backend.transaction(async (tx) => {
           await tx.execute(insert(table), [1, 'committed']);
+          await tx.execute(insert(other), [1, 'other entity']);
           return value;
         });
         expect(
@@ -204,21 +219,30 @@ export function storageBackendContract(
           'contract: callback result must pass through unchanged',
         ).toBe(value);
         expect(
-          await backend.transaction((tx) => tx.query<Row>(select(table))),
-          'contract: a successful callback must commit before resolving',
-        ).toEqual([{ id: 1, name: 'committed' }]);
+          await backend.transaction(async (tx) => [
+            await tx.query<Row>(select(table)),
+            await tx.query<Row>(select(other)),
+          ]),
+          'contract: a successful callback must commit writes to every entity before resolving',
+        ).toEqual([
+          [{ id: 1, name: 'committed' }],
+          [{ id: 1, name: 'other entity' }],
+        ]);
       }));
 
     test.skipIf(capabilities.transactions !== 'full')(
       'contract: a failed full transaction must roll back every write',
       () =>
-        withTable(async (backend, table) => {
-          const failure = new Error('callback failed after two writes');
+        withTable(async (backend, table, other) => {
+          const failure = new Error(
+            'callback failed after writing two entities',
+          );
           const error = await rejected(
             () =>
               backend.transaction(async (tx) => {
                 await tx.execute(insert(table), [1, 'first']);
                 await tx.execute(insert(table), [2, 'second']);
+                await tx.execute(insert(other), [1, 'other entity']);
                 throw failure;
               }),
             'a failed transaction must reject',
@@ -228,9 +252,12 @@ export function storageBackendContract(
             'contract: the original callback Error must pass through unchanged',
           ).toBe(failure);
           expect(
-            await backend.transaction((tx) => tx.query<Row>(select(table))),
-            'contract: a failed full transaction must roll back every write',
-          ).toEqual([]);
+            await backend.transaction(async (tx) => [
+              await tx.query<Row>(select(table)),
+              await tx.query<Row>(select(other)),
+            ]),
+            'contract: a failed full transaction must roll back writes to every entity',
+          ).toEqual([[], []]);
         }),
     );
 
@@ -311,11 +338,14 @@ export function storageBackendContract(
         }),
     );
 
-    test
-      .skipIf(!capabilities.uniqueConstraint)
-      .each(['query', 'execute'] as const)(
-      'contract: %s must propagate a unique violation as the original driver error',
-      (operation) =>
+    test.skipIf(!capabilities.uniqueConstraint).each([
+      ['query', 'primary key', [1, 'duplicate']],
+      ['execute', 'primary key', [1, 'duplicate']],
+      ['query', 'UNIQUE constraint', [2, 'kept']],
+      ['execute', 'UNIQUE constraint', [2, 'kept']],
+    ] as const)(
+      'contract: %s must propagate a %s violation as the original driver error',
+      (operation, _constraint, conflicting) =>
         withTable(async (backend, table) => {
           await backend.transaction((tx) =>
             tx.execute(insert(table), [1, 'kept']),
@@ -325,7 +355,7 @@ export function storageBackendContract(
             () =>
               backend.transaction(async (tx) => {
                 try {
-                  await tx[operation](insert(table), [1, 'duplicate']);
+                  await tx[operation](insert(table), conflicting);
                 } catch (failure) {
                   original = failure;
                   throw failure;
@@ -343,7 +373,7 @@ export function storageBackendContract(
           ).toBe(true);
           expect(
             await backend.transaction((tx) => tx.query<Row>(select(table))),
-            'contract: a unique violation must not overwrite the existing row',
+            'contract: a unique violation must keep the existing row and not add the conflicting one',
           ).toEqual([{ id: 1, name: 'kept' }]);
         }),
     );
@@ -363,7 +393,7 @@ export function storageBackendContract(
             entered.resolve();
             try {
               await release.promise;
-              await tx.execute(insert(table), [index, 'concurrent']);
+              await tx.execute(insert(table), [index, `concurrent ${index}`]);
               events.push(`${index}:end`);
             } finally {
               active--;
@@ -410,8 +440,8 @@ export function storageBackendContract(
             await backend.transaction((tx) => tx.query<Row>(select(table))),
             'contract: both concurrent transactions must retain their writes',
           ).toEqual([
-            { id: 0, name: 'concurrent' },
-            { id: 1, name: 'concurrent' },
+            { id: 0, name: 'concurrent 0' },
+            { id: 1, name: 'concurrent 1' },
           ]);
         } finally {
           release.resolve();
