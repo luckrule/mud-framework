@@ -22,7 +22,7 @@ describe('requestMessage', () => {
     expect(message.replayCount).toBe(2);
   });
 
-  test('a remaining budget below 1 is clamped to 1', () => {
+  test('an exhausted budget uses a positive fallback', () => {
     // The protocol requires a positive `timeoutMs`; an exhausted budget still
     // has to produce a deliverable message.
     expect(requestMessage(request, 0, 0).timeoutMs).toBe(1);
