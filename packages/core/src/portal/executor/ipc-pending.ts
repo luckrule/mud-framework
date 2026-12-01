@@ -16,11 +16,10 @@ export interface PendingRequest {
    * per-connection map that would never shrink.
    */
   readonly globalSeq: number;
-  /**
-   * When the Portal accepted the request; the deadline is measured from here.
-   * Also the replay log's `receivedAt`.
-   */
+  /** Monotonic acceptance time, the origin for deadlines and durations. */
   readonly startedAt: number;
+  /** Wall-clock acceptance time for cross-process replay log correlation. */
+  readonly receivedAt: number;
   readonly resolve: (outcome: ExecutorOutcome) => void;
   replayCount: number;
   /** Server generation this request was last sent on; `undefined` = never sent. */
@@ -98,11 +97,12 @@ export class PendingBuffer {
     if (this.pending.size >= this.capacity) {
       return undefined;
     }
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const pending: PendingRequest = {
       request,
       globalSeq: this.nextSeq(),
       startedAt,
+      receivedAt: Date.now(),
       resolve: outcome.resolve,
       replayCount: 0,
       sentOn: undefined,

@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from 'bun:test';
+import { describe, expect, jest, spyOn, test } from 'bun:test';
 
 import { MAX_TIMER_DELAY_MS } from '../shared/validation.ts';
 import {
@@ -22,6 +22,20 @@ const DEADLINE_START_MS = 1_000;
 const DEADLINE_TIMEOUT_MS = 1_000;
 const DISCARDED_FAILURE_MSG =
   'transaction failed but the request ended as a timeout or cancel';
+
+async function withDeadlineClock(
+  run: (clock: { now: number }) => Promise<void>,
+): Promise<void> {
+  jest.useFakeTimers();
+  const clock = { now: DEADLINE_START_MS };
+  const spy = spyOn(performance, 'now').mockImplementation(() => clock.now);
+  try {
+    await run(clock);
+  } finally {
+    spy.mockRestore();
+    jest.useRealTimers();
+  }
+}
 
 /**
  * Dispatches a committing handler whose transaction settles `settledAtOffsetMs`
@@ -95,6 +109,130 @@ async function dispatchAt(
 }
 
 describe('Dispatcher.timeout', () => {
+  test('keeps a 999.75ms budget active at 999ms without inflating the budget', async () => {
+    await withDeadlineClock(async (clock) => {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher, lines } = quietDispatcher({
+        backend,
+        timeoutMs: DEADLINE_TIMEOUT_MS,
+      });
+      const entered = deferred<AbortSignal>();
+      const release = deferred<void>();
+      dispatcher.register(
+        'fractional',
+        async (ctx) => {
+          entered.resolve(ctx.signal);
+          await release.promise;
+          return 'in time';
+        },
+        { access: 'public' },
+      );
+      const outcome = dispatcher
+        .dispatch('fractional', null, { timeoutMs: 999.75 })
+        .catch((error: unknown) => error);
+      try {
+        const signal = await entered.promise;
+        clock.now = DEADLINE_START_MS + 999;
+        jest.advanceTimersByTime(999);
+        expect(signal.aborted).toBe(false);
+        expect(
+          parseLines(lines).filter(
+            (entry) => entry.msg === 'request timed out',
+          ),
+        ).toHaveLength(0);
+
+        clock.now = DEADLINE_START_MS + 999.5;
+        release.resolve();
+        expect(await outcome).toEqual({ result: 'in time' });
+        expect(backend.stats()).toEqual({ committed: 1, rolledBack: 0 });
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        release.resolve();
+        await outcome;
+        await dispatcher.close();
+      }
+    });
+  });
+
+  test.each([
+    [999.75, 999.5],
+    [1000, 999.75],
+    [0.25, 0.125],
+  ] as const)(
+    'rechecks an early timer for a %dms budget before settling',
+    async (budget, earlyElapsed) => {
+      await withDeadlineClock(async (clock) => {
+        const backend = new MemoryStorageBackend();
+        const { dispatcher, lines } = quietDispatcher({
+          backend,
+          timeoutMs: DEADLINE_TIMEOUT_MS,
+        });
+        const entered = deferred<AbortSignal>();
+        const release = deferred<void>();
+        const handlerDone = deferred<void>();
+        dispatcher.register(
+          'fractional',
+          async (ctx) => {
+            entered.resolve(ctx.signal);
+            await release.promise;
+            handlerDone.resolve();
+            return 'late';
+          },
+          { access: 'public' },
+        );
+        const pending = dispatcher.dispatch('fractional', null, {
+          timeoutMs: budget,
+        });
+        let settled = false;
+        void pending.then(
+          () => {
+            settled = true;
+            return undefined;
+          },
+          () => {
+            settled = true;
+            return undefined;
+          },
+        );
+        const signal = await entered.promise;
+
+        clock.now = DEADLINE_START_MS + earlyElapsed;
+        jest.advanceTimersByTime(Math.ceil(budget));
+        expect(settled).toBe(false);
+        expect(signal.aborted).toBe(false);
+        expect(
+          parseLines(lines).filter(
+            (entry) => entry.msg === 'request timed out',
+          ),
+        ).toHaveLength(0);
+        expect(jest.getTimerCount()).toBe(1);
+
+        clock.now = DEADLINE_START_MS + budget;
+        jest.advanceTimersByTime(1);
+        const error = await rejectionOf(pending);
+        expect(error).toBeInstanceOf(FrameworkTimeoutError);
+        expect(error).toMatchObject({
+          code: 'FRAMEWORK_TIMEOUT',
+          timeoutMs: budget,
+        });
+        expect(signal.aborted).toBe(true);
+        expect(
+          parseLines(lines).filter(
+            (entry) => entry.msg === 'request timed out',
+          ),
+        ).toHaveLength(1);
+        expect(jest.getTimerCount()).toBe(0);
+
+        release.resolve();
+        await handlerDone.promise;
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+        await dispatcher.close();
+      });
+    },
+  );
+
   test('fails the request at the timeout and invalidates later writes', async () => {
     const backend = new MemoryStorageBackend();
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });

@@ -18,7 +18,7 @@ import type {
   RequestExecutor,
 } from '../../shared/executor.ts';
 import { requestLogFields } from '../../shared/identity.ts';
-import { tightenTimeout } from '../../shared/timeout.ts';
+import { elapsedMs, tightenTimeout } from '../../shared/timeout.ts';
 import {
   CLIENT_REQUEST_ID_EMPTY_MESSAGE,
   isValidClientRequestId,
@@ -437,7 +437,7 @@ export class IpcExecutor implements RequestExecutor {
       {
         ...requestLogFields(pending.request),
         code,
-        durationMs: Date.now() - pending.startedAt,
+        durationMs: elapsedMs(pending.startedAt),
       },
       'request cancelled',
     );

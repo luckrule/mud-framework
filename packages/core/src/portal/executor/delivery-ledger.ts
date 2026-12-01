@@ -3,6 +3,7 @@ import type { ResultMessage } from '../../ipc/protocol.ts';
 import type { LogFields, Logger } from '../../logging/types.ts';
 import type { ExecutorOutcome } from '../../shared/executor.ts';
 import { requestLogFields } from '../../shared/identity.ts';
+import { elapsedMs } from '../../shared/timeout.ts';
 import { messageOf } from '../../shared/validation.ts';
 import {
   FRAMEWORK_REPLAY_EXHAUSTED,
@@ -108,10 +109,10 @@ export class DeliveryLedger {
     if (this.buffer.get(pending.request.requestId) !== pending) {
       return true;
     }
-    // A deadline that has already passed is terminal. Rounding it up to the
-    // protocol's 1ms floor would deliver work whose result nobody can accept;
+    // A deadline that has already passed is terminal. Sending it with a positive
+    // fallback budget would deliver work whose result nobody can accept;
     // settle it here instead, exactly like the timer.
-    const remaining = pending.deadlineAt - Date.now();
+    const remaining = pending.deadlineAt - performance.now();
     if (remaining <= 0) {
       this.expire(pending);
       return true;
@@ -157,8 +158,8 @@ export class DeliveryLedger {
           replayCount,
           // Absolute receive time so the two processes' logs can be aligned;
           // `durationMs` answers "how long" instead.
-          receivedAt: pending.startedAt,
-          durationMs: Date.now() - pending.startedAt,
+          receivedAt: pending.receivedAt,
+          durationMs: elapsedMs(pending.startedAt),
         },
         'request replayed',
       );
@@ -171,10 +172,10 @@ export class DeliveryLedger {
     if (pending.timer !== undefined) {
       clearTimeout(pending.timer);
     }
-    const remaining = Math.max(0, pending.deadlineAt - Date.now());
+    const remaining = Math.max(0, pending.deadlineAt - performance.now());
     pending.timer = setTimeout(() => {
       this.onDeadline(pending);
-    }, remaining);
+    }, Math.ceil(remaining));
   }
 
   /**
@@ -213,7 +214,7 @@ export class DeliveryLedger {
       this.discardLate(message, fields, 'request is no longer buffered');
       return;
     }
-    if (pending.deadlineAt <= Date.now()) {
+    if (pending.deadlineAt <= performance.now()) {
       this.expire(pending);
       this.discardLate(
         message,
@@ -227,7 +228,7 @@ export class DeliveryLedger {
     }
     const fields: LogFields = {
       ...requestLogFields(pending.request),
-      durationMs: Date.now() - pending.startedAt,
+      durationMs: elapsedMs(pending.startedAt),
     };
     // `sessionId` stays the entry Session from `requestLogFields`; a routing
     // change is reported separately, never as a replacement id.
@@ -262,6 +263,10 @@ export class DeliveryLedger {
     if (this.buffer.get(pending.request.requestId) !== pending) {
       return;
     }
+    if (performance.now() < pending.deadlineAt) {
+      this.armTimer(pending);
+      return;
+    }
     this.expire(pending);
     // Only the timer can find the Server still working on the request: delivery
     // expires one no live Server holds, and a result means it finished. Best
@@ -282,7 +287,7 @@ export class DeliveryLedger {
       {
         ...requestLogFields(pending.request),
         code: FRAMEWORK_TIMEOUT,
-        durationMs: Date.now() - pending.startedAt,
+        durationMs: elapsedMs(pending.startedAt),
       },
       'request timed out',
     );
@@ -415,7 +420,7 @@ export class DeliveryLedger {
           ...requestLogFields(pending.request),
           code,
           reason,
-          durationMs: Date.now() - pending.startedAt,
+          durationMs: elapsedMs(pending.startedAt),
         },
         'pending request failed',
       );

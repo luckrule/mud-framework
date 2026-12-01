@@ -280,7 +280,21 @@ export class Dispatcher {
       );
       terminal.reject(new FrameworkTimeoutError(requestId, effectiveTimeoutMs));
     };
-    const timer = setTimeout(expire, effectiveTimeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const armTimer = (): void => {
+      timer = setTimeout(
+        onDeadline,
+        Math.ceil(Math.max(0, deadlineAt - performance.now())),
+      );
+    };
+    const onDeadline = (): void => {
+      if (performance.now() < deadlineAt) {
+        armTimer();
+        return;
+      }
+      expire();
+    };
+    armTimer();
 
     // Ends the transaction callback (so the backend rolls back) whenever the
     // request is already terminal or outlived its deadline. A request that
@@ -506,7 +520,9 @@ export class Dispatcher {
           };
     } finally {
       storageScope.active = false;
-      clearTimeout(timer);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
       if (this.inFlight.get(requestId) === entry) {
         this.inFlight.delete(requestId);
       }

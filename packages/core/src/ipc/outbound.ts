@@ -24,10 +24,9 @@ export function requestMessage(
     // so they are carried over rather than copied one by one.
     ...request,
     type: 'request',
-    // A replay that arrives late must be able to roll back on its own instead
-    // of writing after the Portal has already settled the request. The floor is
-    // 1 because the protocol requires a positive `timeoutMs`.
-    timeoutMs: Math.max(1, remainingMs),
+    // Positive fractional budgets must not grow. Only an exhausted budget needs
+    // a positive fallback; the delivery ledger never sends expired work.
+    timeoutMs: remainingMs <= 0 ? 1 : remainingMs,
     replayCount,
   };
 }
