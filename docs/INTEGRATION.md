@@ -8,7 +8,7 @@
 - `spawnBunServer` 只兼容 Bun 子进程；使用裸命令名时，部署环境的 `PATH` 必须包含 Bun。
 - 目录、schema、迁移与种子在 Server 的 `createBackend` 中完成，不在 Portal 或 prepared 阶段执行；初始化失败时应用关闭已打开的后端。
 - `createBackend(context)` 与 Extension 的 `register(registrar, context)` 共用一个 `context.signal`。启动中的 `shutdown`、链路断开或父进程丢失在接管启动的同一轮 abort 它，`reason` 为 `ServerStartupAbortedError`（`code` 为 `SERVER_STARTUP_ABORTED`，`trigger` 为 `shutdown`、`channel-closed` 或 `parent-gone`）。signal 只覆盖启动：ready 之后的停止与启动失败都不 abort 它，运行期关闭由排空与 `backend.close()` 负责，绑在 signal 上的资源不会在排空中途被拆。应用在 signal 上注册的 abort 监听器不得抛错：抛出的异常不会到达 `abort()` 的调用方，而是按未捕获异常处理；未安装 `uncaughtException` 处理器时，Server 进程默认以退出码 1 退出，关闭流程走不完。
-- `runServerProcess` 正常关闭时 resolve，启动失败或 IPC 链路断开时 reject；Server 入口将异常退出映射为非零退出码。
+- `runServerProcess` 正常关闭时 resolve，启动失败或在进入关闭前发生 IPC 链路断开、IPC `onMessage` handler 同步抛错时 reject；关闭中的再次故障不覆盖原关闭结局。Server 入口在有界清理完成后将失败映射为退出码 1，不依赖未捕获异常退出。
 - 子进程 stdout、stderr 默认继承 Portal 对应流，框架默认日志写 stdout；要求纯结构化输出的装配须分离应用裸输出与日志流。
 - `stderrTailLines` 捕获并转发子进程 stderr 尾部，尾部只经 `SpawnedServer.stderrTail()` 与切换失败详情提供诊断，不参与退出确认；`exited` 与 `lastExit()` 只报告退出状态。每行只保留前 2000 个码点。转发尽力而为：Portal stderr 写失败只停止转发，不改变 Portal 的退出码与退出观测。
 - 捕获模式最多只有一个 Portal stderr 镜像 write/flush 在途；在途期间到达的 chunk 不排队，直接丢弃并累计到 `stderrMirrorStatus()` 的 `droppedChunks` / `droppedBytes`，但仍进入有界 tail。调用方可通过 `stderrMirrorStatus()` 的冻结快照查看 `state`、丢弃计数与可选的 `failure`；失败后状态保持 `failed`、停止转发，后续 chunk 继续计入丢弃量。镜像失败不影响 tail 捕获或 Portal 退出码。
@@ -88,5 +88,9 @@
 - Server 的 `closed` 只表示有界关闭流程结束，不代表后端关闭成功或资源已释放；后端关闭失败或等待超时后仍可能发送它，不能用它代替旧写者的进程退出确认。
 - 执行器关闭、传输关闭依次执行，前一步失败不跳过后一步；单项失败直接传播，两项都失败时按此顺序用 `AggregateError` 报告。启动失败的清理失败只记录日志，调用方得到原始启动错误，之后的 `stop()` 仍报告这些失败；重复 `stop()` 返回同一结果，`stopped` 或 `listening: false` 不证明资源已释放。
 - 外部停止预算覆盖连接层排空、执行器关闭、传输关闭三段；`IpcExecutor.closeBudgetMs` 仅覆盖执行器，预算来源见 [`budget.ts`](../packages/core/src/shared/budget.ts) 与 [`connection-layer-options.ts`](../packages/core/src/portal/connection-layer-options.ts)。
+- IPC `onMessage` handler 同步抛错时，两侧记录 error `IPC_HANDLER_FAILED`（字段见 [PROTOCOL](PROTOCOL.md#ipc-handler-故障日志)），停止该代入站投递。只有运行期尚未进入关闭的世代，handler 故障才触发失败退出或监督恢复：Server 的排空与后端关闭共用既有 `ABORT_TIMEOUT_MS`，关闭 IPC 后 `runServerProcess` reject，由入口以 1 退出，不发送正常 shutdown 的 `closed` 确认；Portal 立即关闭该代链路并报告链路丢失，由既有监督逻辑 kill 尚未退出的 Server、观测退出后重启，Portal 不设置退出码、不继续向该代发送。Server 侧清理结束后关闭链路与自然退出之间，仍可能被监督逻辑强制终止；以实际观测的退出码或 signal 为准。
+- Server 已进入关闭后发生 IPC handler 故障时，仍记录 `IPC_HANDLER_FAILED`（`side`、`reason`），但不改变该次关闭的结局、入口退出码与 `closed` 通知语义：正常 shutdown 照常发送 `closed`、resolve 并由入口以 0 退出；已有失败不被这次故障覆盖，也不重复结算或重置关闭预算。
+- 抛错的消息视为已消费，链路剩余队列丢弃、不逐条补投；通道消费不等于请求确认。Portal 的未确认请求仅在 deadline 与重放额度内经 INV-012 重放，照常消耗额度，不因 handler 故障额外重投或重置额度。`createInMemoryChannelPair` 按 Portal、Server 顺序返回两端，也以日志和链路丢失暴露故障，不把 handler 异常抛给 `send` 或注册调用方。
+- 这里的 handler 是 IPC 分发回调，不是业务 Handler；业务异常仍按请求失败处理。启动 signal 的 abort 监听器仍须遵守上文的不抛错要求，不在本契约的同步捕获范围内。
 - Portal 丢失后 Server 尝试有界排空与关闭后端，入口 Promise reject；Portal 内存中的未确认输入随之丢失。
 - 启动中的 `shutdown`、链路断开与父进程丢失不等待启动完成：`shutdown` 以其 `timeoutMs` 为界，后两者与启动失败的清理以固定中止预算 [`ABORT_TIMEOUT_MS`](../packages/core/src/server/server-shutdown.ts) 为界。启动钩子的 signal 是协作式的，预算仍是上限：未返回的 Extension `register` 被放弃，预算内未返回的 `createBackend` 所建后端在返回后关闭，该关闭失败记录 `STORAGE_LATE_CLOSE_FAILED`。入口 Promise 结算不代表后端已关闭。

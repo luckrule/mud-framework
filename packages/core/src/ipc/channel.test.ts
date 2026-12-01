@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { tick } from '../testing/common.ts';
+import { createJsonLogger } from '../logging/json-logger.ts';
 import { createEndpointChannel } from './channel-endpoint.ts';
 import type { IpcChannel } from './channel.ts';
 import {
@@ -43,44 +43,22 @@ function inMemoryEnd(): LinkEnd {
 
 /** The core both real endpoints share, without their process I/O. */
 function endpointEnd(): LinkEnd {
-  const channel = createEndpointChannel({
+  const endpoint = createEndpointChannel({
     send: () => undefined,
     disconnect: () => undefined,
     suppressNotifyOnLocalClose: true,
     defaultCloseReason: DEFAULT_CLOSE_REASON,
   });
+  const channel: IpcChannel = endpoint;
   return {
     channel,
     peerSend: (message) => {
-      channel.receive(message);
+      endpoint.receive(message);
     },
     peerClose: (reason) => {
-      channel.markClosed(reason);
+      endpoint.markClosed(reason);
     },
   };
-}
-
-/**
- * Replays `hello, activate` into a handler that throws on `hello`, leaving
- * `activate` queued; from then on the handler records what it receives.
- */
-function brokenReplay(open: () => LinkEnd) {
-  const end = open();
-  end.peerSend(hello);
-  end.peerSend(activate);
-  const received: unknown[] = [];
-  let broken = true;
-  const handler = (message: unknown): void => {
-    if (broken) {
-      broken = false;
-      throw new Error('handler is broken');
-    }
-    received.push(message);
-  };
-  expect(() => {
-    end.channel.onMessage(handler);
-  }).toThrow(/handler is broken/);
-  return { ...end, received, handler };
 }
 
 // Other tests stand the in-memory pair in for the real endpoints, so the
@@ -99,23 +77,23 @@ describe.each([
     expect(received).toEqual([hello, shutdown]);
   });
 
-  test('consumes the message a replaying handler threw on and keeps the rest', () => {
+  test('invalidates the generation when a replayed handler throws and drops the rest', () => {
     const { channel, peerSend } = open();
     peerSend(hello);
     peerSend(shutdown);
+    const attempted: unknown[] = [];
 
-    expect(() => {
-      channel.onMessage(() => {
-        throw new Error('handler is broken');
-      });
-    }).toThrow(/handler is broken/);
-
+    channel.onMessage((message) => {
+      attempted.push(message);
+      throw new Error('handler is broken');
+    });
     const received = receive(channel);
 
-    expect(received).toEqual([shutdown]);
+    expect(attempted).toEqual([hello]);
+    expect(received).toEqual([]);
   });
 
-  test('delivers what a throwing replay left queued before a later arrival', () => {
+  test('does not resume a faulted generation on a later registration', () => {
     const { channel, peerSend } = open();
     peerSend(hello);
     peerSend(activate);
@@ -128,41 +106,59 @@ describe.each([
       }
       received.push(message);
     };
-    expect(() => {
-      channel.onMessage(handler);
-    }).toThrow(/handler is broken/);
 
-    peerSend(shutdown);
+    channel.onMessage(handler);
     channel.onMessage(handler);
 
-    expect(received).toEqual([activate, shutdown]);
+    expect(calls).toBe(1);
+    expect(received).toEqual([]);
   });
 
-  test('resumes what a throwing replay left only on an arrival or registration, and a close from either side drops it', async () => {
-    const byArrival = brokenReplay(open);
-    const byRegistration = brokenReplay(open);
-    const byClose = brokenReplay(open);
-    const byPeerClose = brokenReplay(open);
+  test('reports handler failure once as link loss and rejects subsequent sends', () => {
+    const { channel, peerSend } = open();
+    const closes: string[] = [];
+    channel.onClose((reason) => closes.push(reason));
+    channel.onMessage(() => {
+      throw new Error('handler is broken');
+    });
 
-    await tick();
-    expect([
-      byArrival.received,
-      byRegistration.received,
-      byClose.received,
-      byPeerClose.received,
-    ]).toEqual([[], [], [], []]);
+    expect(() => peerSend(hello)).not.toThrow();
+    expect(closes).toEqual(['message handler failed']);
+    expect(() => channel.send(activate)).toThrow(IpcChannelClosedError);
+    channel.close('already failed');
+    channel.onMessage(() => undefined);
+    expect(closes).toHaveLength(1);
+  });
 
-    byArrival.peerSend(shutdown);
-    byRegistration.channel.onMessage(byRegistration.handler);
+  test('discards reentrant arrivals and a replacement handler after a throw', () => {
+    const { channel, peerSend } = open();
+    const received: unknown[] = [];
+    channel.onMessage((message) => {
+      received.push(message);
+      peerSend(activate);
+      channel.onMessage((next) => received.push(next));
+      throw new Error('handler is broken');
+    });
+
+    peerSend(hello);
+    channel.onMessage((message) => received.push(message));
+
+    expect(received).toEqual([hello]);
+  });
+
+  test('a close from either side drops queued messages before handler registration', () => {
+    const byClose = open();
+    byClose.peerSend(hello);
+    byClose.peerSend(activate);
     byClose.channel.close('done');
-    byClose.channel.onMessage(byClose.handler);
-    byPeerClose.peerClose('gone');
-    byPeerClose.channel.onMessage(byPeerClose.handler);
 
-    expect(byArrival.received).toEqual([activate, shutdown]);
-    expect(byRegistration.received).toEqual([activate]);
-    expect(byClose.received).toEqual([]);
-    expect(byPeerClose.received).toEqual([]);
+    const byPeerClose = open();
+    byPeerClose.peerSend(hello);
+    byPeerClose.peerSend(activate);
+    byPeerClose.peerClose('gone');
+
+    expect(receive(byClose.channel)).toEqual([]);
+    expect(receive(byPeerClose.channel)).toEqual([]);
   });
 
   test('delivers a message that arrives during replay after the queued ones', () => {
@@ -327,6 +323,35 @@ describe.each([
 });
 
 describe('createInMemoryChannelPair', () => {
+  test.each([0, 1] as const)(
+    'logs endpoint %s handler failure without throwing through send',
+    (index) => {
+      const lines: string[] = [];
+      const [portal, server] = createInMemoryChannelPair({
+        logger: createJsonLogger({ sink: (line) => lines.push(line) }),
+      });
+      const endpoints = [portal, server] as const;
+      const failed = endpoints[index];
+      const peer = endpoints[index === 0 ? 1 : 0];
+      const closes: string[] = [];
+      failed.onClose((reason) => closes.push(reason));
+      failed.onMessage(() => {
+        throw new Error('handler broke');
+      });
+
+      expect(() => peer.send(hello)).not.toThrow();
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0] ?? '{}')).toMatchObject({
+        code: 'IPC_HANDLER_FAILED',
+        level: 'error',
+        side: index === 0 ? 'portal' : 'server',
+        reason: 'handler broke',
+      });
+      expect(closes).toHaveLength(1);
+      expect(() => peer.send(activate)).toThrow(IpcChannelClosedError);
+    },
+  );
+
   test('carries messages from A to B', () => {
     const [a, b] = createInMemoryChannelPair();
     const received = receive(b);

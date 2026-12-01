@@ -17,6 +17,8 @@ export interface EndpointChannelOptions {
   defaultCloseReason: string;
   /** Runs once when this side closes, before `disconnect`. */
   onLocalClose?: () => void;
+  /** Handles a message handler fault after dropping the remaining inbox. */
+  onHandlerError?: (error: unknown) => void;
 }
 
 /**
@@ -28,6 +30,8 @@ export interface EndpointChannel extends IpcChannel {
   receive(message: unknown): void;
   /** The peer closed the link; reported through `onClose` at most once. */
   markClosed(reason: string): void;
+  /** Disconnects a failed generation and reports the fault as a link loss. */
+  fail(reason: string): void;
   /** The reason the link is closed, or `undefined` while it is open. */
   readonly closedReason: string | undefined;
 }
@@ -62,6 +66,33 @@ export function createEndpointChannel(
     closeHandler(closedReason);
   }
 
+  function markClosed(reason: string): void {
+    if (closedReason !== undefined) {
+      return;
+    }
+    closedReason = reason;
+    inbox.close();
+    notifyClose();
+  }
+
+  function disconnect(): void {
+    try {
+      options.disconnect();
+    } catch {
+      // The peer may already be gone; the generation is closed either way.
+    }
+  }
+
+  function fail(reason: string): void {
+    if (closedReason !== undefined) {
+      return;
+    }
+    closedReason = reason;
+    inbox.close();
+    disconnect();
+    notifyClose();
+  }
+
   return {
     get closedReason() {
       return closedReason;
@@ -76,20 +107,25 @@ export function createEndpointChannel(
       inbox.push(message);
     },
     onMessage(handler: (message: unknown) => void): void {
-      inbox.setHandler(handler);
+      inbox.setHandler((message) => {
+        try {
+          handler(message);
+        } catch (error) {
+          inbox.close();
+          if (options.onHandlerError !== undefined) {
+            options.onHandlerError(error);
+          } else {
+            fail('message handler failed');
+          }
+        }
+      });
     },
     onClose(handler: (reason: string) => void): void {
       closeHandler = handler;
       notifyClose();
     },
-    markClosed(reason: string): void {
-      if (closedReason !== undefined) {
-        return;
-      }
-      closedReason = reason;
-      inbox.close();
-      notifyClose();
-    },
+    markClosed,
+    fail,
     close(reason?: string): void {
       if (closedReason !== undefined) {
         return;
@@ -98,12 +134,7 @@ export function createEndpointChannel(
       options.onLocalClose?.();
       closedReason = reason ?? options.defaultCloseReason;
       inbox.close();
-      try {
-        options.disconnect();
-      } catch {
-        // The peer is either gone or was never attached; the channel is
-        // already marked closed, which is the state the caller wanted.
-      }
+      disconnect();
     },
   };
 }

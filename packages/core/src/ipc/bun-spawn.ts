@@ -1,6 +1,7 @@
 import { constants as osConstants } from 'node:os';
 import type { Subprocess } from 'bun';
 
+import { createJsonLogger } from '../logging/json-logger.ts';
 import { safeLogger } from '../logging/safe-logger.ts';
 import type { Logger } from '../logging/types.ts';
 import { STDERR_DRAIN_GRACE_MS } from '../shared/budget.ts';
@@ -20,7 +21,7 @@ export interface BunServerSpawnOptions {
   /** argv; the first entry is resolved through `PATH`. */
   command: string[];
   cwd?: string;
-  /** Only used for the exit-after-disconnect note. */
+  /** Defaults to the JSON logger for handler faults. */
   logger?: Logger;
   /**
    * Keep the last `stderrTailLines` lines of the child's stderr and report them
@@ -96,6 +97,16 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
     // registered afterwards must not hear about a close it caused.
     suppressNotifyOnLocalClose: true,
     defaultCloseReason: LOCAL_CLOSE_REASON,
+    onHandlerError: (error) => {
+      const reason = messageOf(error);
+      const faultLogger =
+        logger ?? createJsonLogger({ bindings: { component: 'bun-spawn' } });
+      faultLogger.error(
+        { code: 'IPC_HANDLER_FAILED', side: 'portal', reason },
+        'ipc message handler failed; server generation stopping',
+      );
+      channel.fail(`message handler failed: ${reason}`);
+    },
     // Read by `recordExit` so a local close does not log the exit as a
     // peer-side loss.
     onLocalClose: (): void => {
