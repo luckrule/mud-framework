@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
  *
  * The split matters: an event frame has no response `id`, so treating every
  * frame as a response would leave requests pending forever and lose events.
- * Unknown frames are ignored.
+ * Unknown frames, including any other `kind`, are ignored.
  */
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -27,7 +27,10 @@ export interface GameClientOptions {
   readonly timeoutMs?: number;
 }
 
-/** A failed call: `code` is the wire code the Server returned. */
+/**
+ * A failed call: `code` is the wire code the Server returned, or one this
+ * client assigned without a response.
+ */
 export class GameClientError extends Error {
   readonly code: string;
 
@@ -39,6 +42,9 @@ export class GameClientError extends Error {
 }
 
 interface PendingRequest {
+  readonly frame: string;
+  /** False while held back behind an unanswered request with the same id. */
+  sent: boolean;
   readonly resolve: (result: unknown) => void;
   readonly reject: (error: Error) => void;
   readonly timer: ReturnType<typeof setTimeout>;
@@ -69,6 +75,8 @@ export class GameClient {
   private readonly socket: WebSocket;
   private readonly timeoutMs: number;
   private readonly pending = new Map<string, PendingRequest>();
+  /** Ids with a request on the wire whose response has not arrived. */
+  private readonly unanswered = new Set<string>();
   private readonly listeners = new Set<(event: GameEvent) => void>();
   private readonly waiters = new Set<EventWaiter>();
   private readonly eventQueue: GameEvent[] = [];
@@ -153,6 +161,11 @@ export class GameClient {
    * same logical command passes the same id so the retry is recognisable as a
    * repeat (logs, duplicate statistics) instead of a new command. Omitted, a
    * fresh id is minted per call.
+   *
+   * A response carries only the id, and a request that timed out here can still
+   * be answered: the timeout does not stop the Handler. A call is therefore
+   * held back while an earlier request under its id is unanswered; that late
+   * answer is dropped, then the call is sent. Its deadline runs from this call.
    */
   call<T = unknown>(
     method: string,
@@ -170,6 +183,16 @@ export class GameClient {
         new GameClientError('CLIENT_BAD_ID', 'request id must not be empty'),
       );
     }
+    if (method.length === 0) {
+      // The Portal answers an undecodable request with id '', which settles
+      // no call and would leave this id unanswered for good.
+      return Promise.reject(
+        new GameClientError(
+          'INVALID_ENVELOPE',
+          'request method must not be empty',
+        ),
+      );
+    }
     if (this.pending.has(id)) {
       return Promise.reject(
         new GameClientError(
@@ -178,30 +201,38 @@ export class GameClient {
         ),
       );
     }
+    let frame: string;
+    try {
+      frame = JSON.stringify({ id, method, payload });
+    } catch (error) {
+      return Promise.reject(
+        new GameClientError('CLIENT_SEND_FAILED', messageOf(error)),
+      );
+    }
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(
-          new GameClientError(
-            'CLIENT_TIMEOUT',
-            `${method} timed out after ${this.timeoutMs}ms`,
-          ),
-        );
-      }, this.timeoutMs);
-      this.pending.set(id, {
+      const request: PendingRequest = {
+        frame,
+        sent: false,
         resolve: (result) => {
           // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the wire result is opaque; the caller names the expected shape
           resolve(result as T);
         },
         reject,
-        timer,
-      });
-      try {
-        this.socket.send(JSON.stringify({ id, method, payload }));
-      } catch (error) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(new GameClientError('CLIENT_SEND_FAILED', messageOf(error)));
+        timer: setTimeout(() => {
+          this.pending.delete(id);
+          reject(
+            new GameClientError(
+              'CLIENT_TIMEOUT',
+              request.sent
+                ? `${method} timed out after ${this.timeoutMs}ms`
+                : `${method} timed out after ${this.timeoutMs}ms without being sent: request ${id} is still unanswered`,
+            ),
+          );
+        }, this.timeoutMs),
+      };
+      this.pending.set(id, request);
+      if (!this.unanswered.has(id)) {
+        this.transmit(id, request);
       }
     });
   }
@@ -294,9 +325,18 @@ export class GameClient {
       this.deliverEvent(frame.event);
       return;
     }
+    // At most one request per id is on the wire, so the answer is that one's.
+    if (!this.unanswered.delete(frame.id)) {
+      return;
+    }
     const pending = this.pending.get(frame.id);
     if (pending === undefined) {
-      // A response for a call that already timed out, or an unknown id.
+      // The late answer to a call that already timed out.
+      return;
+    }
+    if (!pending.sent) {
+      // The late answer to an earlier attempt; the held-back call goes out now.
+      this.transmit(frame.id, pending);
       return;
     }
     this.pending.delete(frame.id);
@@ -306,6 +346,21 @@ export class GameClient {
       return;
     }
     pending.reject(new GameClientError(frame.error.code, frame.error.message));
+  }
+
+  private transmit(id: string, request: PendingRequest): void {
+    try {
+      this.socket.send(request.frame);
+    } catch (error) {
+      clearTimeout(request.timer);
+      this.pending.delete(id);
+      request.reject(
+        new GameClientError('CLIENT_SEND_FAILED', messageOf(error)),
+      );
+      return;
+    }
+    request.sent = true;
+    this.unanswered.add(id);
   }
 
   private deliverEvent(event: GameEvent): void {
@@ -345,6 +400,7 @@ export class GameClient {
       pending.reject(error);
     }
     this.pending.clear();
+    this.unanswered.clear();
     for (const waiter of this.waiters) {
       waiter.fail(error);
     }
@@ -366,7 +422,12 @@ function parseFrame(raw: string): ParsedFrame | undefined {
   if (!isRecord(parsed)) {
     return undefined;
   }
-  if (parsed.kind === 'event') {
+  if (Object.hasOwn(parsed, 'kind')) {
+    // Responses carry no `kind`: any other kind is a frame this client does
+    // not know, even with a valid `id` and `ok`.
+    if (parsed.kind !== 'event') {
+      return undefined;
+    }
     const { eventId, event, payload } = parsed;
     if (typeof eventId !== 'string' || typeof event !== 'string') {
       return undefined;

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import { GameClient } from './client-lib.ts';
 import type { GameEvent } from './client-lib.ts';
 import type { ItemView, RoomSnapshot } from './world.ts';
@@ -5,8 +7,13 @@ import type { ItemView, RoomSnapshot } from './world.ts';
 /**
  * Scripted two-player demo. It connects to an already running Portal, drives
  * two clients through the core slice (login, movement, room broadcast, item
- * pickup) and fails with a non-zero exit code if any expectation breaks.
- * `GAME_SLICE_URL` or `PORTAL_PORT` selects the Portal; it does not spawn one.
+ * pickup and drop) and fails with a non-zero exit code if any expectation
+ * breaks. `GAME_SLICE_URL` or `PORTAL_PORT` selects the Portal; it does not
+ * spawn one.
+ *
+ * Login keeps an existing player's room, so every run uses new player names to
+ * start in the square. The bread is the one shared item the script moves; it
+ * goes back to the market floor even when a later step fails.
  */
 const DEFAULT_PORTAL_PORT = 8080;
 const EVENT_TIMEOUT_MS = 5000;
@@ -25,6 +32,11 @@ interface MoveResult {
 interface TakeResult {
   readonly item: ItemView;
   readonly alreadyOwned: boolean;
+}
+
+interface DropResult {
+  readonly item: ItemView;
+  readonly alreadyHere: boolean;
 }
 
 interface InventoryResult {
@@ -88,8 +100,14 @@ function step(label: string): void {
 
 async function main(): Promise<void> {
   const url = resolveUrl();
-  write(`demo: connecting to ${url}`);
+  const tag = randomUUID().slice(0, 8);
+  const aliceName = `alice-${tag}`;
+  const bobName = `bob-${tag}`;
+  write(`demo: connecting to ${url} as ${aliceName} and ${bobName}`);
   const clients: GameClient[] = [];
+  // Set before the take, cleared once the drop succeeds: a take can commit
+  // even when its response never arrives.
+  let breadHolder: GameClient | undefined;
   try {
     const alice = await GameClient.connect({ url });
     clients.push(alice);
@@ -97,11 +115,11 @@ async function main(): Promise<void> {
     clients.push(bob);
     step('alice logs in (starts in the square)');
     const aliceLogin = await alice.call<LoginResult>('game.login', {
-      name: 'alice',
+      name: aliceName,
     });
     assert(
-      aliceLogin.sessionId === 'player:alice',
-      `expected session player:alice, got ${aliceLogin.sessionId}`,
+      aliceLogin.sessionId === `player:${aliceName}`,
+      `expected session player:${aliceName}, got ${aliceLogin.sessionId}`,
     );
     assert(
       aliceLogin.room.id === 'square',
@@ -110,7 +128,7 @@ async function main(): Promise<void> {
 
     step('bob logs in (also in the square)');
     const bobLogin = await bob.call<LoginResult>('game.login', {
-      name: 'bob',
+      name: bobName,
     });
     assert(
       bobLogin.room.id === 'square',
@@ -129,7 +147,7 @@ async function main(): Promise<void> {
     assert(sayResult.said, 'game.say did not report success');
     const sayPayload = payloadOf(sayEvent);
     assert(
-      sayPayload.from === 'alice' && sayPayload.text === 'hello bob',
+      sayPayload.from === aliceName && sayPayload.text === 'hello bob',
       `unexpected room.say payload: ${JSON.stringify(sayEvent.payload)}`,
     );
 
@@ -148,7 +166,7 @@ async function main(): Promise<void> {
     );
     const leftPayload = payloadOf(leftEvent);
     assert(
-      leftPayload.player === 'alice' &&
+      leftPayload.player === aliceName &&
         leftPayload.direction === 'north' &&
         leftPayload.from === 'square' &&
         leftPayload.to === 'market',
@@ -170,7 +188,7 @@ async function main(): Promise<void> {
     );
     const enteredPayload = payloadOf(enteredEvent);
     assert(
-      enteredPayload.player === 'bob' &&
+      enteredPayload.player === bobName &&
         enteredPayload.from === 'square' &&
         enteredPayload.to === 'market',
       `unexpected room.entered payload: ${JSON.stringify(enteredPayload)}`,
@@ -181,6 +199,7 @@ async function main(): Promise<void> {
       (event) => event.event === 'item.taken',
       EVENT_TIMEOUT_MS,
     );
+    breadHolder = alice;
     const [takeResult, takenEvent] = await Promise.all([
       alice.call<TakeResult>('game.take', { item: 'bread' }),
       bobSawTake,
@@ -191,7 +210,7 @@ async function main(): Promise<void> {
     );
     const takePayload = payloadOf(takenEvent);
     assert(
-      takePayload.player === 'alice' &&
+      takePayload.player === aliceName &&
         takePayload.room === 'market' &&
         isRecord(takePayload.item) &&
         takePayload.item.id === 'bread',
@@ -203,6 +222,29 @@ async function main(): Promise<void> {
     assert(
       inventory.items.some((item) => item.id === 'bread'),
       `inventory is missing the bread: ${JSON.stringify(inventory.items)}`,
+    );
+
+    step('alice puts the bread back; bob receives item.dropped');
+    const bobSawDrop = bob.nextEvent(
+      (event) => event.event === 'item.dropped',
+      EVENT_TIMEOUT_MS,
+    );
+    const [dropResult, droppedEvent] = await Promise.all([
+      alice.call<DropResult>('game.drop', { item: 'bread' }),
+      bobSawDrop,
+    ]);
+    breadHolder = undefined;
+    assert(
+      dropResult.item.id === 'bread' && !dropResult.alreadyHere,
+      `unexpected drop result: ${JSON.stringify(dropResult)}`,
+    );
+    const dropPayload = payloadOf(droppedEvent);
+    assert(
+      dropPayload.player === aliceName &&
+        dropPayload.room === 'market' &&
+        isRecord(dropPayload.item) &&
+        dropPayload.item.id === 'bread',
+      `unexpected item.dropped payload: ${JSON.stringify(dropPayload)}`,
     );
 
     step('alice moves east; bob receives room.left');
@@ -220,7 +262,7 @@ async function main(): Promise<void> {
     );
     const leaveAgain = payloadOf(leftAgainEvent);
     assert(
-      leaveAgain.player === 'alice' &&
+      leaveAgain.player === aliceName &&
         leaveAgain.from === 'market' &&
         leaveAgain.to === 'smithy',
       `unexpected second room.left payload: ${JSON.stringify(leaveAgain)}`,
@@ -233,6 +275,13 @@ async function main(): Promise<void> {
       `unexpected smithy snapshot: ${JSON.stringify(look.room)}`,
     );
   } finally {
+    if (breadHolder !== undefined) {
+      // Alice has not left the market yet; the drop is a no-op if the take
+      // never committed.
+      await Promise.allSettled([
+        breadHolder.call('game.drop', { item: 'bread' }),
+      ]);
+    }
     await Promise.allSettled(
       clients.map((client) => client.call('game.logout')),
     );
