@@ -1,5 +1,14 @@
-import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative } from 'node:path';
 
 import * as wireCodes from './wire-codes.ts';
 import {
@@ -30,6 +39,70 @@ for (const value of Object.values(wireCodes)) {
   if (typeof value === 'string') {
     exportedCodeValues.add(value);
   }
+}
+
+const sourceRoot = dirname(import.meta.dir);
+const transpiler = new Bun.Transpiler({ loader: 'ts' });
+const javascript = new Bun.Transpiler({ loader: 'js' });
+const runtimeLoad =
+  /(?<![\p{ID_Continue}$])(import|require)\s*(?:\?\.\s*)?\(/gu;
+
+/**
+ * The callee of the first call in `code` that loads a module at runtime.
+ * Blanking a callee that is code breaks the parse, while the same text inside a
+ * string, template, regex or comment still parses, so the transpiler's own
+ * parser tells the two apart.
+ */
+function runtimeLoader(code: string): string | undefined {
+  for (const match of code.matchAll(runtimeLoad)) {
+    const [, callee] = match;
+    const blanked =
+      code.slice(0, match.index) +
+      '\0'.repeat(callee.length) +
+      code.slice(match.index + callee.length);
+    try {
+      javascript.transformSync(blanked);
+    } catch {
+      return callee;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The package sources `file` loads at runtime, itself included, resolved the
+ * way Bun resolves them. Type-only imports are erased, so they load nothing.
+ * The guarded graph is a leaf with no reason to load lazily, so any call that
+ * loads a module at runtime throws, whatever its specifier: `import()`, or
+ * `require()`, `module.require()` and `import.meta.require()`, optional calls
+ * (`?.()`) included. Loads that never spell such a call go unseen: an alias
+ * (`const load = require`), `createRequire(...)`, `globalThis['require']`,
+ * `new Function(...)`, or an indirect call such as `require.call(...)`,
+ * `(0, require)(...)` or `eval(...)`.
+ */
+function loadedSources(file: string, root = sourceRoot): Set<string> {
+  const loaded = new Set<string>();
+  const visit = (current: string): void => {
+    if (loaded.has(current)) {
+      return;
+    }
+    loaded.add(current);
+    const emitted = transpiler.transformSync(readFileSync(current, 'utf8'));
+    const callee = runtimeLoader(emitted);
+    if (callee !== undefined) {
+      throw new Error(
+        `${relative(root, current)} calls ${callee}() at runtime; the guard only follows static imports`,
+      );
+    }
+    for (const { path } of javascript.scanImports(emitted)) {
+      const resolved = Bun.resolveSync(path, dirname(current));
+      if (resolved.startsWith(`${root}/`)) {
+        visit(resolved);
+      }
+    }
+  };
+  visit(file);
+  return loaded;
 }
 
 describe('wire code table', () => {
@@ -73,16 +146,127 @@ describe('wire code table', () => {
     expect(new Set(codeValues).size).toBe(codeValues.length);
   });
 
-  test('wire-codes does not import dispatcher', () => {
+  test('wire-codes does not depend on dispatcher', () => {
     // The error types used to live in `dispatcher.ts` and be imported here,
     // while dispatcher imported the codes: a cycle that only worked because the
     // classes were used inside function bodies. Guard the direction that keeps
-    // the module a leaf.
-    const source = readFileSync(
-      new URL('./wire-codes.ts', import.meta.url),
-      'utf8',
+    // the module a leaf, whichever import path would reach dispatcher.
+    const entry = Bun.resolveSync('./wire-codes.ts', import.meta.dir);
+    const dispatcher = Bun.resolveSync(
+      '../server/dispatcher.ts',
+      import.meta.dir,
     );
-    expect(source).not.toContain('./dispatcher.ts');
+
+    expect([...loadedSources(entry)]).not.toContain(dispatcher);
+  });
+});
+
+describe('the dependency guard', () => {
+  let fixtures = '';
+  let made = 0;
+
+  beforeAll(() => {
+    fixtures = realpathSync(mkdtempSync(join(tmpdir(), 'wire-codes-guard-')));
+  });
+
+  afterAll(() => {
+    rmSync(fixtures, { recursive: true, force: true });
+  });
+
+  /**
+   * A package of its own, so a regression in the real sources fails only the
+   * test above: `shared/entry.ts` holds `source`, and `shared/relay.ts` reaches
+   * dispatcher by a specifier without an extension.
+   */
+  function fixture(source: string) {
+    made += 1;
+    const root = join(fixtures, String(made));
+    const files = {
+      'shared/entry.ts': source,
+      'shared/relay.ts': "import '../server/dispatcher';\n",
+      'server/dispatcher.ts': 'export class Dispatcher {}\n',
+    };
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    return {
+      root,
+      entry: join(root, 'shared/entry.ts'),
+      dispatcher: join(root, 'server/dispatcher.ts'),
+    };
+  }
+
+  test.each([
+    ['a re-export', "export { Dispatcher } from '../server/dispatcher.ts';"],
+    ['an extensionless import in a dependency', "import './relay.ts';"],
+  ])('sees dispatcher behind %s', (_name, source) => {
+    const { root, entry, dispatcher } = fixture(source);
+
+    expect([...loadedSources(entry, root)]).toContain(dispatcher);
+  });
+
+  test.each([
+    [
+      'a type-only import',
+      "import type { Dispatcher } from '../server/dispatcher.ts';",
+    ],
+    [
+      'comments',
+      '// import(target)\n/* require(target) */\n/*! import(target) */',
+    ],
+    [
+      'strings',
+      "export const probe = ['import(target)', `require(${String(1)})`];",
+    ],
+    [
+      'a Node builtin',
+      "import { readFileSync } from 'node:fs';\nexport { readFileSync };",
+    ],
+  ])('ignores %s', (_name, source) => {
+    const { root, entry } = fixture(source);
+
+    expect([...loadedSources(entry, root)]).toEqual([entry]);
+  });
+
+  test.each([
+    [
+      'a literal dynamic import',
+      "void import('../server/dispatcher.ts');",
+      'import',
+    ],
+    [
+      'a non-literal dynamic import',
+      "const target = '../server/dispatcher.ts';\nvoid import(target);",
+      'import',
+    ],
+    ['require()', "void require('../server/dispatcher.ts');", 'require'],
+    [
+      'require?.(), which Bun emits as require()',
+      "void require?.('../server/dispatcher.ts');",
+      'require',
+    ],
+    [
+      'module.require()',
+      "void module.require('../server/dispatcher.ts');",
+      'require',
+    ],
+    [
+      'import.meta.require()',
+      "void import.meta.require('../server/dispatcher.ts');",
+      'require',
+    ],
+    [
+      'import.meta.require?.()',
+      "void import.meta.require?.('../server/dispatcher.ts');",
+      'require',
+    ],
+  ])('refuses %s', (_name, source, callee) => {
+    const { root, entry } = fixture(source);
+
+    expect(() => loadedSources(entry, root)).toThrow(
+      `shared/entry.ts calls ${callee}()`,
+    );
   });
 });
 

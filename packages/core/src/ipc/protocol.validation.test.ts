@@ -113,6 +113,24 @@ describe('parseIpcMessage', () => {
     }
   });
 
+  test('rejects input whose accessor throws a value that refuses inspection', () => {
+    const thrown = new Proxy(new Error('hostile'), {
+      getPrototypeOf() {
+        throw new Error('prototype inspection escaped');
+      },
+    });
+    const raw = {
+      get type(): string {
+        throw thrown;
+      },
+    };
+
+    expect(parseIpcMessage(raw)).toEqual({
+      ok: false,
+      reason: expect.stringContaining('failed unexpectedly'),
+    });
+  });
+
   test('describes what it received so the reason is diagnosable', () => {
     expect(rejectionReason(null)).toContain('null');
     expect(rejectionReason('hello')).toContain('string "hello"');
