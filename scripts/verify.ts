@@ -1,159 +1,39 @@
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, normalize, relative, resolve } from 'node:path';
-import { LanguageVariant, SyntaxKind } from 'typescript/unstable/ast';
-import { createScanner } from 'typescript/unstable/ast/scanner';
-
-interface CommandResult {
-  exitCode: number | null;
-  durationMs: number;
-  output: string;
-  stdout: string;
-}
-
-interface Change {
-  path: string;
-  status: string;
-}
-
-interface Counts {
-  pass: number;
-  fail: number;
-  skipped: number;
-}
-
-const credentialNames =
-  String.raw`pass(?:word|wd)|p` +
-  String.raw`wd|sec` +
-  String.raw`ret|to` +
-  String.raw`ken|api[_-]?key`;
+import {
+  asError,
+  command,
+  errorText,
+  excerpt,
+  gitCommand,
+  redact,
+} from './verify/command.ts';
+import {
+  isRecord,
+  manifestAt,
+  missingDependencies,
+} from './verify/environment.ts';
+import { parseCounts } from './verify/gates.ts';
+import type { Counts } from './verify/gates.ts';
+import { scan } from './verify/scan.ts';
+import {
+  changeLabel,
+  errorCode,
+  parseStatus,
+  pathState,
+  worktreeChanges,
+} from './verify/snapshot.ts';
+import type { Snapshot } from './verify/snapshot.ts';
 
 const usage = `用法: bun scripts/verify.ts [--expect a.ts,b.ts] [--expect-file 清单路径] [--allow-unverified] [--test-paths scripts,packages/example]
 路径相对 Git 根目录；清单每行一个路径；空清单或 --expect '' 表示预期无改动。
 预期清单须由协调者提供；工具无法独立验证其可信性。
 含暂存改动的路径必须与工作树一致，否则拒绝通过；扫描与门禁使用工作树。
+门禁前后各取一次快照（HEAD、改动集合及改动路径的类型、执行位与内容）；自身调用 Git 时关闭追踪输出，git status 仍有诊断输出即视为枚举不完整；快照不完整、无法读取或前后不一致时拒绝通过并提示重新核验。
 扫描相对 HEAD 的新增行，未跟踪文件视为全部新增；凭据检查原文，类型及测试标记只检查代码，抑制指令不检查字符串；条件跳过逐项列为未验证，凭据片段脱敏。
-默认未验证项也退出 1；--allow-unverified 仅接受明确列出的未验证，不放行扫描命中、预期偏差、门禁失败或计数解析失败。
+默认未验证项也退出 1；--allow-unverified 仅接受明确列出的未验证，不放行扫描命中、预期偏差、门禁失败、计数解析失败或工作树复核未通过。
 默认执行既有 test 脚本；--test-paths 仅运行指定路径，并将未运行全仓测试列为未验证。
 不安装依赖、不修改文件；参数错误退出 2。`;
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function redact(text: string): string {
-  return Bun.stripANSI(text)
-    .replaceAll(
-      /-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g,
-      '[PRIVATE KEY 已隐藏]',
-    )
-    .replaceAll(/([a-z][a-z\d+.-]*:\/\/)[^\s/@]+:[^\s/@]*@/gi, '$1[已隐藏]@')
-    .replaceAll(
-      new RegExp(
-        String.raw`(\b[\w-]*(?:` +
-          credentialNames +
-          String.raw`)[\w-]*["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;]+)`,
-        'gi',
-      ),
-      '$1[已隐藏]',
-    );
-}
-
-async function command(cwd: string, argv: string[]): Promise<CommandResult> {
-  const started = performance.now();
-  try {
-    const child = Bun.spawn(argv, {
-      cwd,
-      env: {
-        ...process.env,
-        NO_COLOR: '1',
-        FORCE_COLOR: '0',
-        GIT_OPTIONAL_LOCKS: '0',
-      },
-      stdin: 'ignore',
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    return {
-      exitCode,
-      durationMs: Math.round(performance.now() - started),
-      stdout,
-      output: stdout + '\n' + stderr,
-    };
-  } catch (error) {
-    return {
-      exitCode: null,
-      durationMs: Math.round(performance.now() - started),
-      stdout: '',
-      output: errorText(error),
-    };
-  }
-}
-
-function excerpt(output: string): string {
-  const lines = redact(output).trim().split('\n');
-  const selected = new Set<number>();
-  for (let index = 0; index < Math.min(6, lines.length); index++)
-    selected.add(index);
-  for (
-    let index = Math.max(0, lines.length - 18);
-    index < lines.length;
-    index++
-  ) {
-    selected.add(index);
-  }
-  let keyLines = 0;
-  for (let index = 0; index < lines.length && keyLines < 16; index++) {
-    if (
-      /error|fail|warn|未验证|not found|cannot|expected|received/i.test(
-        lines[index],
-      )
-    ) {
-      selected.add(index);
-      keyLines++;
-    }
-  }
-  return [...selected]
-    .toSorted((left, right) => left - right)
-    .map((index) => `  ${lines[index].slice(0, 500)}`)
-    .join('\n');
-}
-
-function parseStatus(output: string): Change[] {
-  const records = output.split('\0');
-  const changes = new Map<string, string>();
-  for (let index = 0; index < records.length; index++) {
-    const record = records[index];
-    if (record === '') continue;
-    if (record.length < 4 || record[2] !== ' ')
-      throw new Error('无法解析 Git porcelain');
-    const status = record.slice(0, 2);
-    changes.set(record.slice(3), status);
-    if (/[RC]/.test(status)) {
-      const previous = records[++index];
-      if (!previous) throw new Error('无法解析重命名源路径');
-      if (status.includes('R')) changes.set(previous, 'D ');
-    }
-  }
-  return [...changes]
-    .map(([path, status]) => ({ path, status }))
-    .toSorted((left, right) =>
-      left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
-    );
-}
-
-function changeLabel(status: string): string {
-  if (status === '??') return '未跟踪';
-  if (status.includes('U') || status === 'AA' || status === 'DD') return '冲突';
-  if (status.includes('D')) return '已删除';
-  if (status.includes('R')) return '重命名目标';
-  if (status.includes('A')) return '新增（已暂存）';
-  return '已修改';
-}
 
 function expectedPath(root: string, value: string): string {
   const path = normalize(value);
@@ -213,316 +93,6 @@ function options(args: string[]): {
   return { paths, files, testPaths, configured, allowUnverified };
 }
 
-function parseCounts(output: string): Counts | null {
-  const text = Bun.stripANSI(output).replaceAll('\r', '');
-  const summaries = [
-    ...text.matchAll(/^Ran (\d+) tests? across \d+ files?\..*$/gm),
-  ];
-  const summary = summaries.at(-1);
-  if (!summary) return null;
-  const before = text.slice(0, summary.index);
-  const block = before.slice(before.lastIndexOf('\n\n') + 2);
-  const counts: Counts = { pass: 0, fail: 0, skipped: 0 };
-  const seen = new Set<string>();
-  for (const match of block.matchAll(/^\s*(\d+) (pass|fail|skip)\s*$/gm)) {
-    const kind = match[2];
-    if (seen.has(kind)) return null;
-    seen.add(kind);
-    if (kind === 'pass') counts.pass = Number(match[1]);
-    if (kind === 'fail') counts.fail = Number(match[1]);
-    if (kind === 'skip') counts.skipped = Number(match[1]);
-  }
-  if (!seen.has('pass') || !seen.has('fail')) return null;
-  if (counts.pass + counts.fail + counts.skipped !== Number(summary[1]))
-    return null;
-  return counts;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function manifestAt(path: string): Record<string, unknown> {
-  const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
-  if (!isRecord(value)) throw new Error('package.json 不是对象');
-  return value;
-}
-
-function missingDependencies(
-  root: string,
-  manifest: Record<string, unknown>,
-): string[] {
-  const missing: string[] = [];
-  if (!existsSync(join(root, 'node_modules'))) missing.push('node_modules');
-  for (const group of ['dependencies', 'devDependencies']) {
-    const dependencies = manifest[group];
-    if (!isRecord(dependencies)) continue;
-    for (const name of Object.keys(dependencies).toSorted()) {
-      if (!existsSync(join(root, 'node_modules', name, 'package.json')))
-        missing.push(name);
-    }
-  }
-  return missing;
-}
-
-const scanRules = [
-  {
-    id: 'credential',
-    view: 'raw',
-    pattern: new RegExp(
-      String.raw`(?:` +
-        credentialNames +
-        String.raw`)["']?\s*[:=]|-----BEGIN [^-\r\n]*PRIVATE KEY-----|[a-z][a-z\d+.-]*:\/\/[^\s/@]+:[^\s/@]*@`,
-      'gi',
-    ),
-  },
-  {
-    id: 'type-escape',
-    view: 'code',
-    pattern:
-      /:\s*any\b|\bas\s+any\b|<\s*any\s*>|\bany\[\]|\bArray<\s*any\s*>|\bRecord<[^>]*\bany\b/g,
-  },
-  {
-    id: 'suppression',
-    view: 'directives',
-    pattern:
-      /@ts-(?:ignore|expect-error|nocheck)\b|(?:eslint|oxlint)-disable\b|(?:biome|prettier)-ignore\b/g,
-  },
-  {
-    id: 'test-marker',
-    view: 'code',
-    pattern: /\.\s*(?:skip|only)\s*\(/g,
-  },
-  {
-    id: 'conditional-test',
-    view: 'code',
-    pattern: /\.\s*skipIf\s*\(/g,
-  },
-] as const;
-
-function scanViews(text: string) {
-  const literals: [number, number][] = [];
-  const comments: [number, number][] = [];
-  const scanner = createScanner(false, LanguageVariant.Standard, text);
-  // 只在明确可开始表达式的位置重扫正则，避免将除法右侧的真实代码隐藏。
-  const expressionStarts = new Set([
-    SyntaxKind.Unknown,
-    SyntaxKind.EqualsToken,
-    SyntaxKind.OpenParenToken,
-    SyntaxKind.OpenBracketToken,
-    SyntaxKind.CommaToken,
-    SyntaxKind.ColonToken,
-    SyntaxKind.ReturnKeyword,
-    SyntaxKind.ThrowKeyword,
-    SyntaxKind.EqualsGreaterThanToken,
-    SyntaxKind.QuestionToken,
-    SyntaxKind.ExclamationToken,
-    SyntaxKind.BarBarToken,
-    SyntaxKind.AmpersandAmpersandToken,
-    SyntaxKind.QuestionQuestionToken,
-    SyntaxKind.SemicolonToken,
-  ]);
-  const templates: number[] = [];
-  let braces = 0;
-  let previous = SyntaxKind.Unknown;
-  for (
-    let kind = scanner.scan();
-    kind !== SyntaxKind.EndOfFile;
-    kind = scanner.scan()
-  ) {
-    // Markdown 的裸井号需要显式重扫，否则该词法接口会返回零长度标记。
-    if (
-      kind === SyntaxKind.PrivateIdentifier &&
-      scanner.getTokenEnd() === scanner.getTokenStart()
-    ) {
-      kind = scanner.reScanHashToken();
-    }
-    if (kind === SyntaxKind.SlashToken && expressionStarts.has(previous)) {
-      kind = scanner.reScanSlashToken();
-    }
-    if (kind === SyntaxKind.CloseBraceToken && templates.at(-1) === braces) {
-      kind = scanner.reScanTemplateToken(false);
-      if (kind === SyntaxKind.TemplateTail) templates.pop();
-    } else if (kind === SyntaxKind.OpenBraceToken) {
-      braces++;
-    } else if (kind === SyntaxKind.CloseBraceToken) {
-      braces--;
-    }
-    if (kind === SyntaxKind.TemplateHead) templates.push(braces);
-    if (
-      kind === SyntaxKind.StringLiteral ||
-      kind === SyntaxKind.RegularExpressionLiteral ||
-      kind === SyntaxKind.NoSubstitutionTemplateLiteral ||
-      kind === SyntaxKind.TemplateHead ||
-      kind === SyntaxKind.TemplateMiddle ||
-      kind === SyntaxKind.TemplateTail
-    ) {
-      literals.push([scanner.getTokenStart(), scanner.getTokenEnd()]);
-    }
-    if (
-      kind === SyntaxKind.SingleLineCommentTrivia ||
-      kind === SyntaxKind.MultiLineCommentTrivia
-    ) {
-      comments.push([scanner.getTokenStart(), scanner.getTokenEnd()]);
-    }
-    if (
-      kind < SyntaxKind.FirstTriviaToken ||
-      kind > SyntaxKind.LastTriviaToken
-    ) {
-      previous = kind;
-    }
-  }
-  const mask = (spans: [number, number][]): string => {
-    let position = 0;
-    const parts: string[] = [];
-    for (const [start, end] of spans.toSorted(
-      (left, right) => left[0] - right[0],
-    )) {
-      parts.push(
-        text.slice(position, start),
-        text.slice(start, end).replaceAll(/[^\r\n]/g, ' '),
-      );
-      position = end;
-    }
-    parts.push(text.slice(position));
-    return parts.join('');
-  };
-  const starts = [0];
-  for (const match of text.matchAll(/\n/g)) starts.push(match.index + 1);
-  const location = (position: number) => {
-    let low = 0;
-    let high = starts.length;
-    while (low + 1 < high) {
-      const middle = Math.floor((low + high) / 2);
-      if (starts[middle] <= position) low = middle;
-      else high = middle;
-    }
-    return { line: low + 1, column: position - starts[low] + 1 };
-  };
-  return {
-    raw: text,
-    code: mask([...literals, ...comments]),
-    directives: mask(literals),
-    location,
-  };
-}
-
-async function scan(
-  root: string,
-  changes: Change[],
-): Promise<{
-  lines: string[];
-  unverified: string[];
-  hits: number;
-  failed: boolean;
-}> {
-  const lines: string[] = [];
-  const unverified: string[] = [];
-  let failed = false;
-  let hits = 0;
-  const diffs = new Map(
-    await Promise.all(
-      changes
-        .filter((change) => change.status !== '??')
-        .map(
-          async (change) =>
-            [
-              change.path,
-              await command(root, [
-                'git',
-                '--literal-pathspecs',
-                '--no-pager',
-                'diff',
-                '--no-ext-diff',
-                '--no-textconv',
-                '--no-color',
-                '--text',
-                '--unified=0',
-                '--no-renames',
-                'HEAD',
-                '--',
-                change.path,
-              ]),
-            ] as const,
-        ),
-    ),
-  );
-  for (const change of changes) {
-    const label = JSON.stringify(change.path);
-    try {
-      const path = join(root, change.path);
-      if (!existsSync(path) && change.status.includes('D')) {
-        lines.push(`- ${label}: 已删除，无新增行可扫描`);
-        continue;
-      }
-      const info = lstatSync(path);
-      if (!info.isFile() || info.isSymbolicLink())
-        throw new Error('不是普通文件（不跟随符号链接）');
-      const bytes = readFileSync(path);
-      if (bytes.includes(0)) throw new Error('二进制文件');
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      const sourceLines = text.split('\n');
-      const additions = new Set<number>();
-      if (change.status === '??') {
-        for (const index of sourceLines.keys()) additions.add(index + 1);
-      } else {
-        const diff = diffs.get(change.path);
-        if (diff === undefined || diff.exitCode !== 0) {
-          failed = true;
-          lines.push(
-            `- ${label}: 差异读取失败 — ${diff?.output ?? '缺少文件差异结果'}`,
-          );
-          continue;
-        }
-        let number: number | undefined;
-        for (const line of diff.stdout.split('\n')) {
-          const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-          if (hunk) {
-            number = Number(hunk[1]);
-          } else if (number !== undefined && line.startsWith('+')) {
-            additions.add(number++);
-          } else if (number !== undefined && line.startsWith(' ')) {
-            number++;
-          }
-        }
-      }
-      const views = scanViews(text);
-      for (const rule of scanRules) {
-        for (const match of views[rule.view].matchAll(rule.pattern)) {
-          const start = views.location(match.index);
-          const last = views.location(match.index + match[0].length - 1).line;
-          let number = start.line;
-          while (number <= last && !additions.has(number)) number++;
-          if (number > last) continue;
-          const line = sourceLines[number - 1];
-          const sensitive = new RegExp(scanRules[0].pattern.source, 'i').test(
-            line,
-          );
-          const snippet =
-            rule.id === 'credential'
-              ? `${match[0].includes('://') ? '连接串' : match[0].includes('PRIVATE KEY') ? '私钥块' : match[0]} [该行内容已隐藏]`
-              : sensitive
-                ? '[该行内容已隐藏]'
-                : redact(line).trim().slice(0, 240);
-          if (rule.id === 'conditional-test') {
-            const detail = `${label}:${number}:${number === start.line ? start.column : 1} [conditional-test] 条件跳过: ${snippet} — 静态扫描未求值，是否执行及覆盖未验证（合法门控，不是违规）`;
-            unverified.push(detail);
-            lines.push(`- ${detail}`);
-          } else {
-            hits++;
-            lines.push(`- ${label}:${number} [${rule.id}] ${snippet}`);
-          }
-        }
-      }
-    } catch (error) {
-      const detail = `${label}: 未验证 — ${errorText(error)}`;
-      unverified.push(detail);
-      lines.push(`- ${detail}`);
-    }
-  }
-  return { lines, unverified, hits, failed };
-}
-
 async function verify(args: string[]): Promise<number> {
   if (args.length === 1 && args[0] === '--help') {
     process.stdout.write(usage + '\n');
@@ -542,8 +112,7 @@ async function verify(args: string[]): Promise<number> {
   ];
   const unverified: string[] = [];
   let failed = false;
-  const rootResult = await command(process.cwd(), [
-    'git',
+  const rootResult = await gitCommand(process.cwd(), [
     'rev-parse',
     '--show-toplevel',
   ]);
@@ -564,13 +133,55 @@ async function verify(args: string[]): Promise<number> {
     return 2;
   }
   const git = (...argv: string[]) =>
-    command(root, ['git', '--no-pager', '-c', 'color.ui=false', ...argv]);
+    gitCommand(root, ['--no-pager', '-c', 'color.ui=false', ...argv]);
+  const snapshot = async (): Promise<Snapshot> => {
+    const [head, status] = await Promise.all([
+      git('rev-parse', 'HEAD'),
+      git('status', '--porcelain', '-uall', '-z'),
+    ]);
+    for (const [label, result] of [
+      ['git rev-parse HEAD', head],
+      ['git status --porcelain -uall -z', status],
+    ] as const) {
+      if (result.exitCode !== 0)
+        throw new Error(
+          `${label}: exit=${result.exitCode ?? '未启动'}\n${excerpt(result.output)}`,
+        );
+    }
+    // Git 跳过打不开的目录和 lstat 失败的已跟踪路径时只写诊断且退出 0；诊断文案随 locale 变化、不全带 warning 前缀，所以任何诊断都视为枚举不完整。
+    if (status.stderr.trim() !== '')
+      throw new Error(
+        `git status --porcelain -uall -z: 不能确认改动集合完整（exit=0，但 Git 输出了以下诊断）\n${excerpt(status.stderr)}`,
+      );
+    const changes = parseStatus(status.stdout);
+    const states = new Map<string, string>();
+    const unreadable: string[] = [];
+    for (const change of changes) {
+      try {
+        states.set(
+          change.path,
+          `${change.status} ${pathState(join(root, change.path))}`,
+        );
+      } catch (error) {
+        unreadable.push(
+          `${JSON.stringify(change.path)}（${errorCode(error) ?? '读取失败'}）`,
+        );
+      }
+    }
+    return { head: head.stdout.trim(), changes, states, unreadable };
+  };
+  // 改动集合取自这份快照，扫描、比对与门禁后复核面对同一起点，中间没有未覆盖的空档。
+  const initial = await snapshot().catch(asError);
   report.push('\n## 改动范围');
-  let changes: Change[] | null = null;
+  const changes = initial instanceof Error ? null : initial.changes;
+  if (initial instanceof Error) {
+    failed = true;
+    report.push(`改动集合: 未验证 — ${initial.message}`);
+  } else {
+    report.push(`\ngit rev-parse HEAD:\n${initial.head}`);
+  }
   const scopeCommands = [
-    ['rev-parse', 'HEAD'],
     ['status', '--porcelain', '-uall'],
-    ['status', '--porcelain', '-uall', '-z'],
     ['diff', '--stat'],
     ['diff', 'HEAD', '--stat'],
     ['diff', 'HEAD', '--numstat', '-z'],
@@ -588,14 +199,7 @@ async function verify(args: string[]): Promise<number> {
       );
       continue;
     }
-    if (argv.at(-1) === '-z' && argv[0] === 'status') {
-      try {
-        changes = parseStatus(result.stdout);
-      } catch (error) {
-        failed = true;
-        report.push(`范围解析: 未验证 — ${errorText(error)}`);
-      }
-    } else if (argv.includes('--numstat')) {
+    if (argv.includes('--numstat')) {
       let added = 0;
       let deleted = 0;
       let binary = 0;
@@ -692,7 +296,8 @@ async function verify(args: string[]): Promise<number> {
     failed = true;
     report.push(`依赖清单读取失败 — ${errorText(error)}`);
   }
-  const databaseReady = (process.env.MUD_TEST_POSTGRES_URL ?? '').trim() !== '';
+  // 与 PostgreSQL 测试的 skipIf 条件一致：纯空白也算已设置。
+  const databaseReady = (process.env.MUD_TEST_POSTGRES_URL ?? '') !== '';
   report.push(
     databaseReady
       ? 'PostgreSQL: MUD_TEST_POSTGRES_URL 已设置（不输出值；连通性由测试判定）'
@@ -840,6 +445,45 @@ async function verify(args: string[]): Promise<number> {
   const counts = await runGate('test');
   report.push('\n## 暂存一致性（门禁后）');
   await checkStagedWorktree();
+  report.push('\n## 工作树复核（门禁后）');
+  const final = await snapshot().catch(asError);
+  let recheckFailure: string | null = null;
+  if (
+    initial instanceof Error ||
+    final instanceof Error ||
+    initial.unreadable.length > 0 ||
+    final.unreadable.length > 0
+  ) {
+    failed = true;
+    recheckFailure = '无法完整复核工作树，处理所列原因后重新核验';
+    for (const [label, state] of [
+      ['核验开始时', initial],
+      ['门禁后', final],
+    ] as const) {
+      if (state instanceof Error)
+        report.push(
+          `工作树复核: 未验证 — ${label}的状态不可用 — ${state.message}`,
+        );
+      else if (state.unreadable.length > 0)
+        report.push(
+          `工作树复核: 未验证 — ${label}无法读取 ${state.unreadable.join('、')}，不能确认内容未变`,
+        );
+    }
+  } else {
+    const changed = worktreeChanges(initial, final);
+    if (changed.length > 0) {
+      failed = true;
+      recheckFailure = '核验期间工作树发生变化，请重新核验';
+      report.push(
+        '工作树复核: 未通过 — 核验期间工作树发生变化，本报告不代表当前内容，请重新核验',
+        ...changed.map((item) => `- 变化: ${item}`),
+      );
+    } else {
+      report.push(
+        '工作树复核: 通过（HEAD、改动集合及改动路径的类型、执行位与内容和核验开始时一致）',
+      );
+    }
+  }
   report.push('\n## 测试计数汇总');
   report.push(
     counts === null
@@ -861,11 +505,13 @@ async function verify(args: string[]): Promise<number> {
   const exitCode =
     failed || (unverified.length > 0 && !config.allowUnverified) ? 1 : 0;
   const conclusion =
-    exitCode !== 0
-      ? '未通过（存在失败、偏差或未接受的未验证项）'
-      : unverified.length > 0
-        ? '有条件通过（接受未验证项，不代表已验证）'
-        : '已验证';
+    recheckFailure !== null
+      ? `未通过（${recheckFailure}）`
+      : exitCode !== 0
+        ? '未通过（存在失败、偏差或未接受的未验证项）'
+        : unverified.length > 0
+          ? '有条件通过（接受未验证项，不代表已验证）'
+          : '已验证';
   report.push(`\n结论: ${conclusion}；exit=${exitCode}`);
   process.stdout.write(redact(report.join('\n')) + '\n');
   return exitCode;

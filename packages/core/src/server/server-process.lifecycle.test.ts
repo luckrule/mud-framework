@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
+import { withDeadline } from 'mud-framework-test-support';
+
 import { createProcessChannel } from '../ipc/bun-child.ts';
 import type { IpcChannel } from '../ipc/channel.ts';
 import { createInMemoryChannelPair } from '../ipc/channel.ts';
@@ -15,6 +17,7 @@ import {
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import {
   echoRegistration,
+  fieldsOf,
   parseLine,
   requestMessage,
   results,
@@ -41,6 +44,47 @@ describe('createProcessChannel singleton', () => {
     );
   });
 });
+
+/**
+ * A running Server whose link close always throws, as an injected channel
+ * may. `readParentPid` turns on the parent-liveness poll.
+ */
+function serverWithRefusingClose(readParentPid?: () => number) {
+  const [portal, serverChannel] = createInMemoryChannelPair();
+  portal.onMessage((raw) => {
+    if (isRecord(raw) && raw.type === 'prepared') {
+      portal.send({ type: 'activate' });
+    }
+  });
+  const lines: string[] = [];
+  let closes = 0;
+  const channel: IpcChannel = {
+    send: (message) => serverChannel.send(message),
+    onMessage: (handler) => serverChannel.onMessage(handler),
+    onClose: (handler) => serverChannel.onClose(handler),
+    close: (reason) => {
+      closes += 1;
+      serverChannel.close(reason);
+      throw new Error('the portal link refused to close');
+    },
+  };
+  const done = runServerProcessWithTestOptions({
+    createBackend: () => new MemoryStorageBackend(),
+    extensions: [{ name: 'echo', register: echoRegistration }],
+    timeoutMs: 1000,
+    logger: createJsonLogger({ sink: (line) => lines.push(line) }),
+    channel,
+    parentCheckIntervalMs: readParentPid === undefined ? 0 : 5,
+    readParentPid,
+  });
+  portal.send({ type: 'hello' });
+  return {
+    portal,
+    done,
+    logs: () => lines.map(parseLine),
+    closes: () => closes,
+  };
+}
 
 describe('runServerProcess lifecycle', () => {
   test('rejects when the link closes without shutdown', async () => {
@@ -179,52 +223,72 @@ describe('runServerProcess lifecycle', () => {
   });
 
   test('a throwing channel close during abort still rejects run() instead of hanging', async () => {
-    const [portal, serverChannel] = createInMemoryChannelPair();
-    portal.onMessage((raw) => {
-      if (isRecord(raw) && raw.type === 'prepared') {
-        portal.send({ type: 'activate' });
-      }
-    });
-    const lines: string[] = [];
-    const closingChannel: IpcChannel = {
-      send: (message) => serverChannel.send(message),
-      onMessage: (handler) => serverChannel.onMessage(handler),
-      onClose: (handler) => serverChannel.onClose(handler),
-      close: (reason) => {
-        serverChannel.close(reason);
-        // The injected channel is outside code: a close that throws must not
-        // leave `completion` unsettled while every caller used `void abort`.
-        throw new Error('the portal link refused to close');
-      },
-    };
-    const done = runServerProcessWithTestOptions({
-      createBackend: () => new MemoryStorageBackend(),
-      extensions: [{ name: 'echo', register: echoRegistration }],
-      timeoutMs: 1000,
-      logger: createJsonLogger({ sink: (line) => lines.push(line) }),
-      channel: closingChannel,
-      parentCheckIntervalMs: 0,
-    });
-    portal.send({ type: 'hello' });
+    // The parent is gone but the link is still open, so the abort's own close
+    // is the one that has to end the process.
+    let parentPid = 1000;
+    const server = serverWithRefusingClose(() => parentPid);
     await tick();
 
-    portal.close('portal died');
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const bounded = new Promise<'timeout'>((resolve) => {
-      timer = setTimeout(() => resolve('timeout'), 500);
-    });
-    const outcome = await Promise.race([rejectionOf(done), bounded]);
-    clearTimeout(timer);
+    parentPid = 2000;
+    const error = await withDeadline(
+      rejectionOf(server.done),
+      1000,
+      'run() did not settle after a throwing channel close',
+    );
 
-    if (outcome === 'timeout') {
-      throw new Error('run() did not settle after a throwing channel close');
-    }
-    expect(outcome).toBeInstanceOf(ServerChannelClosedError);
-    const logged = lines
-      .map(parseLine)
-      .filter((line) => line.code === 'ABORT_CHANNEL_CLOSE_FAILED');
-    expect(logged).toHaveLength(1);
+    expect(error).toBeInstanceOf(ServerChannelClosedError);
+    const logged = server
+      .logs()
+      .filter((line) => line.code === 'IPC_CLOSE_FAILED');
+    expect(logged).toEqual([
+      expect.objectContaining({ level: 'error', stage: 'abort' }),
+    ]);
+    expect(fieldsOf(logged[0])).toEqual(['code', 'reason', 'stage']);
     expect(logged[0]?.reason).toContain('refused to close');
+  });
+
+  test('does not close a link Portal closed before the abort', async () => {
+    const server = serverWithRefusingClose();
+    await tick();
+
+    server.portal.close('portal died');
+    const error = await withDeadline(
+      rejectionOf(server.done),
+      1000,
+      'run() did not settle after the link closed',
+    );
+
+    expect(error).toBeInstanceOf(ServerChannelClosedError);
+    // Closing it again could only report a failure that did not happen.
+    expect(server.closes()).toBe(0);
+    expect(
+      server.logs().filter((line) => line.code === 'IPC_CLOSE_FAILED'),
+    ).toEqual([]);
+  });
+
+  test('a throwing channel close at the end of a shutdown still resolves run()', async () => {
+    const server = serverWithRefusingClose();
+    await tick();
+
+    server.portal.send({ type: 'shutdown', timeoutMs: 1000 });
+    await withDeadline(
+      server.done,
+      1000,
+      'run() did not resolve after a throwing channel close',
+    );
+
+    const logs = server.logs();
+    const failures = logs.filter((line) => line.code === 'IPC_CLOSE_FAILED');
+    expect(failures).toEqual([
+      expect.objectContaining({ level: 'error', stage: 'shutdown' }),
+    ]);
+    expect(fieldsOf(failures[0])).toEqual(['code', 'reason', 'stage']);
+    // A link that would not close is not the shutdown flow failing: the flow
+    // still ends the way an orderly shutdown does.
+    expect(logs.filter((line) => line.code === 'SHUTDOWN_FAILED')).toEqual([]);
+    expect(
+      logs.filter((line) => line.msg === 'server process stopped'),
+    ).toHaveLength(1);
   });
 
   test('aborts when the parent process is gone', async () => {

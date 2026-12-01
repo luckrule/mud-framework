@@ -1,4 +1,4 @@
-import type { ServerExitInfo, SpawnedServer } from '../../ipc/spawn-port.ts';
+import type { ServerExitStatus, SpawnedServer } from '../../ipc/spawn-port.ts';
 import type { Logger } from '../../logging/types.ts';
 import { EXIT_WAIT_TIMEOUT_MS } from '../../shared/budget.ts';
 import { settleWithin } from '../../shared/timeout.ts';
@@ -78,10 +78,9 @@ export function attachServer(
     handlers.onMessage(raw);
   });
   server.channel.onClose((reason) => {
-    // The exit event may already have happened: `exited` resolves on the same
-    // tick, but its continuation is a microtask and this callback is
-    // synchronous, so the promise is not readable yet. The synchronous view
-    // is what keeps the real exit code in the crash line instead of a null.
+    // The exit may already be recorded while `exited` is still pending, so the
+    // synchronous view is what keeps the real exit code in the crash line
+    // instead of a null.
     const recorded = server.lastExit();
     if (recorded?.observed === true) {
       server.exited = true;
@@ -97,7 +96,7 @@ export function attachServer(
     // `exited` resolves with `observed: false` rather than rejecting, so a
     // failed waitpid still reaches the same handling path. The catch is for a
     // spawn implementation that rejects instead.
-    const info = await server.exitPromise.catch((): ServerExitInfo => ({
+    const info = await server.exitPromise.catch((): ServerExitStatus => ({
       code: null,
       signal: null,
       observed: false,
@@ -140,7 +139,7 @@ export async function waitForExit(
     return true;
   }
   const outcome = await settleWithin(
-    server.exitPromise.catch((): ServerExitInfo => ({
+    server.exitPromise.catch((): ServerExitStatus => ({
       code: null,
       signal: null,
       observed: false,

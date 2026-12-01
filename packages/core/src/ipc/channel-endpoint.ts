@@ -1,5 +1,5 @@
 import type { IpcChannel } from './channel.ts';
-import { IpcChannelClosedError } from './channel.ts';
+import { createInbox, IpcChannelClosedError } from './channel.ts';
 import type { IpcMessage } from './protocol.ts';
 
 export interface EndpointChannelOptions {
@@ -43,11 +43,10 @@ export function createEndpointChannel(
   options: EndpointChannelOptions,
 ): EndpointChannel {
   let closedReason: string | undefined;
-  let messageHandler: ((message: unknown) => void) | undefined;
   let closeHandler: ((reason: string) => void) | undefined;
   let closeNotified = false;
   let locallyClosed = false;
-  const pending: unknown[] = [];
+  const inbox = createInbox();
 
   function notifyClose(): void {
     if (closeHandler === undefined || closeNotified) {
@@ -74,21 +73,10 @@ export function createEndpointChannel(
       options.send(message);
     },
     receive(message: unknown): void {
-      if (closedReason !== undefined) {
-        return;
-      }
-      if (messageHandler === undefined) {
-        pending.push(message);
-        return;
-      }
-      messageHandler(message);
+      inbox.push(message);
     },
     onMessage(handler: (message: unknown) => void): void {
-      messageHandler = handler;
-      const queued = pending.splice(0);
-      for (const message of queued) {
-        handler(message);
-      }
+      inbox.setHandler(handler);
     },
     onClose(handler: (reason: string) => void): void {
       closeHandler = handler;
@@ -99,7 +87,7 @@ export function createEndpointChannel(
         return;
       }
       closedReason = reason;
-      pending.length = 0;
+      inbox.close();
       notifyClose();
     },
     close(reason?: string): void {
@@ -109,7 +97,7 @@ export function createEndpointChannel(
       locallyClosed = true;
       options.onLocalClose?.();
       closedReason = reason ?? options.defaultCloseReason;
-      pending.length = 0;
+      inbox.close();
       try {
         options.disconnect();
       } catch {

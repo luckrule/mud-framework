@@ -1,5 +1,5 @@
 import type { IpcChannel } from '../../ipc/channel.ts';
-import type { ServerExitInfo } from '../../ipc/spawn-port.ts';
+import type { ServerExitStatus } from '../../ipc/spawn-port.ts';
 import type { IpcHealthStatus } from './executor-health.ts';
 
 export interface ServerState {
@@ -11,13 +11,10 @@ export interface ServerState {
    * replacement is spawned, because SIGKILL returning does not mean the process
    * released its storage yet.
    */
-  readonly exitPromise: Promise<ServerExitInfo>;
+  readonly exitPromise: Promise<ServerExitStatus>;
   /** Synchronous view of the exit, for the channel-close path. */
-  readonly lastExit: () => ServerExitInfo | undefined;
-  /**
-   * Live captured stderr, readable before the exit is recorded. Needed by a
-   * failure path that kills the process it was waiting on.
-   */
+  readonly lastExit: () => ServerExitStatus | undefined;
+  /** The spawn's `stderrTail()`, the only source of its captured stderr. */
   readonly stderrTail?: () => readonly string[] | undefined;
   handshakePhase: 'awaiting-prepared' | 'prepared' | 'awaiting-ready' | 'ready';
   ready: boolean;

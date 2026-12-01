@@ -2,17 +2,20 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import {
-  isProcessAlive,
-  sleep,
-  withDeadline,
-} from 'mud-framework-test-support';
+import { isProcessAlive, withDeadline } from 'mud-framework-test-support';
 
 import { GameClient } from '../../examples/game-slice/src/client-lib.ts';
 import type { GameEvent } from '../../examples/game-slice/src/client-lib.ts';
 import { messageOf } from '../../packages/core/src/shared/validation.ts';
 import { environmentLine } from '../environment.ts';
 import { portalStopFailed, shouldRemoveDataDir } from './cleanup.ts';
+import {
+  measureRestart,
+  restartProbe,
+  restartReport,
+  restartSection,
+} from './restart.ts';
+import type { RestartOutcome } from './restart.ts';
 import {
   envInt,
   envIntList,
@@ -32,8 +35,9 @@ import type { LatencyStats, PortalHandle } from './support.ts';
  * this process spawns `examples/game-slice/src/portal.ts`, which spawns the
  * Server, so every number includes the WebSocket hop, the Portal's routing, the
  * IPC hop and the SQLite transaction. Nothing asserts a threshold; performance
- * never fails the run. A scenario's own wire failure still does, because then
- * the benchmark did not measure what it claims to.
+ * never fails the run. A scenario's own wire failure, a SIGKILL that cannot be
+ * sent to a live Server, or a killed Server whose recovery is never observed,
+ * still does, because then the benchmark did not measure what it claims to.
  */
 
 const PORTAL_ENTRY = join(
@@ -53,6 +57,7 @@ const DEFAULT_PER_CLIENT = 100;
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 const READY_TIMEOUT_MS = 10_000;
 const RESTART_POLL_INTERVAL_MS = 25;
+const RESTART_EXIT_CHECK_INTERVAL_MS = 1;
 const RESTART_TIMEOUT_MS = 30_000;
 
 /**
@@ -303,63 +308,53 @@ async function runSay(url: string, config: Config) {
   });
 }
 
-async function restartOnce(pid: number, client: GameClient) {
-  const heading = 'server restart recovery (idle):';
+async function restartOnce(
+  pid: number,
+  client: GameClient,
+  portal: PortalHandle,
+): Promise<RestartOutcome> {
+  const timing = {
+    timeoutMs: RESTART_TIMEOUT_MS,
+    pollIntervalMs: RESTART_POLL_INTERVAL_MS,
+    exitCheckIntervalMs: RESTART_EXIT_CHECK_INTERVAL_MS,
+  };
 
   // Warm the session binding: recovery measures a request on an established
   // connection, not a fresh login.
   await client.call('game.look');
-  const killedAt = Bun.nanoseconds();
-  try {
-    process.kill(pid, 'SIGKILL');
-  } catch (error) {
-    // The pid disappeared between the liveness check and the signal.
-    writeSection(
-      heading,
-      `skipped: could not SIGKILL Server pid ${pid}: ${messageOf(error)}`,
-    );
-    return { recoveryNs: undefined, attempts: 0 };
-  }
-
-  let attempts = 0;
-  let recoveryNs: number | undefined;
-  while (
-    recoveryNs === undefined &&
-    Bun.nanoseconds() - killedAt < RESTART_TIMEOUT_MS * 1e6
-  ) {
-    attempts += 1;
-    try {
-      // oxlint-disable-next-line eslint/no-await-in-loop -- polling is the measurement
-      await client.call('game.look');
-      recoveryNs = Bun.nanoseconds() - killedAt;
-    } catch {
-      // The Server is restarting; the next poll is the measurement.
-      // oxlint-disable-next-line eslint/no-await-in-loop -- bounded poll interval between attempts
-      await sleep(RESTART_POLL_INTERVAL_MS);
-    }
-  }
-
-  const outcome =
-    recoveryNs === undefined
-      ? `no successful look within ${RESTART_TIMEOUT_MS} ms; recovery not observed`
-      : `first successful look ${millisecondsText(recoveryNs)} ms after kill, ${integerText(attempts)} ${attempts === 1 ? 'attempt' : 'attempts'}`;
-  writeSection(
-    heading,
-    `killed Server pid ${pid} with SIGKILL, polled game.look every ${RESTART_POLL_INTERVAL_MS} ms; ${outcome}`,
-    `killed pid ${pid}: ${isProcessAlive(pid) ? 'still alive' : 'gone'}`,
-    'note: only idle recovery is measured; in-flight replay is covered by tests/integration, not by this benchmark',
+  const outcome = await measureRestart(
+    restartProbe({
+      pid,
+      kill: (serverPid, signal) => {
+        process.kill(serverPid, signal);
+      },
+      isAlive: isProcessAlive,
+      portal,
+      client,
+    }),
+    timing,
   );
-  return { recoveryNs, attempts };
+  writeSection(
+    'server restart recovery (idle):',
+    ...restartSection(outcome, {
+      pid,
+      timing,
+      pidAlive: isProcessAlive(pid),
+    }),
+  );
+  return outcome;
 }
 
-async function runRestart(portal: PortalHandle, url: string, config: Config) {
+async function runRestart(
+  portal: PortalHandle,
+  url: string,
+  config: Config,
+): Promise<RestartOutcome> {
   const pid = portal.liveServerPid();
   if (pid === undefined) {
-    writeSection(
-      'server restart recovery (idle):',
-      'skipped: no Server pid in the Portal log',
-    );
-    return undefined;
+    const reason = 'no Server pid in the Portal log';
+    writeSection('server restart recovery (idle):', `skipped: ${reason}`);
+    return { kind: 'skipped', reason };
   }
 
   return withClients(
@@ -371,7 +366,7 @@ async function runRestart(portal: PortalHandle, url: string, config: Config) {
       if (client === undefined) {
         throw new Error('restart scenario needs a client');
       }
-      return restartOnce(pid, client);
+      return restartOnce(pid, client, portal);
     },
   );
 }
@@ -461,6 +456,7 @@ async function main(): Promise<void> {
   let dataDirectory: string | undefined;
   let portal: PortalHandle | undefined;
   let summary: string | undefined;
+  let restartFailure: string | undefined;
   try {
     let url: string;
     if (config.externalUrl !== undefined) {
@@ -501,21 +497,19 @@ async function main(): Promise<void> {
     }
     const move = await runMove(url, config);
     const say = await runSay(url, config);
-    const restart =
-      portal === undefined ? undefined : await runRestart(portal, url, config);
+    let restart: RestartOutcome;
     if (portal === undefined) {
       writeSection(
         'server restart recovery (idle):',
         'skipped: the benchmark reuses an external Portal and does not kill its Server',
       );
+      restart = { kind: 'skipped', reason: 'external portal' };
+    } else {
+      restart = await runRestart(portal, url, config);
     }
 
-    const restartText =
-      portal === undefined
-        ? 'restart recovery skipped (external portal)'
-        : restart?.recoveryNs === undefined
-          ? 'restart recovery not observed'
-          : `restart recovery ${millisecondsText(restart.recoveryNs)} ms (${integerText(restart.attempts)} ${restart.attempts === 1 ? 'attempt' : 'attempts'})`;
+    const restartResult = restartReport(restart);
+    restartFailure = restartResult.failure;
     const parts = [
       `look p50 ${millisecondsText(sequence.stats.p50Ns)} ms`,
       ...concurrent.map(
@@ -524,7 +518,7 @@ async function main(): Promise<void> {
       ),
       `move p50 ${millisecondsText(move.p50Ns)} ms`,
       `say A p50 ${millisecondsText(say.response.p50Ns)} ms / B event p50 ${millisecondsText(say.event.p50Ns)} ms`,
-      restartText,
+      restartResult.summary,
     ];
     summary = `summary: ${parts.join('; ')}; numbers are observations, not assertions`;
   } finally {
@@ -533,6 +527,10 @@ async function main(): Promise<void> {
 
   if (summary !== undefined) {
     write(summary);
+  }
+  if (restartFailure !== undefined) {
+    writeError(`game benchmark failed: ${restartFailure}`);
+    process.exitCode = 1;
   }
 }
 

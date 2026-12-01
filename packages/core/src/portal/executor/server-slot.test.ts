@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 
 import type { IpcChannel } from '../../ipc/channel.ts';
-import type { ServerExitInfo } from '../../ipc/spawn-port.ts';
+import type { ServerExitStatus } from '../../ipc/spawn-port.ts';
 import type { ServerState } from './server-slot.ts';
 import { ServerSlot } from './server-slot.ts';
 
-const EXITED: ServerExitInfo = { code: 0, signal: null, observed: true };
+const EXITED: ServerExitStatus = { code: 0, signal: null, observed: true };
 
 function fakeChannel(): IpcChannel {
   return {

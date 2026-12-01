@@ -2,12 +2,14 @@ import type { IpcChannel } from '../ipc/channel.ts';
 import type { Logger } from '../logging/types.ts';
 import type { StorageBackend } from '../storage/types.ts';
 import type { DispatcherOptions } from './dispatcher.ts';
-import type { Extension } from './extension.ts';
+import type { Extension, StartupContext } from './extension.ts';
 
 /** The production contract for `runServerProcess`; exported from the package. */
 export interface ServerProcessOptions {
   /** Builds the storage backend. Called once per process start. */
-  createBackend: () => Promise<StorageBackend> | StorageBackend;
+  createBackend: (
+    context: StartupContext,
+  ) => Promise<StorageBackend> | StorageBackend;
   /**
    * Extensions in registration order. Each is checked against the backend
    * before its `register` runs.
@@ -49,8 +51,9 @@ export interface ServerProcessOptions {
  */
 export interface ServerProcessTestOptions extends ServerProcessOptions {
   /**
-   * Overrides the budget for each abort step (see `ABORT_TIMEOUT_MS`). Exists
-   * for tests, which would otherwise have to wait the real 5s.
+   * Overrides `ABORT_TIMEOUT_MS`, the one deadline an abort or a failed
+   * start's cleanup shares across its steps. Exists for tests, which would
+   * otherwise have to wait the real 5s.
    */
   abortTimeoutMs?: number;
   /**

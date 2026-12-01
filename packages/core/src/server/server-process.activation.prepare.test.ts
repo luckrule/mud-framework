@@ -1,8 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 
+import { withDeadline } from 'mud-framework-test-support';
+
 import { tick } from '../testing/common.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import {
+  fieldsOf,
   requestMessage,
   received,
   results,
@@ -96,8 +99,8 @@ describe('runServerProcess two-phase activation', () => {
     hello(h);
     activate(h);
     await tick();
-    // Parked while the backend is opening: the start owns the close, so this
-    // must not close the link under it.
+    // The shutdown releases the start instead of waiting for it, but its close
+    // still waits, within its budget, for the backend being created.
     h.portal.send({ type: 'shutdown', timeoutMs: 1000 });
     await tick();
     expect(types(h)).toEqual(['prepared']);
@@ -122,5 +125,42 @@ describe('runServerProcess two-phase activation', () => {
 
     expect(h.created()).toBe(0);
     expect(types(h)).toEqual(['prepared', 'closed']);
+  });
+
+  test('still resolves a shutdown during prepare when closing the link throws', async () => {
+    const h = activationHarness({
+      wrapChannel: (channel) => ({
+        ...channel,
+        close: (reason) => {
+          channel.close(reason);
+          throw new Error('the portal link refused to close');
+        },
+      }),
+    });
+
+    hello(h);
+    expect(() => {
+      h.portal.send({ type: 'shutdown', timeoutMs: 1000 });
+    }).not.toThrow();
+
+    await withDeadline(
+      h.done,
+      1000,
+      'runServerProcess did not resolve after the shutdown',
+    );
+    expect(h.created()).toBe(0);
+    expect(types(h)).toEqual(['prepared', 'closed']);
+    const failures = h
+      .logs()
+      .filter((line) => line.code === 'IPC_CLOSE_FAILED');
+    expect(failures).toEqual([
+      expect.objectContaining({ level: 'error', stage: 'shutdown' }),
+    ]);
+    expect(fieldsOf(failures[0])).toEqual(['code', 'reason', 'stage']);
+    expect(failures[0]?.reason).toContain('refused to close');
+    // A link that would not close is not the shutdown flow failing.
+    expect(h.logs().filter((line) => line.code === 'SHUTDOWN_FAILED')).toEqual(
+      [],
+    );
   });
 });

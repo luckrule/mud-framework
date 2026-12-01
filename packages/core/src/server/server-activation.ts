@@ -1,53 +1,66 @@
 import { readyMessage } from '../ipc/outbound.ts';
-import type { IpcMessage, ShutdownMessage } from '../ipc/protocol.ts';
+import type { IpcMessage } from '../ipc/protocol.ts';
 import type { Logger } from '../logging/types.ts';
 import { RequestRunner } from './request-runner.ts';
 import type { ServerProcessOptions } from './server-process-options.ts';
 import type { ServerShutdown } from './server-shutdown.ts';
 import type { Runtime } from './server-startup.ts';
-import { startServer } from './server-startup.ts';
+import { ServerStartup } from './server-startup.ts';
 
 export interface ActivationDeps {
   readonly options: ServerProcessOptions;
   readonly logger: Logger;
   readonly shutdown: ServerShutdown;
   readonly activation: PromiseWithResolvers<void>;
-  /** Enters `starting`. */
-  readonly beginStarting: () => void;
+  /** Enters `starting`; from here a stop request closes through `startup`. */
+  readonly beginStarting: (startup: ServerStartup) => void;
   /** Enters `active`; the readiness barrier is sent immediately after. */
   readonly activate: () => void;
   readonly enterShuttingDown: () => void;
   readonly isActive: () => boolean;
   /** Records the running pieces so the liveness paths can reach them. */
   readonly attach: (runtime: Runtime, runner: RequestRunner) => void;
-  readonly pendingShutdown: () => ShutdownMessage | undefined;
-  readonly channelClosedReason: () => string | undefined;
-  readonly parentGoneReason: () => string | undefined;
   readonly sendBarrier: (message: IpcMessage, what: string) => void;
   /** Whether the message was written; a false result also drops request events. */
   readonly sendQuietly: (message: IpcMessage, what: string) => boolean;
-  /** The process-level error a dead link is reported as. */
-  readonly channelClosedError: (reason: string) => Error;
 }
 
 /**
- * Runs once `activate` arrives: opens the runtime through `startServer`,
+ * Runs once `activate` arrives: opens the runtime through `ServerStartup`,
  * attaches the runner, marks the process active and only then sends
  * `ready`. The existing IPC handlers route through the current runner and phase.
+ *
+ * A stop request during the start does not wait for it: it releases the start
+ * and owns the outcome, so a released start returns here without settling
+ * anything. A start that fails first keeps its failure: it enters
+ * `shutting-down` in the turn it reports it, so a later stop takes nothing over.
  */
 export async function startAndServe(deps: ActivationDeps): Promise<void> {
-  const { options, logger } = deps;
-  deps.beginStarting();
+  const { options, logger, shutdown } = deps;
+  const startup = new ServerStartup({
+    options,
+    logger,
+    onFailure: () => {
+      deps.enterShuttingDown();
+    },
+  });
+  deps.beginStarting(startup);
   let runtime: Runtime;
   try {
-    ({ runtime } = await startServer({ options, logger }));
+    ({ runtime } = await startup.run());
   } catch (error) {
-    // `startServer` closed whatever it opened. A link that died during the
-    // start is reported as what it is: the peer is gone, not that the
-    // configuration was refused. The same holds for a parent that vanished
-    // mid-start.
-    const gone = deps.channelClosedReason() ?? deps.parentGoneReason();
-    throw gone === undefined ? error : deps.channelClosedError(gone);
+    if (startup.released) {
+      return;
+    }
+    // No `closed` follows a failed start, so its close gets the fixed abort
+    // budget: Portal waits for this exit before it starts another writer.
+    await shutdown.drainAndClose({ startup }, shutdown.abortBudgetMs);
+    deps.activation.reject(error);
+    return;
+  }
+  if (startup.released) {
+    // Released after the last step: that release closes this runtime too.
+    return;
   }
   const runner = new RequestRunner({
     runtime,
@@ -58,32 +71,6 @@ export async function startAndServe(deps: ActivationDeps): Promise<void> {
     accepting: () => deps.isActive(),
   });
   deps.attach(runtime, runner);
-  // A dead link wins over a parked shutdown: nobody can receive `closed`, so
-  // the close has to be an abort. A shutdown parked during `startServer` must
-  // also be drained before the readiness barrier can be crossed.
-  const channelClosedReason = deps.channelClosedReason();
-  if (channelClosedReason !== undefined) {
-    deps.enterShuttingDown();
-    deps.activation.resolve();
-    void deps.shutdown.abort(runtime, runner, channelClosedReason);
-    return;
-  }
-  const parentGoneReason = deps.parentGoneReason();
-  if (parentGoneReason !== undefined) {
-    // The poll fired during the start. Nobody is left to announce readiness
-    // to, and the backend this start just opened must be closed here: the
-    // poll could not do it because the runtime did not exist yet.
-    deps.enterShuttingDown();
-    deps.activation.resolve();
-    void deps.shutdown.abort(runtime, runner, parentGoneReason);
-    return;
-  }
-  const pendingShutdown = deps.pendingShutdown();
-  if (pendingShutdown !== undefined) {
-    deps.activation.resolve();
-    deps.shutdown.begin(runtime, runner, pendingShutdown);
-    return;
-  }
   // In this order and no other: the runner is attached, the
   // phase says requests may run, and only then is the barrier crossed. A
   // Portal is entitled to deliver the instant it sees `ready`, so anything
@@ -102,11 +89,7 @@ export async function startAndServe(deps: ActivationDeps): Promise<void> {
     // throws: a request flushed by that delivery may already be running, and
     // the backend must not close under it.
     deps.enterShuttingDown();
-    await deps.shutdown.drainAndClose(
-      runtime,
-      runner,
-      deps.shutdown.abortBudgetMs,
-    );
+    await shutdown.drainAndClose({ runtime, runner }, shutdown.abortBudgetMs);
     deps.activation.reject(error);
     return;
   }

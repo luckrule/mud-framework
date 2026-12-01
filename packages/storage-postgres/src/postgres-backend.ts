@@ -24,6 +24,15 @@ interface TransactionScope {
   active: boolean;
 }
 
+export interface PostgresConnectOptions extends PostgresBackendOptions {
+  /**
+   * Aborts the wait for the first connection: the promise rejects with
+   * `signal.reason` and the pool is closed. It covers only the connect; an
+   * abort after it resolved leaves the backend alone.
+   */
+  readonly signal?: AbortSignal;
+}
+
 export class PostgresBackend implements StorageBackend {
   private readonly logger: Logger | undefined;
   private unusableReason: string | undefined;
@@ -67,6 +76,30 @@ export class PostgresBackend implements StorageBackend {
       options.logger,
       closeTimeoutSeconds,
     );
+  }
+
+  /**
+   * Opens the pool and waits for its first connection, which `open` leaves to
+   * the first query. A Server passes its startup signal here, so a stop during
+   * `createBackend` does not wait out `connectionTimeout`.
+   */
+  static async connect(
+    options: PostgresConnectOptions = {},
+  ): Promise<PostgresBackend> {
+    const { signal, ...rest } = options;
+    signal?.throwIfAborted();
+    const backend = PostgresBackend.open(rest);
+    try {
+      const reserved = await backend.sql.reserve({ signal });
+      await reserved.release();
+    } catch (error) {
+      // Nothing ran on the pool, so closing at once loses nothing, and a
+      // grace period would keep a connection still being opened alive past
+      // the abort. The connect failure is the one the caller needs.
+      await backend.sql.close({ timeout: 0 }).catch(() => undefined);
+      throw error;
+    }
+    return backend;
   }
 
   capabilities(): StorageCapabilities {

@@ -3,17 +3,18 @@ import type { Subprocess } from 'bun';
 
 import { safeLogger } from '../logging/safe-logger.ts';
 import type { Logger } from '../logging/types.ts';
+import { STDERR_DRAIN_GRACE_MS } from '../shared/budget.ts';
 import { settleWithin } from '../shared/timeout.ts';
 import { messageOf } from '../shared/validation.ts';
 import {
-  STDERR_DRAIN_GRACE_MS,
+  portalStderrMirror,
   pumpStderr,
   stderrCapture,
 } from './bun-spawn-stderr.ts';
 import { createEndpointChannel } from './channel-endpoint.ts';
 import { IpcChannelClosedError } from './channel.ts';
 import type { IpcMessage } from './protocol.ts';
-import type { ServerExitInfo, SpawnedServer } from './spawn-port.ts';
+import type { ServerExitStatus, SpawnedServer } from './spawn-port.ts';
 
 export interface BunServerSpawnOptions {
   /** argv; the first entry is resolved through `PATH`. */
@@ -23,11 +24,14 @@ export interface BunServerSpawnOptions {
   logger?: Logger;
   /**
    * Keep the last `stderrTailLines` lines of the child's stderr and report them
-   * on `ServerExitInfo.stderrTail`. Off by default: stderr stays inherited, so
+   * through `stderrTail()`. Off by default: stderr stays inherited, so
    * enabling this is the only thing that changes what the Portal's console
    * shows. Enabling it pipes stderr and mirrors each chunk back to the Portal's
    * stderr, because the lines are the operator's only view of a child that dies
-   * before the handshake.
+   * before the handshake. A descendant that inherits the pipe is cut off once
+   * the drain grace after the Server's exit runs out: its later writes to
+   * stderr fail with EPIPE, or end it with SIGPIPE unless it ignores that
+   * signal.
    */
   stderrTailLines?: number;
 }
@@ -49,17 +53,15 @@ const DISCONNECTED_REASON = 'ipc channel disconnected';
  *   own. Exit state is therefore taken from `exitCode`/`signalCode` only.
  */
 export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
-  const exit = Promise.withResolvers<ServerExitInfo>();
+  const exit = Promise.withResolvers<ServerExitStatus>();
   const logger =
     options.logger === undefined ? undefined : safeLogger(options.logger);
   const capture = stderrCapture(options.stderrTailLines);
-  // `capture.lines` is `string[] | undefined`; naming it once keeps the
-  // presence check out of the accessor closure below.
-  const liveTail = capture.lines;
+  const tail = capture.tail;
 
   let closedLocally = false;
   let subprocess: Subprocess | undefined;
-  let recorded: ServerExitInfo | undefined;
+  let recorded: ServerExitStatus | undefined;
   /**
    * Resolves once the stderr pipe is drained, or at once when capture is off.
    * `exited` waits on it (bounded) so a consumer sees the final lines: Bun
@@ -67,6 +69,7 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
    * time is routinely empty.
    */
   const drained = Promise.withResolvers<void>();
+  const stderrRelease = new AbortController();
 
   const channel = createEndpointChannel({
     send: (message: IpcMessage): void => {
@@ -105,7 +108,7 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
    *
    * The record itself is taken immediately — `lastExit()` must stay synchronous
    * for the channel-close path — while `exited` waits (bounded) for the stderr
-   * pipe so the tail it carries is the final one. The wait never gates the
+   * pipe so `stderrTail()` is final once it resolves. The wait never gates the
    * channel close or the kill: both happen before it starts.
    */
   function recordExit(
@@ -116,7 +119,8 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
     if (recorded !== undefined) {
       return;
     }
-    recorded = exitInfoOf(code, signal, observed);
+    const status = { code, signal, observed };
+    recorded = status;
     const channelWasClosed = channel.closedReason !== undefined;
     if (observed) {
       channel.markClosed(
@@ -141,33 +145,18 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
     }
     // Default mode resolves `exited` here, exactly as before. Only a capture
     // run defers, and only to let the pipe deliver the lines the tail exists
-    // for; `recorded` shares the live array, so the drain fills it in place.
-    if (capture.lines === undefined) {
-      exit.resolve(recorded);
+    // for.
+    if (tail === undefined) {
+      exit.resolve(status);
       return;
     }
     void (async () => {
-      await settleWithin(drained.promise, STDERR_DRAIN_GRACE_MS);
-      exit.resolve(recorded);
+      const drain = await settleWithin(drained.promise, STDERR_DRAIN_GRACE_MS);
+      if (drain.status === 'timeout') {
+        stderrRelease.abort();
+      }
+      exit.resolve(status);
     })();
-  }
-
-  /**
-   * The tail array is shared with the exit info rather than copied when the
-   * exit is recorded: `lastExit()` must answer synchronously for the
-   * channel-close path, which can run before the pipe has delivered the last
-   * lines. Sharing lets that caller see the same array fill in, while `exited`
-   * (which waits for the drain) reports a stable one.
-   */
-  function exitInfoOf(
-    code: number | null,
-    signal: string | null,
-    observed: boolean,
-  ): ServerExitInfo {
-    const base = { code, signal, observed };
-    return capture.lines === undefined
-      ? base
-      : { ...base, stderrTail: capture.lines };
   }
 
   const spawned = Bun.spawn({
@@ -191,9 +180,12 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
   });
   subprocess = spawned;
   const stderrStream = spawned.stderr;
-  if (capture.lines !== undefined && stderrStream !== undefined) {
+  if (tail !== undefined && stderrStream !== undefined) {
     void (async () => {
-      await pumpStderr(stderrStream, capture);
+      await pumpStderr(stderrStream, capture, {
+        mirror: portalStderrMirror(),
+        signal: stderrRelease.signal,
+      });
       drained.resolve();
     })();
   } else {
@@ -225,9 +217,7 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
     // records before it notifies, so this is already populated by the time
     // `onClose` runs even though `exited` has not settled yet.
     lastExit: () => recorded,
-    // The same live array `lastExit()` will carry, readable before the exit is
-    // recorded at all.
-    ...(liveTail === undefined ? {} : { stderrTail: () => liveTail }),
+    ...(tail === undefined ? {} : { stderrTail: () => tail.snapshot() }),
     kill(): void {
       try {
         subprocess?.kill('SIGKILL');

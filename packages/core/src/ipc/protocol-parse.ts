@@ -5,6 +5,7 @@ import {
   describeValue,
   isRecord,
   isValidClientRequestId,
+  MAX_TIMER_DELAY_MS,
   messageOf,
 } from '../shared/validation.ts';
 import { checkWireCapabilities } from '../storage/capabilities.ts';
@@ -34,11 +35,16 @@ export function parseIpcMessage(raw: unknown): IpcParseResult {
   try {
     return { ok: true, message: buildMessage(raw) };
   } catch (error) {
-    if (error instanceof ShapeError) {
-      return { ok: false, reason: error.message };
+    try {
+      if (error instanceof ShapeError) {
+        return { ok: false, reason: error.message };
+      }
+    } catch {
+      // A thrown Proxy can refuse prototype inspection; it is not a ShapeError.
     }
-    // Validation only throws ShapeError; anything else is a bug in this file,
-    // still reported as a rejection so the caller has one failure path.
+    // Anything else was thrown by the input itself (a getter or Proxy trap) or
+    // by a bug in this file, still reported as a rejection so the caller has
+    // one failure path.
     return {
       ok: false,
       reason: `ipc message validation failed unexpectedly: ${messageOf(error)}`,
@@ -79,7 +85,7 @@ function buildMessage(raw: unknown): IpcMessage {
     case 'shutdown':
       return {
         type: 'shutdown',
-        timeoutMs: readPositiveNumber(raw, 'shutdown', 'timeoutMs'),
+        timeoutMs: readTimerDelay(raw, 'shutdown', 'timeoutMs'),
       };
     case 'ready':
       return {
@@ -322,6 +328,30 @@ function readPositiveNumber(
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     throw new ShapeError(
       fieldReason(messageType, field, 'a finite number greater than 0', value),
+    );
+  }
+  return value;
+}
+
+/**
+ * A budget the receiver hands to `setTimeout` unchanged. Bun runs a delay past
+ * `MAX_TIMER_DELAY_MS` after 1ms, so a longer budget is refused rather than
+ * turned into the shortest wait.
+ */
+function readTimerDelay(
+  raw: Record<string, unknown>,
+  messageType: string,
+  field: string,
+): number {
+  const value = readPositiveNumber(raw, messageType, field);
+  if (value > MAX_TIMER_DELAY_MS) {
+    throw new ShapeError(
+      fieldReason(
+        messageType,
+        field,
+        `at most ${MAX_TIMER_DELAY_MS} (the largest setTimeout delay)`,
+        value,
+      ),
     );
   }
   return value;
