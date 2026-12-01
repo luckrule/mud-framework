@@ -101,14 +101,17 @@ function spawnServer(version: GameVersion): () => SpawnedServer {
 async function main(): Promise<void> {
   const portalPort = readPort('PORTAL_PORT', DEFAULT_PORTAL_PORT);
 
-  // The default executor logger is the same JSON sink the rest of the Portal
-  // writes; tapping it keeps the log lines identical while remembering the pid
-  // the control endpoint hands back to the drill.
+  // Both framework loggers keep their default bindings and JSON lines but
+  // write through `write`, so a closed stdout reaches the error listener below
+  // from any line this process writes, not only its `portal:` lines. The
+  // Server inherits this stdout but logs through the core default sink, so its
+  // failed writes stay silent. The executor's sink also remembers the pid the
+  // control endpoint hands back to the drill.
   const serverPid: { current: number | undefined } = { current: undefined };
   const logger = createJsonLogger({
     bindings: { component: 'ipc-executor' },
     sink: (line) => {
-      void Bun.stdout.write(`${line}\n`).catch(() => undefined);
+      write(line);
       const pid = serverPidOf(line);
       if (pid !== undefined) {
         serverPid.current = pid;
@@ -129,6 +132,10 @@ async function main(): Promise<void> {
   const layer = new ConnectionLayer({
     transport,
     executor,
+    logger: createJsonLogger({
+      bindings: { component: 'connection-layer' },
+      sink: write,
+    }),
     // Bounds each shutdown step; `layer.stop()` itself never waits forever.
     shutdownTimeoutMs: 5000,
   });

@@ -106,6 +106,9 @@ export async function runSwitch(
   const wallStartNs = nowNs();
   armWindowWake(run);
   const switching = requestSwitch(run, target);
+  // It can fail during the probe delay, before the await below; handled now,
+  // the await still receives the rejection.
+  void switching.catch(() => undefined);
   let cross: CrossSwitchProbe | undefined;
   let reply: ControlReply;
   try {

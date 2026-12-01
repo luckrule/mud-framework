@@ -161,12 +161,11 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
     const { portal } = options;
     try {
       const result = await portal.stop();
-      exitsConfirmed =
-        result.exitCode !== undefined && result.survivors.length === 0;
-      const exit =
-        result.exitCode === undefined || result.exitCode === null
-          ? 'no exit code'
-          : `code ${result.exitCode}`;
+      // `null` carries no exit code either; only a number proves the exit.
+      const exitCode =
+        typeof result.exitCode === 'number' ? result.exitCode : undefined;
+      exitsConfirmed = exitCode !== undefined && result.survivors.length === 0;
+      const exit = exitCode === undefined ? 'no exit code' : `code ${exitCode}`;
       const pids =
         result.pids.length === 0 ? 'none seen' : result.pids.join(', ');
       const state =
@@ -174,9 +173,9 @@ export async function cleanUp(options: CleanupOptions): Promise<string[]> {
           ? 'all gone'
           : `still alive: ${result.survivors.join(', ')}`;
       write(
-        `cleanup: portal ${result.exitCode === undefined ? 'exit unconfirmed' : 'exited'} (${exit}${result.forced ? ', forced' : ''}); Server pid(s) ${pids}: ${state}`,
+        `cleanup: portal ${exitCode === undefined ? 'exit unconfirmed' : 'exited'} (${exit}${result.forced ? ', forced' : ''}); Server pid(s) ${pids}: ${state}`,
       );
-      if (result.exitCode !== 0) {
+      if (exitCode !== 0) {
         problems.push(`cleanup: portal exit was not clean (${exit})`);
       }
       if (result.forced) {

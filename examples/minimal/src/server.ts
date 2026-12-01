@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url';
 
 import { runServerProcess } from 'mud-framework-core';
 import type { Extension } from 'mud-framework-core';
-import { SqliteBackend } from 'mud-framework-storage-sqlite';
+import type { SqliteBackend } from 'mud-framework-storage-sqlite';
+
+import { openPlayersBackend } from './backend.ts';
 
 // Resolved from this module, not the working directory: `bun run` from the
 // repository root must still put the database under `examples/minimal/data/`.
@@ -85,17 +87,7 @@ async function openBackend(): Promise<SqliteBackend> {
   // Runs after `activate` and before `ready`, so no business
   // request can arrive before the directory and schema exist.
   mkdirSync(DATA_DIRECTORY, { recursive: true });
-  const backend = SqliteBackend.open({ filename: DATABASE_PATH });
-  await backend.transaction(async (tx) => {
-    await tx.execute(
-      `CREATE TABLE IF NOT EXISTS players (
-         name TEXT NOT NULL PRIMARY KEY,
-         session_id TEXT NOT NULL,
-         logged_in_at TEXT NOT NULL
-       )`,
-    );
-  });
-  return backend;
+  return openPlayersBackend(DATABASE_PATH);
 }
 
 try {

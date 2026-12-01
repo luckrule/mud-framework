@@ -63,7 +63,7 @@ type PortalProcess = Bun.Subprocess<'ignore', 'pipe', 'inherit'>;
 async function waitForExit(
   child: PortalProcess,
   timeoutMs: number,
-): Promise<number | null | undefined> {
+): Promise<number | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<undefined>((resolve) => {
     timer = setTimeout(() => {
