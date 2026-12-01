@@ -1,5 +1,8 @@
 import type { FileSink } from 'bun';
 
+import { messageOf } from '../shared/validation.ts';
+import type { StderrMirrorStatus } from './spawn-port.ts';
+
 /** Caps one retained line, in code points, so the tail stays bounded. */
 export const STDERR_LINE_LIMIT = 2000;
 
@@ -33,8 +36,101 @@ export function stderrCapture(limit: number | undefined): StderrCapture {
 /** Where the pump forwards the child's stderr, byte for byte. */
 export interface StderrMirror {
   write(chunk: Uint8Array): void;
-  /** Flushes what is buffered; later writes are dropped. */
+  /** Stops accepting chunks and flushes what is buffered. */
   close(): void;
+  /** A frozen snapshot of mirror health and chunks not forwarded. */
+  status(): StderrMirrorStatus;
+}
+
+export type StderrMirrorSink = Pick<FileSink, 'write' | 'flush' | 'end'>;
+
+/**
+ * Forwards one write and flush at a time; newer chunks are counted and dropped
+ * while that operation is pending, so backpressure never reaches the tail pump.
+ */
+export function createStderrMirror(
+  createSink: () => StderrMirrorSink,
+): StderrMirror {
+  let sink: StderrMirrorSink | undefined;
+  let pending: Promise<void> | undefined;
+  let state: StderrMirrorStatus['state'] = 'active';
+  let failure: string | undefined;
+  let droppedChunks = 0;
+  let droppedBytes = 0;
+  let closeRequested = false;
+
+  const fail = (error: unknown): void => {
+    if (state === 'failed' || state === 'closed') {
+      return;
+    }
+    failure = messageOf(error);
+    state = 'failed';
+  };
+
+  const finishClose = (): void => {
+    if (!closeRequested || pending !== undefined) {
+      return;
+    }
+    const closing = sink;
+    sink = undefined;
+    if (closing === undefined) {
+      if (state === 'closing') {
+        state = 'closed';
+      }
+      return;
+    }
+    try {
+      // Despite its docs, `end()` leaves fd 2 open for the Portal's own
+      // writes; bun-spawn.stderr.test.ts pins this.
+      void Promise.resolve(closing.end()).then(() => {
+        if (state === 'closing') {
+          state = 'closed';
+        }
+        return undefined;
+      }, fail);
+    } catch (error) {
+      fail(error);
+    }
+  };
+
+  return {
+    write(chunk) {
+      if (state !== 'active' || pending !== undefined) {
+        droppedChunks += 1;
+        droppedBytes += chunk.byteLength;
+        return;
+      }
+      try {
+        sink ??= createSink();
+        const target = sink;
+        const writing = (async (): Promise<void> => {
+          await target.write(chunk);
+          await target.flush();
+        })();
+        pending = writing.catch(fail).finally(() => {
+          pending = undefined;
+          finishClose();
+        });
+      } catch (error) {
+        fail(error);
+      }
+    },
+    close() {
+      if (state === 'active') {
+        state = 'closing';
+      }
+      closeRequested = true;
+      finishClose();
+    },
+    status() {
+      return Object.freeze({
+        state,
+        droppedChunks,
+        droppedBytes,
+        ...(failure === undefined ? {} : { failure }),
+      });
+    },
+  };
 }
 
 /**
@@ -48,46 +144,7 @@ export interface StderrMirror {
  * piped fd 2 non-blocking, and a plain write to a full pipe fails with EAGAIN.
  */
 export function portalStderrMirror(): StderrMirror {
-  let sink: FileSink | undefined;
-  let stopped = false;
-  const stop = (): void => {
-    stopped = true;
-  };
-  return {
-    write(chunk) {
-      if (stopped) {
-        return;
-      }
-      try {
-        sink ??= Bun.stderr.writer();
-        onRejection(sink.write(chunk), stop);
-        onRejection(sink.flush(), stop);
-      } catch {
-        stop();
-      }
-    },
-    close() {
-      stop();
-      const closing = sink;
-      sink = undefined;
-      try {
-        // Despite its docs, `end()` leaves fd 2 open for the Portal's own
-        // writes; bun-spawn.stderr.test.ts pins this.
-        onRejection(closing?.end(), stop);
-      } catch {
-        // The target is gone; nothing is left to flush.
-      }
-    },
-  };
-}
-
-function onRejection(
-  result: number | Promise<number> | undefined,
-  handle: () => void,
-): void {
-  if (result instanceof Promise) {
-    void result.catch(handle);
-  }
+  return createStderrMirror(() => Bun.stderr.writer());
 }
 
 /**

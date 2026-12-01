@@ -26,9 +26,11 @@ export interface BunServerSpawnOptions {
    * Keep the last `stderrTailLines` lines of the child's stderr and report them
    * through `stderrTail()`. Off by default: stderr stays inherited, so
    * enabling this is the only thing that changes what the Portal's console
-   * shows. Enabling it pipes stderr and mirrors each chunk back to the Portal's
+   * shows. Enabling it pipes stderr and mirrors chunks back to the Portal's
    * stderr, because the lines are the operator's only view of a child that dies
-   * before the handshake. A descendant that inherits the pipe is cut off once
+   * before the handshake. If a mirror write is pending, newer chunks are dropped
+   * but still captured in the tail; `stderrMirrorStatus()` reports those drops
+   * and any mirror failure. A descendant that inherits the pipe is cut off once
    * the drain grace after the Server's exit runs out: its later writes to
    * stderr fail with EPIPE, or end it with SIGPIPE unless it ignores that
    * signal.
@@ -58,6 +60,7 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
     options.logger === undefined ? undefined : safeLogger(options.logger);
   const capture = stderrCapture(options.stderrTailLines);
   const tail = capture.tail;
+  const mirror = tail === undefined ? undefined : portalStderrMirror();
 
   let closedLocally = false;
   let subprocess: Subprocess | undefined;
@@ -180,15 +183,20 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
   });
   subprocess = spawned;
   const stderrStream = spawned.stderr;
-  if (tail !== undefined && stderrStream !== undefined) {
+  if (
+    tail !== undefined &&
+    stderrStream !== undefined &&
+    mirror !== undefined
+  ) {
     void (async () => {
       await pumpStderr(stderrStream, capture, {
-        mirror: portalStderrMirror(),
+        mirror,
         signal: stderrRelease.signal,
       });
       drained.resolve();
     })();
   } else {
+    mirror?.close();
     drained.resolve();
   }
   // `onExit` is not guaranteed to be the first observer: the `exited` promise
@@ -218,6 +226,9 @@ export function spawnBunServer(options: BunServerSpawnOptions): SpawnedServer {
     // `onClose` runs even though `exited` has not settled yet.
     lastExit: () => recorded,
     ...(tail === undefined ? {} : { stderrTail: () => tail.snapshot() }),
+    ...(mirror === undefined
+      ? {}
+      : { stderrMirrorStatus: () => mirror.status() }),
     kill(): void {
       try {
         subprocess?.kill('SIGKILL');

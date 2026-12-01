@@ -2,12 +2,14 @@ import { describe, expect, test } from 'bun:test';
 
 import { tick, withDeadline } from 'mud-framework-test-support';
 
+import type { StderrMirrorStatus } from '../index.ts';
 import {
+  createStderrMirror,
   STDERR_LINE_LIMIT,
   pumpStderr,
   stderrCapture,
 } from './bun-spawn-stderr.ts';
-import type { StderrMirror } from './bun-spawn-stderr.ts';
+import type { StderrMirror, StderrMirrorSink } from './bun-spawn-stderr.ts';
 
 const encoder = new TextEncoder();
 
@@ -15,6 +17,7 @@ const encoder = new TextEncoder();
 const SILENT: StderrMirror = {
   write: () => undefined,
   close: () => undefined,
+  status: () => ({ state: 'active', droppedChunks: 0, droppedBytes: 0 }),
 };
 
 /**
@@ -104,6 +107,177 @@ describe('stderr tail line assembly', () => {
 });
 
 describe('stderr pump mirror', () => {
+  test('returns frozen status snapshots that do not change after later writes', async () => {
+    const ending = Promise.withResolvers<void>();
+    const sink: StderrMirrorSink = {
+      write: () => 1,
+      flush: () => 1,
+      end: () => {
+        ending.resolve();
+        return 1;
+      },
+    };
+    const mirror = createStderrMirror(() => sink);
+
+    mirror.write(encoder.encode('first\\n'));
+    const firstStatus: StderrMirrorStatus = mirror.status();
+    expect(Object.isFrozen(firstStatus)).toBe(true);
+    expect(Reflect.set(firstStatus, 'droppedChunks', 99)).toBe(false);
+
+    mirror.write(encoder.encode('second\\n'));
+    expect(firstStatus).toEqual({
+      state: 'active',
+      droppedChunks: 0,
+      droppedBytes: 0,
+    });
+    expect(mirror.status()).toEqual({
+      state: 'active',
+      droppedChunks: 1,
+      droppedBytes: encoder.encode('second\\n').byteLength,
+    });
+
+    mirror.close();
+    await withDeadline(ending.promise, 1000, 'the mirror did not end');
+    expect(mirror.status().state).toBe('closed');
+  });
+
+  test('exposes the first write failure and drops the pending chunk', async () => {
+    const ending = Promise.withResolvers<void>();
+    const sink: StderrMirrorSink = {
+      write() {
+        throw new Error('initial write failed');
+      },
+      flush: () => 1,
+      end: () => {
+        ending.resolve();
+        return 1;
+      },
+    };
+    const mirror = createStderrMirror(() => sink);
+    const second = encoder.encode('second\\n');
+
+    mirror.write(encoder.encode('first\\n'));
+    mirror.write(second);
+    mirror.close();
+    await withDeadline(ending.promise, 1000, 'the failed mirror did not end');
+
+    expect(mirror.status()).toEqual({
+      state: 'failed',
+      droppedChunks: 1,
+      droppedBytes: second.byteLength,
+      failure: 'initial write failed',
+    });
+  });
+
+  test('exposes an end failure without changing its terminal state', async () => {
+    const ending = Promise.withResolvers<number>();
+    const endCalled = Promise.withResolvers<void>();
+    const sink: StderrMirrorSink = {
+      write: () => 1,
+      flush: () => 1,
+      end: () => {
+        endCalled.resolve();
+        return ending.promise;
+      },
+    };
+    const mirror = createStderrMirror(() => sink);
+
+    mirror.write(encoder.encode('first\\n'));
+    mirror.close();
+    await withDeadline(endCalled.promise, 1000, 'the mirror did not end');
+    ending.reject(new Error('sink end failed'));
+    await tick();
+
+    expect(mirror.status()).toEqual({
+      state: 'failed',
+      droppedChunks: 0,
+      droppedBytes: 0,
+      failure: 'sink end failed',
+    });
+  });
+
+  test('drops chunks while a write is pending without changing the tail', async () => {
+    const write = Promise.withResolvers<number>();
+    const ending = Promise.withResolvers<void>();
+    let writes = 0;
+    let flushes = 0;
+    const sink: StderrMirrorSink = {
+      write() {
+        writes += 1;
+        return write.promise;
+      },
+      flush() {
+        flushes += 1;
+        return 1;
+      },
+      end() {
+        ending.resolve();
+        return 1;
+      },
+    };
+    const mirror = createStderrMirror(() => sink);
+    const capture = stderrCapture(10);
+
+    await pumpStderr(chunked(['first\n', 'second\n', 'third\n']), capture, {
+      mirror,
+    });
+
+    expect({
+      tail: capture.tail?.snapshot(),
+      writes,
+      status: mirror.status(),
+    }).toEqual({
+      tail: ['first', 'second', 'third'],
+      writes: 1,
+      status: {
+        state: 'closing',
+        droppedChunks: 2,
+        droppedBytes: encoder.encode('second\nthird\n').byteLength,
+      },
+    });
+
+    write.resolve(1);
+    await withDeadline(ending.promise, 1000, 'the mirror did not end');
+    await tick();
+    expect({ flushes, state: mirror.status().state }).toEqual({
+      flushes: 1,
+      state: 'closed',
+    });
+  });
+
+  test('exposes flush failure without interrupting tail capture', async () => {
+    const flush = Promise.withResolvers<number>();
+    const ending = Promise.withResolvers<void>();
+    const sink: StderrMirrorSink = {
+      write: () => 1,
+      flush: () => flush.promise,
+      end: () => {
+        ending.resolve();
+        return 1;
+      },
+    };
+    const mirror = createStderrMirror(() => sink);
+    const capture = stderrCapture(10);
+
+    await pumpStderr(chunked(['first\n', 'second\n']), capture, { mirror });
+    flush.reject(new Error('sink unavailable'));
+    await tick();
+
+    expect({
+      tail: capture.tail?.snapshot(),
+      status: mirror.status(),
+    }).toEqual({
+      tail: ['first', 'second'],
+      status: {
+        state: 'failed',
+        droppedChunks: 1,
+        droppedBytes: encoder.encode('second\n').byteLength,
+        failure: 'sink unavailable',
+      },
+    });
+    await withDeadline(ending.promise, 1000, 'the failed mirror did not end');
+  });
+
   test('forwards each chunk as read and closes once the pipe ends', async () => {
     const line = encoder.encode('错误\n');
     const chunks = [line.subarray(0, 2), line.subarray(2)];
@@ -117,6 +291,7 @@ describe('stderr pump mirror', () => {
         close: () => {
           closed = true;
         },
+        status: () => ({ state: 'active', droppedChunks: 0, droppedBytes: 0 }),
       },
     });
     // Raw bytes: a character split across chunks reaches fd 2 as the child
@@ -172,6 +347,7 @@ describe('stderr pump release', () => {
         close: () => {
           mirrored.push('<closed>');
         },
+        status: () => ({ state: 'active', droppedChunks: 0, droppedBytes: 0 }),
       },
       signal: release.signal,
     });
