@@ -8,7 +8,7 @@
 
 - `Transport` 不提供能力协商，接口包含 `start`、`stop` 与可选的单帧发送上界 `sendTimeoutMs`。
 - 传输只负责接受连接、交付入站数据、写出发站数据和关闭；core 必须显式注入传输，不包含或 import 具体实现，也不提供默认传输。
-- 传输保证连接标识在连接层实例生命周期内唯一、出站缓冲有界；缓冲耗尽时显式失败并终止连接。Session 路由、输入缓冲、重放属于 Portal，访问检查属于 Server，认证与授权策略属于消费方。
+- 传输保证连接标识在连接层实例生命周期内唯一、出站缓冲有界；缓冲耗尽时显式失败并终止连接；`close()` 生效或传输自行断开后不再调用 `onMessage`，不论 `onDisconnect` 是否已上报。Session 路由、输入缓冲、重放属于 Portal，访问检查属于 Server，认证与授权策略属于消费方。
 - `TransportConnection.close` 接收 `connection-limit` 或 `event-backlog` 语义原因，具体协议动作由传输映射；`onDisconnect` 的字符串原因独立表示实际观测到的断开。
 - 存储能力声明驱动事务时限、降级告警与 Extension 依赖校验，保留在存储边界，不类推为传输能力协商。
 

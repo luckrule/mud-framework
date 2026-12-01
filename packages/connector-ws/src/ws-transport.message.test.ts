@@ -12,6 +12,7 @@ import {
   captureLogger,
   captureProcessFailures,
   closeRecorder,
+  fakeConnection,
   first,
   recorder,
   safeStop,
@@ -209,5 +210,46 @@ describe('WsTransport messages', () => {
       transport: 'ws',
       connectionId: 'missing',
     });
+  });
+
+  test('drops a message that arrives between close() and its close callback', async () => {
+    const { handlers, recorded } = recorder();
+    const transport = new WsTransport();
+    await transport.start(handlers);
+    try {
+      const { connection, receive, reportClose } = await fakeConnection(
+        transport,
+        () => 0,
+      );
+
+      await connection.close('event-backlog');
+      await receive('look');
+
+      expect(recorded.messages).toHaveLength(0);
+      // The guard stops input, not the disconnect report.
+      await reportClose(1013, 'event-backlog');
+      expect(recorded.disconnected).toHaveLength(1);
+    } finally {
+      await safeStop(transport);
+    }
+  });
+
+  test('drops a message that arrives after a failed onConnect closed the connection', async () => {
+    const { handlers, recorded } = recorder();
+    handlers.onConnect = () => {
+      throw new Error('connect handler boom');
+    };
+    const transport = new WsTransport();
+    await transport.start(handlers);
+    try {
+      const { closes, receive } = await fakeConnection(transport, () => 0);
+      expect(closes).toEqual([{ code: 1011, reason: 'handler failed' }]);
+
+      await receive('look');
+
+      expect(recorded.messages).toHaveLength(0);
+    } finally {
+      await safeStop(transport);
+    }
   });
 });
