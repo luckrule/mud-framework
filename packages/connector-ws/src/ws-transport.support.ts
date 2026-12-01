@@ -158,6 +158,90 @@ export function closeRecorder(id: string): {
   };
 }
 
+interface WritableFakeSocket extends FakeSocket {
+  readyState: number;
+  send(payload: string | Uint8Array): number;
+}
+
+/**
+ * A connection registered through the transport's own upgrade path whose socket
+ * is a test double: the test decides what Bun's `send` returns, reads the close
+ * the transport asks for, and fires the socket callbacks itself.
+ *
+ * Some states are only reachable this way: an overflowing client cannot read
+ * the close frame the transport then writes, and a real socket gives no
+ * control over when Bun reports a close.
+ */
+export async function fakeConnection(
+  transport: WsTransport,
+  write: (payload: string | Uint8Array) => number,
+): Promise<{
+  connection: TransportConnection;
+  closes: { code: number; reason: string }[];
+  socket: { readyState: number };
+  receive: (message: string) => Promise<void>;
+  reportClose: (code: number, reason: string) => Promise<void>;
+}> {
+  const internals = transport as unknown as {
+    handleFetch(request: Request, server: unknown): Response | undefined;
+    handleOpen(ws: WritableFakeSocket): void | Promise<void>;
+    handleMessage(
+      ws: WritableFakeSocket,
+      message: string,
+    ): void | Promise<void>;
+    handleClose(
+      ws: WritableFakeSocket,
+      code: number,
+      reason: string,
+    ): void | Promise<void>;
+    connections: Map<string, { readonly connection: TransportConnection }>;
+  };
+  const closes: { code: number; reason: string }[] = [];
+  const sockets: WritableFakeSocket[] = [];
+  const server = {
+    // Bun's `upgrade(request, options)` takes `{ data }`, and the transport
+    // stores only the connection id there.
+    upgrade: (
+      _request: Request,
+      options: { readonly data: { readonly id: string } },
+    ): boolean => {
+      sockets.push({
+        data: options.data,
+        readyState: WebSocket.OPEN,
+        send: write,
+        close: (code, reason) => {
+          closes.push({ code, reason });
+        },
+      });
+      return true;
+    },
+  };
+  internals.handleFetch(
+    new Request('http://127.0.0.1/', { headers: { upgrade: 'websocket' } }),
+    server,
+  );
+  const socket = sockets.at(0);
+  if (socket === undefined) {
+    throw new Error('expected the transport to upgrade the fake request');
+  }
+  await internals.handleOpen(socket);
+  const connection = internals.connections.get(socket.data.id)?.connection;
+  if (connection === undefined) {
+    throw new Error('expected the fake connection to be registered');
+  }
+  return {
+    connection,
+    closes,
+    socket,
+    receive: async (message) => {
+      await internals.handleMessage(socket, message);
+    },
+    reportClose: async (code, reason) => {
+      await internals.handleClose(socket, code, reason);
+    },
+  };
+}
+
 /** Large enough to fill the kernel and Bun buffers on its own. */
 const FILLER_BYTES = 900_000;
 /** Enough payloads to overflow the socket buffer even on a paused client. */

@@ -1,9 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import type {
-  TransportCloseReason,
-  TransportConnection,
-} from 'mud-framework-core';
+import type { TransportCloseReason } from 'mud-framework-core';
 import {
   openClient,
   rejectionOf,
@@ -14,6 +11,7 @@ import {
 import { SEND_BACKLOG_CLOSE_CODE } from './close-codes.ts';
 import {
   captureLogger,
+  fakeConnection,
   first,
   floodConnection,
   lastPending,
@@ -24,80 +22,6 @@ import {
   until,
 } from './ws-transport.support.ts';
 import { WsTransport } from './ws-transport.ts';
-
-/**
- * A connection registered through the transport's own upgrade path whose socket
- * is a test double, so a test can decide what Bun's `send` returns and read the
- * close the transport asks for.
- *
- * The outbound-overflow close code is only observable this way: the overflow
- * fires because the client's buffer is full, and in that state a real client
- * cannot receive the close frame the transport then writes. This borrows the
- * private callbacks the same way the message tests do.
- */
-async function fakeConnection(
-  transport: WsTransport,
-  write: (payload: string | Uint8Array) => number,
-): Promise<{
-  connection: TransportConnection;
-  closes: { code: number; reason: string }[];
-  socket: { readyState: number };
-}> {
-  const internals = transport as unknown as {
-    handleFetch(request: Request, server: unknown): Response | undefined;
-    handleOpen(ws: {
-      readonly data: { readonly id: string };
-      close(code: number, reason: string): void;
-      send(payload: string | Uint8Array): number;
-    }): void | Promise<void>;
-    connections: Map<string, { readonly connection: TransportConnection }>;
-  };
-  const closes: { code: number; reason: string }[] = [];
-  let socket:
-    | {
-        readonly data: { readonly id: string };
-        readyState: number;
-        close(code: number, reason: string): void;
-        send(payload: string | Uint8Array): number;
-      }
-    | undefined;
-  const server = {
-    // Bun's `upgrade(request, options)` takes `{ data }`, and the transport
-    // stores its per-connection record there.
-    upgrade: (
-      _request: Request,
-      options: {
-        readonly data: {
-          readonly id: string;
-          readonly connection: TransportConnection;
-        };
-      },
-    ): boolean => {
-      socket = {
-        data: options.data,
-        readyState: WebSocket.OPEN,
-        send: write,
-        close: (code, reason) => {
-          closes.push({ code, reason });
-        },
-      };
-      return true;
-    },
-  };
-  internals.handleFetch(
-    new Request('http://127.0.0.1/', { headers: { upgrade: 'websocket' } }),
-    server,
-  );
-  if (socket === undefined) {
-    throw new Error('expected the transport to upgrade the fake request');
-  }
-  await internals.handleOpen(socket);
-  const connection = [...internals.connections.values()][0]?.connection;
-  if (connection === undefined) {
-    throw new Error('expected the fake connection to be registered');
-  }
-  return { connection, closes, socket };
-}
 
 /**
  * The flood reaches tens of megabytes. Timeout and disconnect tests need it

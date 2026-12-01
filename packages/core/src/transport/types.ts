@@ -33,6 +33,10 @@ export interface TransportHandlers {
    * May return a promise so the transport can await delivery: ordered
    * processing needs the handler's completion, and the execution model is
    * async throughout.
+   *
+   * MUST NOT be called once the connection is closing (`close()` took effect
+   * or the transport decided to drop it), even if `onDisconnect` has not been
+   * reported yet: until then the layer cannot see a transport-side drop.
    */
   onMessage(
     connection: TransportConnection,

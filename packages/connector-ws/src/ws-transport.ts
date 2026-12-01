@@ -237,6 +237,11 @@ export class WsTransport implements Transport {
       this.handleUnknownConnection(ws, 'message');
       return undefined;
     }
+    if (!state.open) {
+      // The entry stays until `handleClose`, but closing starts when `open` is
+      // cleared; input stops there, however late Bun reports the close.
+      return undefined;
+    }
     const payload = normalizePayload(message);
     return this.invoke(state, (handlers) =>
       handlers.onMessage(state.connection, payload),
