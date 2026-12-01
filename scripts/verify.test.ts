@@ -1,7 +1,9 @@
 import { expect, test } from 'bun:test';
 import {
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -11,6 +13,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const verifier = join(import.meta.dir, 'verify.ts');
+// 钩子环境中的 GIT_DIR（linked worktree 导出）、GIT_INDEX_FILE 等优先于 cwd，fixture 继承后会改写调用方仓库。
+const listing = Bun.spawnSync(['git', 'rev-parse', '--local-env-vars']);
+const repositoryVariableNames = new Set(
+  listing.stdout.toString().trim().split('\n'),
+);
+if (listing.exitCode !== 0 || !repositoryVariableNames.has('GIT_DIR')) {
+  throw new Error(
+    `git rev-parse --local-env-vars 未返回含 GIT_DIR 的清单（exit=${listing.exitCode}）: ${listing.stderr.toString().trim()}`,
+  );
+}
 
 interface FixtureOptions {
   trackedText?: string;
@@ -22,11 +34,19 @@ interface FixtureOptions {
 
 function fixture(options: FixtureOptions = {}) {
   const root = mkdtempSync(join(tmpdir(), 'mud-verify-'));
+  const env = Object.fromEntries(
+    Object.entries({
+      ...process.env,
+      MUD_TEST_POSTGRES_URL: 'fixture-present',
+      ...options.env,
+    }).filter(([name]) => !repositoryVariableNames.has(name)),
+  );
   const write = (path: string, text: string) =>
     writeFileSync(join(root, path), text);
   const git = (...args: string[]) => {
-    const result = Bun.spawnSync(['git', ...args], { cwd: root });
+    const result = Bun.spawnSync(['git', ...args], { cwd: root, env });
     if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+    return result.stdout.toString();
   };
   mkdirSync(join(root, 'node_modules'));
   write('.gitignore', 'node_modules/\n');
@@ -71,11 +91,7 @@ if (gate === ${JSON.stringify(options.failGate ?? '')}) {
   const run = async (...args: string[]) => {
     const child = Bun.spawn([process.execPath, verifier, ...args], {
       cwd: root,
-      env: {
-        ...process.env,
-        MUD_TEST_POSTGRES_URL: 'fixture-present',
-        ...options.env,
-      },
+      env,
       stdout: 'pipe',
       stderr: 'pipe',
     });
@@ -93,6 +109,17 @@ if (gate === ${JSON.stringify(options.failGate ?? '')}) {
     run,
     cleanup: () => rmSync(root, { recursive: true, force: true }),
   };
+}
+
+function snapshot(dir: string) {
+  return Object.fromEntries(
+    readdirSync(dir, { encoding: 'utf8', recursive: true })
+      .filter((path) => lstatSync(join(dir, path)).isFile())
+      .map((path) => [
+        path,
+        Bun.hash(readFileSync(join(dir, path))).toString(16),
+      ]),
+  );
 }
 
 test('CLI reports extra and missing paths and exits nonzero', async () => {
@@ -512,20 +539,14 @@ test.each([
 test('CLI explicitly accepts a clean tree and does not modify it', async () => {
   const repo = fixture();
   try {
-    const before = Bun.spawnSync(['git', 'status', '--porcelain', '-uall'], {
-      cwd: repo.root,
-    }).stdout.toString();
+    const before = repo.git('status', '--porcelain', '-uall');
     const result = await repo.run('--expect', '');
     expect(result.output).toContain('无改动');
     expect(result.output).toContain('预期 0，实际 0；完全一致');
     expect(result.output).toContain('pass=2 / fail=0 / skip=0 / 总数=2');
     expect(result.output).toContain('结论: 已验证；exit=0');
     expect(result.exitCode).toBe(0);
-    expect(
-      Bun.spawnSync(['git', 'status', '--porcelain', '-uall'], {
-        cwd: repo.root,
-      }).stdout.toString(),
-    ).toBe(before);
+    expect(repo.git('status', '--porcelain', '-uall')).toBe(before);
   } finally {
     repo.cleanup();
   }
@@ -637,6 +658,33 @@ test('CLI includes both paths of a staged rename', async () => {
     expect(result.exitCode).toBe(0);
   } finally {
     repo.cleanup();
+  }
+});
+
+test('CLI fixtures ignore GIT_DIR and GIT_INDEX_FILE from a linked worktree hook', async () => {
+  const host = fixture({ trackedText: 'export const host = true;\n' });
+  const linked = mkdtempSync(join(tmpdir(), 'mud-verify-linked-'));
+  try {
+    host.git('-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-q', linked);
+    const gitDir = host
+      .git('-C', linked, 'rev-parse', '--absolute-git-dir')
+      .trim();
+    const before = snapshot(host.root);
+    const repo = fixture({
+      env: { GIT_DIR: gitDir, GIT_INDEX_FILE: join(gitDir, 'index') },
+    });
+    try {
+      repo.git('mv', 'tracked.ts', 'renamed.ts');
+      const result = await repo.run('--expect', 'tracked.ts,renamed.ts');
+      expect(snapshot(host.root)).toEqual(before);
+      expect(result.output).toContain('预期 2，实际 2；完全一致');
+      expect(result.exitCode).toBe(0);
+    } finally {
+      repo.cleanup();
+    }
+  } finally {
+    host.cleanup();
+    rmSync(linked, { recursive: true, force: true });
   }
 });
 
