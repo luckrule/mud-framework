@@ -7,6 +7,7 @@
 - Portal 组合 `Transport`、`IpcExecutor({spawn})` 与 `ConnectionLayer`；Server 调用 `runServerProcess({createBackend, extensions})`，每个 OS 进程只调用一次。
 - `spawnBunServer` 只兼容 Bun 子进程；使用裸命令名时，部署环境的 `PATH` 必须包含 Bun。
 - 目录、schema、迁移与种子在 Server 的 `createBackend` 中完成，不在 Portal 或 prepared 阶段执行；初始化失败时应用关闭已打开的后端。
+- `createBackend(context)` 与 Extension 的 `register(registrar, context)` 共用一个 `context.signal`。启动中的 `shutdown`、链路断开或父进程丢失在接管启动的同一轮 abort 它，`reason` 为 `ServerStartupAbortedError`（`code` 为 `SERVER_STARTUP_ABORTED`，`trigger` 为 `shutdown`、`channel-closed` 或 `parent-gone`）。signal 只覆盖启动：ready 之后的停止与启动失败都不 abort 它，运行期关闭由排空与 `backend.close()` 负责，绑在 signal 上的资源不会在排空中途被拆。应用在 signal 上注册的 abort 监听器不得抛错：抛出的异常不会到达 `abort()` 的调用方，而是按未捕获异常处理；未安装 `uncaughtException` 处理器时，Server 进程默认以退出码 1 退出，关闭流程走不完。
 - `runServerProcess` 正常关闭时 resolve，启动失败或 IPC 链路断开时 reject；Server 入口将异常退出映射为非零退出码。
 - 子进程 stdout、stderr 默认继承 Portal 对应流，框架默认日志写 stdout；要求纯结构化输出的装配须分离应用裸输出与日志流。
 - `stderrTailLines` 可捕获并转发子进程 stderr 尾部，通过 `ServerExitInfo.stderrTail` 与切换失败详情提供诊断；它不参与退出确认，捕获模式另有有界排空等待。
@@ -32,6 +33,7 @@
 
 - SQLite 默认使用内存库，文件库不创建父目录；`maxTransactionDurationMs` 默认为 `Infinity`，可设为正的有限数；业务唯一约束由应用建表声明。
 - PostgreSQL 不设置隔离级别，使用数据库会话默认值；`maxTransactionDurationMs` 声明为 `Infinity`，池的 `max` 限制事务并行度。
+- `PostgresBackend.open` 同步建池，连接留到首个查询；`PostgresBackend.connect({signal})` 等首个连接建立后返回，abort 时立即关池并以 `signal.reason` 拒绝，signal 只覆盖这次连接。SQLite 同步打开，无可中止的步骤，不接收 signal。
 - SQLite 的 `close()` 拒绝新入口并排空已准入事务，现有句柄在事务回调结束后失效；PostgreSQL 的 `close()` 同时拒绝现有句柄的后续读写。
 - Extension 通过 `requires` 声明最低能力，通过 `required` 声明启动必需性；降级维度在 Server 启动时各记一条 warn，字段为 `capability`、`declared`、`consequence`。
 - `transactions: none` 时，首次写入失败后拒绝同请求的后续写入，读取不受限，已写入部分不撤销。
@@ -83,4 +85,4 @@
 - 事件退订、执行器关闭、传输关闭依次执行，前一步失败不跳过后续步骤；单项失败直接传播，多项失败时按此顺序用 `AggregateError` 报告。启动失败的清理失败只记录日志，调用方得到原始启动错误，之后的 `stop()` 仍报告这些失败；重复 `stop()` 返回同一结果，`stopped` 或 `listening: false` 不证明资源已释放。
 - 外部停止预算覆盖连接层排空、执行器关闭、传输关闭三段；`IpcExecutor.closeBudgetMs` 仅覆盖执行器，预算来源见 [`budget.ts`](../packages/core/src/shared/budget.ts) 与 [`connection-layer-options.ts`](../packages/core/src/portal/connection-layer-options.ts)。
 - Portal 丢失后 Server 尝试有界排空与关闭后端，入口 Promise reject；Portal 内存中的未确认输入随之丢失。
-- 启动中的 `shutdown`、链路断开与父进程丢失不等待启动完成：`shutdown` 以其 `timeoutMs` 为界，后两者与启动失败的清理以固定中止预算 [`ABORT_TIMEOUT_MS`](../packages/core/src/server/server-shutdown.ts) 为界；未返回的 Extension `register` 被放弃，预算内未返回的 `createBackend` 所建后端在返回后关闭。入口 Promise 结算不代表后端已关闭。
+- 启动中的 `shutdown`、链路断开与父进程丢失不等待启动完成：`shutdown` 以其 `timeoutMs` 为界，后两者与启动失败的清理以固定中止预算 [`ABORT_TIMEOUT_MS`](../packages/core/src/server/server-shutdown.ts) 为界。启动钩子的 signal 是协作式的，预算仍是上限：未返回的 Extension `register` 被放弃，预算内未返回的 `createBackend` 所建后端在返回后关闭，该关闭失败记录 `STORAGE_LATE_CLOSE_FAILED`。入口 Promise 结算不代表后端已关闭。

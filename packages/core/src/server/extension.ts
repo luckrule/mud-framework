@@ -21,6 +21,22 @@ export interface ExtensionRegistrar {
 }
 
 /**
+ * What the startup hooks receive: `createBackend` and each Extension's
+ * `register` get the same `signal`.
+ */
+export interface StartupContext {
+  /**
+   * Aborts in the turn a `shutdown`, a closed link or a lost parent stops the
+   * start before `ready`, with a `ServerStartupAbortedError` as its reason.
+   * Cooperative: the stop's budget still bounds a hook that ignores it. It
+   * never aborts after the start is over, so a runtime stop or a failed start
+   * leaves it untouched: the runtime close belongs to the drain and
+   * `backend.close()`, and a failed start has no hook still running.
+   */
+  readonly signal: AbortSignal;
+}
+
+/**
  * A packaged unit of business capability: it registers handlers and
  * declares the storage capabilities it cannot work without.
  */
@@ -35,5 +51,8 @@ export interface Extension {
    * startup instead of being skipped.
    */
   readonly required?: boolean;
-  register(registrar: ExtensionRegistrar): void | Promise<void>;
+  register(
+    registrar: ExtensionRegistrar,
+    context: StartupContext,
+  ): void | Promise<void>;
 }

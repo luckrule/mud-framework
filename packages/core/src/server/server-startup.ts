@@ -28,6 +28,27 @@ export class ServerStartupError extends Error {
   }
 }
 
+/** The stop that ended a start before `ready`. */
+export type StartupAbortTrigger = 'shutdown' | 'channel-closed' | 'parent-gone';
+
+/**
+ * The reason a startup hook's `signal` aborts with. One code for every stop,
+ * like the other process errors; `trigger` tells the stops apart, so a hook
+ * branches on it rather than on the message.
+ */
+export class ServerStartupAbortedError extends Error {
+  readonly code = 'SERVER_STARTUP_ABORTED';
+  readonly trigger: StartupAbortTrigger;
+  readonly reason: string;
+
+  constructor(trigger: StartupAbortTrigger, reason: string) {
+    super(`server startup aborted by ${trigger}: ${reason}`);
+    this.name = 'ServerStartupAbortedError';
+    this.trigger = trigger;
+    this.reason = reason;
+  }
+}
+
 /** The running pieces a started Server hands to the process that owns it. */
 export interface Runtime {
   readonly dispatcher: Dispatcher;
@@ -65,16 +86,17 @@ export interface StartupDeps {
  * them.
  *
  * Opening and closing are split so the caller can bound the close: `run` only
- * opens, and `release` stops the start at its next step and closes what it
- * opened. Business code that never returns therefore cannot hold a stop: a
- * pending `register` is no longer awaited, since the framework gives it no
- * storage to hold open, and a backend still being created is closed once it
- * arrives.
+ * opens, `release` stops the start at its next step and aborts the signal its
+ * hooks got, and `close` closes what it opened. Business code that never
+ * returns therefore cannot hold a stop: a pending `register` is no longer
+ * awaited, since the framework gives it no storage to hold open, and a backend
+ * still being created is closed once it arrives.
  */
 export class ServerStartup {
   private readonly deps: StartupDeps;
+  /** Its signal is the one `createBackend` and every `register` get. */
   private readonly stop = new AbortController();
-  /** Set before `createBackend` runs, so a release at any point finds it. */
+  /** Set before `createBackend` runs, so a close at any point finds it. */
   private creating: Promise<StorageBackend> | undefined;
   private backendPending = false;
   private dispatcher: Dispatcher | undefined;
@@ -116,7 +138,7 @@ export class ServerStartup {
     const created = Promise.withResolvers<StorageBackend>();
     this.creating = created.promise;
     this.backendPending = true;
-    void createBackend(options)
+    void createBackend(options, this.stop.signal)
       .finally(() => {
         this.backendPending = false;
       })
@@ -206,13 +228,12 @@ export class ServerStartup {
   }
 
   /**
-   * Stops the start and closes what it opened, at most once. The promise
-   * settles with that close, which for a backend still being created waits for
-   * the creation; the caller bounds the wait, and settling does not mean
-   * storage was released.
+   * Stops the start in this turn: the hooks' signal aborts with `trigger` as
+   * its reason before anything else runs, and the start takes no further step.
+   * Then closes what it opened; see `close`.
    */
-  release(): Promise<void> {
-    this.stop.abort();
+  release(trigger: StartupAbortTrigger, reason: string): Promise<void> {
+    this.stop.abort(new ServerStartupAbortedError(trigger, reason));
     return this.close();
   }
 
@@ -224,7 +245,15 @@ export class ServerStartup {
     return reportStartupFailure(error, this.deps.logger);
   }
 
-  private close(): Promise<void> {
+  /**
+   * Closes what the start opened, at most once. The promise settles with that
+   * close, which for a backend still being created waits for the creation; the
+   * caller bounds the wait, and settling does not mean storage was released. A
+   * failed start closes through here without `release`: none of its hooks is
+   * still running, so there is nothing to abort.
+   * Call only after `release` or a failure in `run`.
+   */
+  close(): Promise<void> {
     if (this.closing === undefined) {
       this.closing = this.closeOpened();
       // A failed start begins the close before any caller waits on it, so its
@@ -282,7 +311,10 @@ async function registerExtensions(
         },
       };
       // oxlint-disable-next-line eslint/no-await-in-loop -- registration order is the contract: a later Extension may rely on an earlier one's handlers
-      await untilReleased(extension.register(registrar), released);
+      await untilReleased(
+        extension.register(registrar, { signal: released }),
+        released,
+      );
       if (released.aborted) {
         return skipped;
       }
@@ -332,9 +364,10 @@ function untilReleased(
 
 async function createBackend(
   options: ServerProcessOptions,
+  signal: AbortSignal,
 ): Promise<StorageBackend> {
   try {
-    return await options.createBackend();
+    return await options.createBackend({ signal });
   } catch (error) {
     throw new ServerStartupError(
       `storage backend could not be created: ${messageOf(error)}`,

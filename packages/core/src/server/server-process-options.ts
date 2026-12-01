@@ -2,12 +2,14 @@ import type { IpcChannel } from '../ipc/channel.ts';
 import type { Logger } from '../logging/types.ts';
 import type { StorageBackend } from '../storage/types.ts';
 import type { DispatcherOptions } from './dispatcher.ts';
-import type { Extension } from './extension.ts';
+import type { Extension, StartupContext } from './extension.ts';
 
 /** The production contract for `runServerProcess`; exported from the package. */
 export interface ServerProcessOptions {
   /** Builds the storage backend. Called once per process start. */
-  createBackend: () => Promise<StorageBackend> | StorageBackend;
+  createBackend: (
+    context: StartupContext,
+  ) => Promise<StorageBackend> | StorageBackend;
   /**
    * Extensions in registration order. Each is checked against the backend
    * before its `register` runs.

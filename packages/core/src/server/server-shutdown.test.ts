@@ -40,7 +40,7 @@ describe('ServerShutdown', () => {
         completed.reject(new Error(`the completion was rejected: ${reason}`));
       },
     });
-    // A start that never ran opened nothing, so its release settles at once.
+    // A start that never ran opened nothing, so its close settles at once.
     const startup = new ServerStartup({
       options: {
         createBackend: () => new MemoryStorageBackend(),

@@ -47,7 +47,7 @@ Portal 是连接层进程，Server 是业务进程；IPC 消息类型见 [`proto
 2. Server 的有界关闭流程结束后发送 `{type: 'closed', reason: 'shutdown'}`，关闭 IPC 并退出；未激活的 Server 无需打开存储即可关闭，激活后、`ready` 前的 Server 不等待启动完成。
 3. Portal 有界等待确认与进程退出，必要时 kill 后再次有界等待；仍无法确认退出则关闭失败，并保留写者屏障。
 
-`closed` 只表示有界关闭流程结束，不代表后端关闭成功或资源已释放。后端关闭失败或等待超时分别记录 `STORAGE_CLOSE_FAILED`、`STORAGE_CLOSE_TIMEOUT`；启动中被停止时，预算耗尽而 `createBackend` 仍未返回记录 `STORAGE_CREATE_TIMEOUT`，所建后端在返回后关闭。这些情况仍可能发送 `closed`，存储可能仍被持有，旧写者退出必须以进程退出观测为准。
+`closed` 只表示有界关闭流程结束，不代表后端关闭成功或资源已释放。后端关闭失败或等待超时分别记录 `STORAGE_CLOSE_FAILED`、`STORAGE_CLOSE_TIMEOUT`；启动中被停止时，预算耗尽而 `createBackend` 仍未返回记录 `STORAGE_CREATE_TIMEOUT`，所建后端在返回后关闭，该关闭失败记录 `STORAGE_LATE_CLOSE_FAILED`。这些情况仍可能发送 `closed`，存储可能仍被持有，旧写者退出必须以进程退出观测为准。
 
 ## 错误码语义
 
@@ -84,8 +84,9 @@ Portal 是连接层进程，Server 是业务进程；IPC 消息类型见 [`proto
 
 ## 关闭日志
 
-用于诊断 Server 关闭流程中未按时返回的后端调用与无法关闭的 IPC 链路；记录后关闭流程照常结束。
+用于诊断 Server 关闭流程中未按时返回的后端调用、无法关闭的 IPC 链路，以及流程结束后迟到后端的关闭失败；记录后关闭流程照常结束。
 
 - `STORAGE_CLOSE_TIMEOUT`：`code`、`timeoutMs`、`pendingRequests`、`requestIds`；后两项只在 Server 已安装请求处理器时出现。
 - `STORAGE_CREATE_TIMEOUT`：`code`、`timeoutMs`。
+- `STORAGE_LATE_CLOSE_FAILED`：`code`、`reason`；记录 `STORAGE_CREATE_TIMEOUT` 之后，`createBackend` 才返回的后端关闭失败时记录。此时关闭流程已经结束，所以不用流程内的 `STORAGE_CLOSE_FAILED`，一次关闭流程只报告一种存储结局。
 - `IPC_CLOSE_FAILED`：`code`、`stage`、`reason`；关闭 IPC 抛错时记录，`stage` 为 `shutdown`（有序关闭）、`abort`（父进程丢失后的中止）或 `startup`（启动失败的清理）。Portal 已关闭的链路不再关闭。
