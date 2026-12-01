@@ -49,8 +49,9 @@ export interface ServerProcessOptions {
  */
 export interface ServerProcessTestOptions extends ServerProcessOptions {
   /**
-   * Overrides the budget for each abort step (see `ABORT_TIMEOUT_MS`). Exists
-   * for tests, which would otherwise have to wait the real 5s.
+   * Overrides `ABORT_TIMEOUT_MS`, the one deadline an abort or a failed
+   * start's cleanup shares across its steps. Exists for tests, which would
+   * otherwise have to wait the real 5s.
    */
   abortTimeoutMs?: number;
   /**

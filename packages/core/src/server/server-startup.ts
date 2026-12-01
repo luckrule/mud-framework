@@ -45,6 +45,12 @@ export interface StartupResult {
 export interface StartupDeps {
   readonly options: ServerProcessOptions;
   readonly logger: Logger;
+  /**
+   * Called in the turn a step fails, before the failure is logged. The caller
+   * sees the rejection only a microtask later, and a stop in between must
+   * already find the start failed instead of taking it over.
+   */
+  readonly onFailure: () => void;
 }
 
 /**
@@ -58,70 +64,128 @@ export interface StartupDeps {
  * delivers immediately after `ready` would lose
  * them.
  *
- * Throws `ServerStartupError` when any step fails, after attempting to close
- * whatever was opened; a close failure is logged as `STORAGE_CLOSE_FAILED` and
- * is not a promise that the backend was released.
+ * Opening and closing are split so the caller can bound the close: `run` only
+ * opens, and `release` stops the start at its next step and closes what it
+ * opened. Business code that never returns therefore cannot hold a stop: a
+ * pending `register` is no longer awaited, since the framework gives it no
+ * storage to hold open, and a backend still being created is closed once it
+ * arrives.
  */
-export async function startServer(deps: StartupDeps): Promise<StartupResult> {
-  const { options, logger } = deps;
-  let maxEventsPerRequest: number;
-  try {
-    // The cap is validated before any storage is opened, so an
-    // invalid configuration refuses startup without creating a backend. The
-    // Dispatcher validates again as its own precondition.
-    maxEventsPerRequest = resolveMaxEventsPerRequest(
-      options.maxEventsPerRequest,
-    );
-  } catch (error) {
-    throw reportStartupFailure(error, logger);
+export class ServerStartup {
+  private readonly deps: StartupDeps;
+  private readonly stop = new AbortController();
+  /** Set before `createBackend` runs, so a release at any point finds it. */
+  private creating: Promise<StorageBackend> | undefined;
+  private backendPending = false;
+  private dispatcher: Dispatcher | undefined;
+  private closing: Promise<void> | undefined;
+
+  constructor(deps: StartupDeps) {
+    this.deps = deps;
   }
-  const backend = await createBackend(options, logger);
-  let dispatcher: Dispatcher | undefined;
-  try {
-    // The backend self-checks its declaration before any
-    // handler can see it. A declaration the framework cannot reason about is
-    // refused here, not degraded into undefined later.
-    const checked = checkBackendCapabilities(backend.capabilities());
-    if (!checked.ok) {
-      throw new ServerStartupError(
-        `storage capability self-check failed: ${checked.reason}`,
+
+  /** Whether `release` was called; a released start takes no further step. */
+  get released(): boolean {
+    return this.stop.signal.aborted;
+  }
+
+  /** Whether `createBackend` was called and has not returned yet. */
+  get creatingBackend(): boolean {
+    return this.backendPending;
+  }
+
+  /**
+   * Opens the runtime; call once. Rejects with `ServerStartupError` when a step
+   * fails, logged once and with the close of whatever was opened already
+   * begun. Once released it rejects without reporting a failure, because the
+   * caller that released it owns the outcome.
+   */
+  async run(): Promise<StartupResult> {
+    const { options, logger } = this.deps;
+    let maxEventsPerRequest: number;
+    try {
+      // The cap is validated before any storage is opened, so an
+      // invalid configuration refuses startup without creating a backend. The
+      // Dispatcher validates again as its own precondition.
+      maxEventsPerRequest = resolveMaxEventsPerRequest(
+        options.maxEventsPerRequest,
       );
+    } catch (error) {
+      throw this.failure(error);
     }
-    // A backend weaker than the strongest level is a degradation,
-    // reported once per dimension here so it stays at startup volume. The
-    // `ready` info line below carries the full declaration; these lines carry
-    // what each shortfall costs the business. Both are needed: one for the
-    // whole picture, one per consequence.
-    for (const degradation of degradations(checked.capabilities)) {
-      logger.warn(
-        {
-          capability: degradation.capability,
-          declared: degradation.declared,
-          consequence: degradation.consequence,
-        },
-        'storage capability degraded',
+    const created = Promise.withResolvers<StorageBackend>();
+    this.creating = created.promise;
+    this.backendPending = true;
+    void createBackend(options)
+      .finally(() => {
+        this.backendPending = false;
+      })
+      .then(created.resolve, created.reject);
+    let backend: StorageBackend;
+    try {
+      backend = await created.promise;
+    } catch (error) {
+      throw this.failure(error);
+    }
+    if (this.released) {
+      throw releasedError();
+    }
+    let runtime: Runtime;
+    let skippedExtensions: number;
+    try {
+      // The backend self-checks its declaration before any
+      // handler can see it. A declaration the framework cannot reason about is
+      // refused here, not degraded into undefined later.
+      const checked = checkBackendCapabilities(backend.capabilities());
+      if (!checked.ok) {
+        throw new ServerStartupError(
+          `storage capability self-check failed: ${checked.reason}`,
+        );
+      }
+      // A backend weaker than the strongest level is a degradation,
+      // reported once per dimension here so it stays at startup volume. The
+      // `ready` info line below carries the full declaration; these lines carry
+      // what each shortfall costs the business. Both are needed: one for the
+      // whole picture, one per consequence.
+      for (const degradation of degradations(checked.capabilities)) {
+        logger.warn(
+          {
+            capability: degradation.capability,
+            declared: degradation.declared,
+            consequence: degradation.consequence,
+          },
+          'storage capability degraded',
+        );
+      }
+      const dispatcher = new Dispatcher({
+        backend,
+        timeoutMs: options.timeoutMs,
+        maxEventsPerRequest,
+        authorize: options.authorize,
+        logger,
+      });
+      this.dispatcher = dispatcher;
+      runtime = {
+        dispatcher,
+        executor: new DispatcherExecutor({ dispatcher }),
+        capabilities: checked.capabilities,
+      };
+      // Every Extension is checked against the backend and
+      // registered before Portal can deliver anything.
+      skippedExtensions = await registerExtensions(
+        options.extensions,
+        dispatcher,
+        checked.capabilities,
+        logger,
+        this.stop.signal,
       );
+    } catch (error) {
+      void this.close();
+      throw this.failure(error);
     }
-    dispatcher = new Dispatcher({
-      backend,
-      timeoutMs: options.timeoutMs,
-      maxEventsPerRequest,
-      authorize: options.authorize,
-      logger,
-    });
-    const runtime: Runtime = {
-      dispatcher,
-      executor: new DispatcherExecutor({ dispatcher }),
-      capabilities: checked.capabilities,
-    };
-    // Every Extension is checked against the backend and
-    // registered before Portal can deliver anything.
-    const skippedExtensions = await registerExtensions(
-      options.extensions,
-      dispatcher,
-      checked.capabilities,
-      logger,
-    );
+    if (this.released) {
+      throw releasedError();
+    }
     if (
       skippedExtensions > 0 &&
       skippedExtensions === options.extensions.length
@@ -139,15 +203,50 @@ export async function startServer(deps: StartupDeps): Promise<StartupResult> {
     // known here. The caller logs and sends `ready` together, so this line would
     // otherwise claim readiness before the wire did.
     return { runtime, skippedExtensions };
-  } catch (error) {
-    let failure: ServerStartupError;
-    try {
-      failure = reportStartupFailure(error, logger);
-    } finally {
-      await closeQuietly(dispatcher, backend, logger);
-    }
-    throw failure;
   }
+
+  /**
+   * Stops the start and closes what it opened, at most once. The promise
+   * settles with that close, which for a backend still being created waits for
+   * the creation; the caller bounds the wait, and settling does not mean
+   * storage was released.
+   */
+  release(): Promise<void> {
+    this.stop.abort();
+    return this.close();
+  }
+
+  private failure(error: unknown): Error {
+    if (this.released) {
+      return releasedError();
+    }
+    this.deps.onFailure();
+    return reportStartupFailure(error, this.deps.logger);
+  }
+
+  private close(): Promise<void> {
+    if (this.closing === undefined) {
+      this.closing = this.closeOpened();
+      // A failed start begins the close before any caller waits on it, so its
+      // rejection must not surface as unhandled in the meantime.
+      void this.closing.catch(() => undefined);
+    }
+    return this.closing;
+  }
+
+  private async closeOpened(): Promise<void> {
+    if (this.dispatcher !== undefined) {
+      await this.dispatcher.close();
+      return;
+    }
+    // A failed creation opened nothing to close.
+    const backend = await this.creating?.catch(() => undefined);
+    await backend?.close();
+  }
+}
+
+function releasedError(): Error {
+  return new Error('server startup was released before ready');
 }
 
 /**
@@ -158,12 +257,15 @@ export async function startServer(deps: StartupDeps): Promise<StartupResult> {
  * handlers exist; one Extension being skipped does not affect the others. A
  * `required` Extension that fails is different: the process cannot run
  * without it, so startup is refused before `ready`.
+ *
+ * Stops at the first `register` still pending when `released` aborts.
  */
 async function registerExtensions(
   extensions: readonly Extension[],
   dispatcher: Dispatcher,
   capabilities: StorageCapabilities,
   logger: Logger,
+  released: AbortSignal,
 ): Promise<number> {
   let skipped = 0;
   for (const extension of extensions) {
@@ -180,7 +282,10 @@ async function registerExtensions(
         },
       };
       // oxlint-disable-next-line eslint/no-await-in-loop -- registration order is the contract: a later Extension may rely on an earlier one's handlers
-      await extension.register(registrar);
+      await untilReleased(extension.register(registrar), released);
+      if (released.aborted) {
+        return skipped;
+      }
       logger.info({ extension: extension.name }, 'extension registered');
       continue;
     }
@@ -202,18 +307,37 @@ async function registerExtensions(
   return skipped;
 }
 
+/**
+ * Waits for `step` unless `released` aborts first. The race also consumes a
+ * rejection that lands after the release, which nobody reads any more.
+ */
+function untilReleased(
+  step: void | Promise<void>,
+  released: AbortSignal,
+): Promise<void> {
+  const abandoned = Promise.withResolvers<void>();
+  if (released.aborted) {
+    abandoned.resolve();
+  } else {
+    released.addEventListener(
+      'abort',
+      () => {
+        abandoned.resolve();
+      },
+      { once: true },
+    );
+  }
+  return Promise.race([step, abandoned.promise]);
+}
+
 async function createBackend(
   options: ServerProcessOptions,
-  logger: Logger,
 ): Promise<StorageBackend> {
   try {
     return await options.createBackend();
   } catch (error) {
-    throw reportStartupFailure(
-      new ServerStartupError(
-        `storage backend could not be created: ${messageOf(error)}`,
-      ),
-      logger,
+    throw new ServerStartupError(
+      `storage backend could not be created: ${messageOf(error)}`,
     );
   }
 }
@@ -241,23 +365,4 @@ function reportStartupFailure(
     // Diagnostic getters must not replace the startup failure.
   }
   return failure;
-}
-
-async function closeQuietly(
-  dispatcher: Dispatcher | undefined,
-  backend: StorageBackend,
-  logger: Logger,
-): Promise<void> {
-  try {
-    if (dispatcher !== undefined) {
-      await dispatcher.close();
-    } else {
-      await backend.close();
-    }
-  } catch (error) {
-    logger.error(
-      { code: 'STORAGE_CLOSE_FAILED', reason: messageOf(error) },
-      'storage backend could not be closed',
-    );
-  }
 }
