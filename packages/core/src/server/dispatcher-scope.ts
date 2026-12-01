@@ -120,7 +120,7 @@ export function recordEvent(
 
 /**
  * Records one broadcast addressed to every named Session. The
- * whole list is one buffered entry — one IPC message, one Portal-side encode,
+ * whole list is one entry in the success result — one Portal-side encode,
  * one shared `eventId` — so the cap counts emissions, not recipients; fanning
  * out is bounded by each receiving buffer's own bound instead. An
  * empty list records nothing: there is no address to buffer, and the caller

@@ -128,10 +128,10 @@ describe('ConnectionLayer event backlog bounds', () => {
       // The first event is on the wire but not settled (counted until it is);
       // the second fills the queue, so the third is the one that overflows.
       const held = h.transport.holdSends('c1');
-      h.controlled.emit(connectionEvent('e:0', payload));
-      h.controlled.emit(connectionEvent('e:1', payload));
+      h.deliver(connectionEvent('e:0', payload));
+      h.deliver(connectionEvent('e:1', payload));
       await held.entered;
-      h.controlled.emit(connectionEvent('e:2', payload));
+      h.deliver(connectionEvent('e:2', payload));
       await tick();
 
       // The frame is not discarded: the connection that could not accept it is
@@ -185,11 +185,11 @@ describe('ConnectionLayer event backlog bounds', () => {
       // e:0 is handed to c1's connection queue and held there; e:1 and e:2 fill
       // the Session's own queue, so e:3 is the one the Session bound refuses.
       const held = h.transport.holdSends('c1');
-      h.controlled.emit(sessionEvent('e:0', payload));
+      h.deliver(sessionEvent('e:0', payload));
       await held.entered;
-      h.controlled.emit(sessionEvent('e:1', payload));
-      h.controlled.emit(sessionEvent('e:2', payload));
-      h.controlled.emit(sessionEvent('e:3', payload));
+      h.deliver(sessionEvent('e:1', payload));
+      h.deliver(sessionEvent('e:2', payload));
+      h.deliver(sessionEvent('e:3', payload));
       await tick();
 
       // The Session queue has no connection of its own, so the holder is the
@@ -226,9 +226,9 @@ describe('ConnectionLayer event backlog bounds', () => {
 
     // No holder exists, so there is no connection to close: the overflow has no
     // target to act on and the event is the ordinary target-missing drop.
-    h.controlled.emit(sessionEvent('e:0', 'x'));
+    h.deliver(sessionEvent('e:0', 'x'));
     await tick();
-    h.controlled.emit(sessionEvent('e:1', 'x'));
+    h.deliver(sessionEvent('e:1', 'x'));
     await tick();
 
     expect(h.transport.closedWith('c1')).toBeUndefined();
@@ -250,11 +250,11 @@ describe('ConnectionLayer event backlog bounds', () => {
     // makes it full. The disconnect then removes the holder while the pump is
     // still blocked on e:0, which is the state the overflow branch handles.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('e:0', 'x'));
+    h.deliver(sessionEvent('e:0', 'x'));
     await held.entered;
-    h.controlled.emit(sessionEvent('e:1', 'x'));
+    h.deliver(sessionEvent('e:1', 'x'));
     await h.transport.disconnect('c1');
-    h.controlled.emit(sessionEvent('e:2', 'x'));
+    h.deliver(sessionEvent('e:2', 'x'));
 
     // e:2 is refused by the full queue, not delivered, and the refusal is a
     // target-missing drop: there is no holder left to close.
@@ -288,8 +288,8 @@ describe('ConnectionLayer event backlog bounds', () => {
     // event that overflows the queue arrives.
     const hanging = h.transport.receive('c1', '{"id":"work","method":"hang"}');
     await tick();
-    h.controlled.emit(connectionEvent('e:0'));
-    h.controlled.emit(connectionEvent('e:1'));
+    h.deliver(connectionEvent('e:0'));
+    h.deliver(connectionEvent('e:1'));
     await tick();
 
     expect(h.transport.closedWith('c1')).toMatchObject({
@@ -334,8 +334,8 @@ describe('ConnectionLayer event backlog bounds', () => {
     await h.transport.receive('c2', '{"id":"new-login","method":"bind"}');
 
     try {
-      h.controlled.emit(connectionEvent('e:0'));
-      h.controlled.emit(connectionEvent('e:1'));
+      h.deliver(connectionEvent('e:0'));
+      h.deliver(connectionEvent('e:1'));
       await tick();
       expect(h.transport.closedWith('c1')).toMatchObject({
         reason: 'event-backlog',
@@ -350,7 +350,7 @@ describe('ConnectionLayer event backlog bounds', () => {
       await h.transport.reportClose('c1');
       await h.transport.receive('c2', '{"id":"after-report","method":"work"}');
       expect(h.controlled.requests.at(-1)?.sessionId).toBe('s1');
-      h.controlled.emit(sessionEvent('e:live', 'live holder'));
+      h.deliver(sessionEvent('e:live', 'live holder'));
       await tick();
       expect(frameLabels(h.transport.sentTo('c2'))).toEqual([
         'new-login',
@@ -391,8 +391,8 @@ describe('ConnectionLayer event backlog bounds', () => {
 
     // One frame fills the queue and the next overflows it: the connection is
     // closed for backlog while the request still waits behind `hang`.
-    h.controlled.emit(connectionEvent('e:0'));
-    h.controlled.emit(connectionEvent('e:1'));
+    h.deliver(connectionEvent('e:0'));
+    h.deliver(connectionEvent('e:1'));
     await tick();
     expect(h.transport.closedWith('c1')).toMatchObject({
       reason: 'event-backlog',
@@ -451,8 +451,8 @@ describe('ConnectionLayer event backlog bounds', () => {
     expect(h.controlled.started).toEqual(['bind', 'hang', 'bind']);
 
     // c1's event queue overflows while its request waits on the Session.
-    h.controlled.emit(connectionEvent('e:0', 'c1'));
-    h.controlled.emit(connectionEvent('e:1', 'c1'));
+    h.deliver(connectionEvent('e:0', 'c1'));
+    h.deliver(connectionEvent('e:1', 'c1'));
     await tick();
     expect(h.transport.closedWith('c1')).toMatchObject({
       reason: 'event-backlog',
@@ -504,10 +504,10 @@ describe('ConnectionLayer event backlog bounds', () => {
     // e:0 is held on the wire, e:1 fills the queue, e:2 overflows it. The close
     // then aborts the queue, so e:1 is dropped unwritten.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(connectionEvent('e:0'));
-    h.controlled.emit(connectionEvent('e:1'));
+    h.deliver(connectionEvent('e:0'));
+    h.deliver(connectionEvent('e:1'));
     await held.entered;
-    h.controlled.emit(connectionEvent('e:2'));
+    h.deliver(connectionEvent('e:2'));
     await tick();
 
     const drops = dropLines(h.logs());
@@ -537,8 +537,8 @@ describe('ConnectionLayer event backlog bounds', () => {
     await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
 
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(connectionEvent('e:0'));
-    h.controlled.emit(connectionEvent('e:1'));
+    h.deliver(connectionEvent('e:0'));
+    h.deliver(connectionEvent('e:1'));
     await tick();
     expect(h.transport.closedWith('c1')).toMatchObject({
       reason: 'event-backlog',
@@ -565,8 +565,8 @@ describe('ConnectionLayer event backlog bounds', () => {
     await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
     h.transport.failClose('c1', new Error('socket already gone'));
 
-    h.controlled.emit(connectionEvent('e:0'));
-    h.controlled.emit(connectionEvent('e:1'));
+    h.deliver(connectionEvent('e:0'));
+    h.deliver(connectionEvent('e:1'));
     await tick();
 
     // The overflow is still recorded, and the failed close is a warning rather
@@ -615,10 +615,10 @@ describe('ConnectionLayer event backlog bounds', () => {
     });
 
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('e:0', payload));
+    h.deliver(sessionEvent('e:0', payload));
     await held.entered;
-    h.controlled.emit(sessionEvent('e:1', payload));
-    h.controlled.emit(sessionEvent('e:2', payload));
+    h.deliver(sessionEvent('e:1', payload));
+    h.deliver(sessionEvent('e:2', payload));
 
     // e:0 is in c1's connection queue (one writing frame), e:1 and e:2 are
     // still in the Session's own queue: the Session contributes frames and
@@ -632,13 +632,13 @@ describe('ConnectionLayer event backlog bounds', () => {
 
     // The Session queue is full, so its holder is closed: the counter counts
     // connections closed for backlog, not events discarded.
-    h.controlled.emit(sessionEvent('e:3', payload));
+    h.deliver(sessionEvent('e:3', payload));
     await tick();
     expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(1);
 
     // A target that is simply gone is not backpressure: it must not move the
     // counter a probe watches.
-    h.controlled.emit({
+    h.deliver({
       eventId: 'e:lost',
       targets: [{ kind: 'connection', connectionId: 'nobody' }],
       event: 'note',
@@ -665,7 +665,7 @@ describe('ConnectionLayer event backlog bounds', () => {
     await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
 
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(connectionEvent('e:0'));
+    h.deliver(connectionEvent('e:0'));
     await held.entered;
     await h.transport.disconnect('c1');
 
@@ -703,9 +703,9 @@ describe('ConnectionLayer event backlog bounds', () => {
     // e:0 is being written, e:1 waits in the Session queue and e:2 waits in
     // c1's connection queue: two of the three buffers hold unwritten frames.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('e:0', payload));
-    h.controlled.emit(sessionEvent('e:1', payload));
-    h.controlled.emit(connectionEvent('e:2', payload));
+    h.deliver(sessionEvent('e:0', payload));
+    h.deliver(sessionEvent('e:1', payload));
+    h.deliver(connectionEvent('e:2', payload));
     await held.entered;
 
     await h.layer.stop();
@@ -747,8 +747,8 @@ describe('ConnectionLayer event backlog bounds', () => {
     // is nothing left for the shutdown discard to report: one frame is
     // accounted for exactly once.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(connectionEvent('e:0'));
-    h.controlled.emit(connectionEvent('e:1'));
+    h.deliver(connectionEvent('e:0'));
+    h.deliver(connectionEvent('e:1'));
     await held.entered;
     await h.transport.disconnect('c1');
     await tick();
@@ -776,8 +776,8 @@ describe('ConnectionLayer event backlog bounds', () => {
 
     // e:0 is handed to the transport; e:1 waits behind it in the queue.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(connectionEvent('e:0'));
-    h.controlled.emit(connectionEvent('e:1'));
+    h.deliver(connectionEvent('e:0'));
+    h.deliver(connectionEvent('e:1'));
     await held.entered;
 
     await h.transport.disconnect('c1');
@@ -802,31 +802,29 @@ describe('ConnectionLayer event backlog bounds', () => {
     });
   });
 
-  test('ignores executor dispatch that arrives after stop has unsubscribed', async () => {
+  test('silently drops an emission delivered after shutdown began', async () => {
     const h = sessionHarness();
     await h.layer.start();
     h.transport.connect('c1');
     await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
-    const before = h.layer.health().eventBacklog;
 
+    const before = h.layer.health().eventBacklog;
     const stopping = h.layer.stop();
-    // `doStop` unsubscribes before its first await, so a dispatch that lands
-    // afterwards never reaches the layer. This case covers that unsubscribe
-    // path only; the `acceptingEvents` guard for a delivery already in progress
-    // is not observed here.
-    expect(() => h.controlled.emit(connectionEvent('e:late'))).not.toThrow();
-    expect(() => h.controlled.emit(sessionEvent('e:late', 'x'))).not.toThrow();
+    h.deliver(connectionEvent('e:late'));
+    h.deliver(sessionEvent('e:late', 'x'));
     await stopping;
     await tick();
     await tick();
 
-    // The transport cannot be read once stopped, so the frame count and the
-    // absence of diagnostics are the observable evidence: nothing was written
-    // and nothing was reported.
     expect(h.layer.health().eventBacklog).toEqual(before);
-    expect(h.logs().filter((line) => line.code === 'EVENT_DROPPED')).toEqual(
-      [],
-    );
+    expect(
+      h
+        .logs()
+        .filter(
+          (line) =>
+            typeof line.code === 'string' && line.code.startsWith('EVENT'),
+        ),
+    ).toEqual([]);
     expect(
       h.logs().filter((line) => line.code === 'TRANSPORT_SEND_FAILED'),
     ).toEqual([]);
@@ -842,14 +840,14 @@ describe('ConnectionLayer event backlog bounds', () => {
     // is held on the wire and the next 1023 fill the queue to 1024, so the
     // 1025th event is the one refused.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(connectionEvent('e:0'));
+    h.deliver(connectionEvent('e:0'));
     for (let i = 1; i <= 1023; i += 1) {
-      h.controlled.emit(connectionEvent(`e:${i}`));
+      h.deliver(connectionEvent(`e:${i}`));
     }
     await held.entered;
     expect(disconnectLines(h.logs())).toEqual([]);
 
-    h.controlled.emit(connectionEvent('e:1024'));
+    h.deliver(connectionEvent('e:1024'));
     const disconnects = disconnectLines(h.logs());
     expect(disconnects.map((line) => line.eventId)).toEqual(['e:1024']);
     expect(disconnects[0]).toMatchObject({
@@ -879,11 +877,11 @@ describe('ConnectionLayer event backlog bounds', () => {
     // for the same connection find it gone and are ordinary target-missing
     // drops, not a second close and not a per-event backlog line.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(connectionEvent('e:0'));
-    h.controlled.emit(connectionEvent('e:1'));
+    h.deliver(connectionEvent('e:0'));
+    h.deliver(connectionEvent('e:1'));
     await held.entered;
     for (let i = 2; i < 200; i += 1) {
-      h.controlled.emit(connectionEvent(`e:${i}`));
+      h.deliver(connectionEvent(`e:${i}`));
     }
     await tick();
 
@@ -921,7 +919,7 @@ describe('ConnectionLayer event backlog bounds', () => {
     // stays queued and has not started writing.
     const hanging = h.transport.receive('c1', '{"id":"2","method":"hang"}');
     await sleep(0);
-    h.controlled.emit(sessionEvent('e:0', 'first'));
+    h.deliver(sessionEvent('e:0', 'first'));
     await tick();
 
     const accepted = h.layer.health().eventBacklog;
@@ -990,9 +988,9 @@ describe('ConnectionLayer aggregate backlog warning', () => {
     // accepted frame is what reaches the threshold, and the third must not
     // report again.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('e:0', 'x'));
-    h.controlled.emit(sessionEvent('e:1', 'x'));
-    h.controlled.emit(sessionEvent('e:2', 'x'));
+    h.deliver(sessionEvent('e:0', 'x'));
+    h.deliver(sessionEvent('e:1', 'x'));
+    h.deliver(sessionEvent('e:2', 'x'));
     await held.entered;
     await tick();
 
@@ -1032,8 +1030,8 @@ describe('ConnectionLayer aggregate backlog warning', () => {
     await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
 
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('e:0', 'x'));
-    h.controlled.emit(sessionEvent('e:1', 'x'));
+    h.deliver(sessionEvent('e:0', 'x'));
+    h.deliver(sessionEvent('e:1', 'x'));
     await held.entered;
     await tick();
     expect(highLines(h.logs())).toHaveLength(1);
@@ -1048,8 +1046,8 @@ describe('ConnectionLayer aggregate backlog warning', () => {
     expect(highLines(h.logs())).toHaveLength(1);
 
     const again = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('e:2', 'x'));
-    h.controlled.emit(sessionEvent('e:3', 'x'));
+    h.deliver(sessionEvent('e:2', 'x'));
+    h.deliver(sessionEvent('e:3', 'x'));
     await again.entered;
     await tick();
     expect(highLines(h.logs())).toHaveLength(2);
@@ -1084,7 +1082,7 @@ describe('ConnectionLayer aggregate backlog warning', () => {
       // would warn again, once per frame. Only draining to empty may re-arm.
       const held = h.transport.holdSends('c1');
       for (let i = 0; i < frames; i += 1) {
-        h.controlled.emit(sessionEvent(`e:${i}`, 'x'));
+        h.deliver(sessionEvent(`e:${i}`, 'x'));
       }
       await held.entered;
       await tick();
@@ -1115,7 +1113,7 @@ describe('ConnectionLayer aggregate backlog warning', () => {
 
     const held = h.transport.holdSends('c1');
     for (let i = 0; i < 5; i += 1) {
-      h.controlled.emit(sessionEvent(`e:${i}`, 'x'));
+      h.deliver(sessionEvent(`e:${i}`, 'x'));
     }
     await held.entered;
     await tick();

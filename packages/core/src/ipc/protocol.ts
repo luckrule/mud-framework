@@ -2,7 +2,6 @@ export type {
   ActivateMessage,
   CancelMessage,
   ClosedMessage,
-  EventMessage,
   HelloMessage,
   IpcMessage,
   IpcParseResult,

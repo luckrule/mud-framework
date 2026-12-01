@@ -12,7 +12,13 @@ import {
 } from './connection-admission.ts';
 import type { LayerHost } from './connection-host.ts';
 import { isExecutorOutcome, toFailure } from './connection-outcome-guards.ts';
-import { rawLengthOf, rejectEnvelope, reply } from './connection-reply.ts';
+import {
+  encodeReply,
+  rawLengthOf,
+  rejectEnvelope,
+  reply,
+  sendReply,
+} from './connection-reply.ts';
 import type { ConnectionState, RequestSeat } from './connection-state.ts';
 import { acquireSeat, backlogClosedReason } from './connection-state.ts';
 import type { ConnectionLayerStatus } from './health.ts';
@@ -23,7 +29,10 @@ import type { ConnectionLayerStatus } from './health.ts';
  * the writer hand-off.
  */
 export type RequestHost = AdmissionHost &
-  Pick<LayerHost, 'createRequestId' | 'router' | 'executor' | 'enqueue'>;
+  Pick<
+    LayerHost,
+    'createRequestId' | 'router' | 'executor' | 'enqueue' | 'deliverEvents'
+  >;
 
 export function onMessage(
   host: RequestHost,
@@ -300,15 +309,42 @@ async function handle(
         }
       }
     }
-    await reply(
+    // Encoded before the events are handed over: a response that cannot be
+    // encoded is answered with INTERNAL_ERROR, and only a request that ends in
+    // success may publish its events.
+    const encoded = encodeReply(
       host,
       connection,
       { id: clientRequestId, ok: true, result: outcome.result },
       logger,
-      // The reply write runs inside this writer's drain turn, so it shares the
-      // one lazy bound timer with the connection's event frames.
-      state.writer.sendBound,
     );
+    if (outcome.events !== undefined) {
+      if (encoded.replaced) {
+        logger.warn(
+          {
+            code: 'EVENTS_DROPPED',
+            count: outcome.events.length,
+            reason: 'response-encode-failed',
+          },
+          'request events dropped; the response could not be encoded',
+        );
+      } else {
+        // Not awaited: the writes queue behind this request work, so the
+        // response below is still the first frame on this connection.
+        host.deliverEvents(requestId, outcome.events, logger);
+      }
+    }
+    if (encoded.frame !== undefined) {
+      await sendReply(
+        host,
+        connection,
+        encoded.frame,
+        logger,
+        // The reply write runs inside this writer's drain turn, so it shares the
+        // one lazy bound timer with the connection's event frames.
+        state.writer.sendBound,
+      );
+    }
     return;
   }
   // An untracked (or replaced) connection means `onDisconnect` already ran: the

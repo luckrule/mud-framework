@@ -1,16 +1,25 @@
 import { describe, expect, test } from 'bun:test';
 
-import type { EventMessage, IpcMessage } from '../ipc/protocol.ts';
+import type { IpcMessage } from '../ipc/protocol.ts';
 import { tick } from '../testing/common.ts';
 import { requestMessage } from '../testing/server-process.ts';
 import { startRunner } from './request-runner.support.ts';
 
-function eventMessages(sent: readonly IpcMessage[]): EventMessage[] {
-  return sent.flatMap((message) => (message.type === 'event' ? [message] : []));
+/**
+ * Bun's advanced IPC serialization is structured clone: `process.send` throws
+ * a `DataCloneError` for a value it cannot clone and the link stays usable.
+ */
+function cloningSend(message: IpcMessage): boolean {
+  try {
+    structuredClone(message);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 describe('RequestRunner server events', () => {
-  test('sends the result before every event of that request', async () => {
+  test('sends the events inside the success result, in emission order', async () => {
     const harness = startRunner();
     harness.register(
       'look',
@@ -27,36 +36,29 @@ describe('RequestRunner server events', () => {
     );
     await tick();
 
-    expect(harness.sent.map((message) => message.type)).toEqual([
-      'result',
-      'event',
-      'event',
-    ]);
-    expect(harness.sent[0]).toEqual({
-      type: 'result',
-      requestId: 'req-9',
-      ok: true,
-      result: 'ok',
-    });
-    expect(eventMessages(harness.sent)).toEqual([
+    expect(harness.sent).toEqual([
       {
-        type: 'event',
-        eventId: 'req-9:0',
-        targets: [{ kind: 'connection', connectionId: 'c1' }],
-        event: 'room.description',
-        payload: { text: 'a cave' },
-      },
-      {
-        type: 'event',
-        eventId: 'req-9:1',
-        targets: [{ kind: 'session', sessionId: 'session-2' }],
-        event: 'chat.message',
-        payload: 'hi',
+        type: 'result',
+        requestId: 'req-9',
+        ok: true,
+        result: 'ok',
+        events: [
+          {
+            targets: [{ kind: 'connection', connectionId: 'c1' }],
+            event: 'room.description',
+            payload: { text: 'a cave' },
+          },
+          {
+            targets: [{ kind: 'session', sessionId: 'session-2' }],
+            event: 'chat.message',
+            payload: 'hi',
+          },
+        ],
       },
     ]);
   });
 
-  test('sends one broadcast as a single message carrying every target', async () => {
+  test('carries one broadcast as one entry listing every target', async () => {
     const harness = startRunner();
     harness.register(
       'say',
@@ -72,39 +74,32 @@ describe('RequestRunner server events', () => {
     );
     await tick();
 
-    expect(harness.sent.map((message) => message.type)).toEqual([
-      'result',
-      'event',
-    ]);
-    expect(eventMessages(harness.sent)).toEqual([
-      {
-        type: 'event',
-        eventId: 'req-5:0',
-        targets: [
-          { kind: 'session', sessionId: 's2' },
-          { kind: 'session', sessionId: 's3' },
-          { kind: 'session', sessionId: 's4' },
-        ],
-        event: 'room.say',
-        payload: { text: 'hi' },
-      },
-    ]);
+    expect(harness.sent).toHaveLength(1);
+    expect(harness.sent[0]).toMatchObject({
+      events: [
+        {
+          targets: [
+            { kind: 'session', sessionId: 's2' },
+            { kind: 'session', sessionId: 's3' },
+            { kind: 'session', sessionId: 's4' },
+          ],
+          event: 'room.say',
+          payload: { text: 'hi' },
+        },
+      ],
+    });
   });
 
-  test('keeps the events out of the result message', async () => {
+  test('omits events from a result whose request emitted none', async () => {
     const harness = startRunner();
-    harness.register(
-      'tell',
-      (ctx) => {
-        ctx.emit('ping', null);
-        return Promise.resolve('ok');
-      },
-      { access: 'public' },
-    );
+    harness.register('quiet', () => Promise.resolve('ok'), {
+      access: 'public',
+    });
 
-    harness.runner.accept(requestMessage({ method: 'tell' }));
+    harness.runner.accept(requestMessage({ method: 'quiet' }));
     await tick();
 
+    expect(harness.sent).toHaveLength(1);
     expect(harness.sent[0]).not.toHaveProperty('events');
   });
 
@@ -124,51 +119,68 @@ describe('RequestRunner server events', () => {
 
     expect(harness.sent).toHaveLength(1);
     expect(harness.sent[0]).toMatchObject({ type: 'result', ok: false });
-    expect(eventMessages(harness.sent)).toEqual([]);
+    expect(harness.sent[0]).not.toHaveProperty('events');
   });
 
-  test('skips every event when the result could not be sent', async () => {
+  test('falls back to the bare result when an event cannot be serialized', async () => {
+    const attempts: string[] = [];
     const harness = startRunner(1000, () => true, {
-      send: (_message, what) => what !== 'result',
+      send: (message, what) => {
+        attempts.push(what);
+        return cloningSend(message);
+      },
     });
     harness.register(
       'look',
       (ctx) => {
-        ctx.emit('first', 1);
-        ctx.emit('second', 2);
+        ctx.emit('fine', 1);
+        ctx.emit('unserializable', () => 1);
         return Promise.resolve('ok');
       },
       { access: 'public' },
     );
 
-    harness.runner.accept(requestMessage({ method: 'look' }));
+    harness.runner.accept(
+      requestMessage({ requestId: 'req-3', method: 'look', sessionId: 's1' }),
+    );
     await tick();
 
-    // The result was attempted and failed; no event was attempted at all.
-    expect(harness.sent.map((message) => message.type)).toEqual(['result']);
+    // The committed request still gets its success; the events are what is
+    // lost, all of them, because they crossed as one message.
+    expect(attempts).toEqual(['result with events', 'result']);
+    expect(harness.sent[1]).toEqual({
+      type: 'result',
+      requestId: 'req-3',
+      requestSessionId: 's1',
+      ok: true,
+      result: 'ok',
+    });
     const dropped = harness
       .logs()
       .filter((line) => line.code === 'EVENTS_DROPPED');
     expect(dropped).toHaveLength(1);
-    expect(dropped[0]).toMatchObject({ count: 2, requestId: 'req-1' });
+    expect(dropped[0]).toMatchObject({
+      level: 'warn',
+      requestId: 'req-3',
+      sessionId: 's1',
+      count: 2,
+      reason: 'result-send-failed',
+      msg: 'the result with its events could not be sent; sending the result without them',
+    });
   });
 
-  test('logs one failed event and still sends the rest', async () => {
-    let eventAttempts = 0;
+  test('drops the events once when no result could be sent at all', async () => {
+    const attempts: string[] = [];
     const harness = startRunner(1000, () => true, {
       send: (_message, what) => {
-        if (what !== 'event') {
-          return true;
-        }
-        eventAttempts += 1;
-        return eventAttempts !== 1;
+        attempts.push(what);
+        return false;
       },
     });
     harness.register(
       'look',
       (ctx) => {
         ctx.emit('first', 1);
-        ctx.emit('second', 2);
         return Promise.resolve('ok');
       },
       { access: 'public' },
@@ -177,125 +189,30 @@ describe('RequestRunner server events', () => {
     harness.runner.accept(requestMessage({ method: 'look' }));
     await tick();
 
-    expect(harness.sent.map((message) => message.type)).toEqual([
-      'result',
-      'event',
-      'event',
-    ]);
-    const failed = harness
-      .logs()
-      .filter((line) => line.code === 'EVENT_SEND_FAILED');
-    expect(failed).toHaveLength(1);
-    expect(failed[0]).toMatchObject({
-      requestId: 'req-1',
-      eventId: 'req-1:0',
-      event: 'first',
-    });
+    expect(attempts).toEqual(['result with events', 'result']);
+    expect(
+      harness.logs().filter((line) => line.code === 'EVENTS_DROPPED'),
+    ).toHaveLength(1);
   });
 
-  test('names the session target and the reason when an event send fails', async () => {
-    // Every event send fails, the result send succeeds: the request itself stays
-    // successful and only the event diagnostic line carries the failure.
+  test('a result without events is sent once, with no fallback', async () => {
+    const attempts: string[] = [];
     const harness = startRunner(1000, () => true, {
-      send: (_message, what) => what !== 'event',
-    });
-    harness.register(
-      'tell',
-      (ctx) => {
-        ctx.emitToSession('s2', 'chat.message', 'hi');
-        return Promise.resolve('ok');
+      send: (_message, what) => {
+        attempts.push(what);
+        return false;
       },
-      { access: 'public' },
-    );
+    });
+    harness.register('quiet', () => Promise.resolve('ok'), {
+      access: 'public',
+    });
 
-    harness.runner.accept(
-      requestMessage({ requestId: 'req-7', method: 'tell', sessionId: 's1' }),
-    );
+    harness.runner.accept(requestMessage({ method: 'quiet' }));
     await tick();
 
-    const failed = harness
-      .logs()
-      .filter((line) => line.code === 'EVENT_SEND_FAILED');
-    expect(failed).toHaveLength(1);
-    expect(failed[0]).toMatchObject({
-      requestId: 'req-7',
-      sessionId: 's1',
-      eventId: 'req-7:0',
-      event: 'chat.message',
-      targetKind: 'session',
-      targetSessionId: 's2',
-      reason: expect.any(String),
-    });
-    // The entry Session is the request's own and must not be read as the target.
-    expect(failed[0]?.targetSessionId).not.toBe(failed[0]?.sessionId);
-  });
-
-  test('names the connection target when an event send fails', async () => {
-    const harness = startRunner(1000, () => true, {
-      send: (_message, what) => what !== 'event',
-    });
-    harness.register(
-      'look',
-      (ctx) => {
-        ctx.emit('room.description', { text: 'a cave' });
-        return Promise.resolve('ok');
-      },
-      { access: 'public' },
-    );
-
-    harness.runner.accept(
-      requestMessage({ requestId: 'req-8', method: 'look', sessionId: 's1' }),
-    );
-    await tick();
-
-    const failed = harness
-      .logs()
-      .filter((line) => line.code === 'EVENT_SEND_FAILED');
-    expect(failed).toHaveLength(1);
-    expect(failed[0]).toMatchObject({
-      requestId: 'req-8',
-      sessionId: 's1',
-      eventId: 'req-8:0',
-      event: 'room.description',
-      targetKind: 'connection',
-      targetConnectionId: 'c1',
-      reason: expect.any(String),
-    });
-    expect(failed[0]).not.toHaveProperty('targetSessionId');
-  });
-
-  test('names the first target and the count when a broadcast send fails', async () => {
-    const harness = startRunner(1000, () => true, {
-      send: (_message, what) => what !== 'event',
-    });
-    harness.register(
-      'say',
-      (ctx) => {
-        ctx.emitToSessions(['s2', 's3'], 'room.say', 'hi');
-        return Promise.resolve('ok');
-      },
-      { access: 'public' },
-    );
-
-    harness.runner.accept(
-      requestMessage({ requestId: 'req-10', method: 'say', sessionId: 's1' }),
-    );
-    await tick();
-
-    const failed = harness
-      .logs()
-      .filter((line) => line.code === 'EVENT_SEND_FAILED');
-    expect(failed).toHaveLength(1);
-    expect(failed[0]).toMatchObject({
-      requestId: 'req-10',
-      sessionId: 's1',
-      eventId: 'req-10:0',
-      event: 'room.say',
-      targetKind: 'sessions',
-      targetCount: 2,
-      targetSessionId: 's2',
-      reason: expect.any(String),
-    });
-    expect(failed[0]).not.toHaveProperty('targetConnectionId');
+    expect(attempts).toEqual(['result']);
+    expect(
+      harness.logs().filter((line) => line.code === 'EVENTS_DROPPED'),
+    ).toEqual([]);
   });
 });

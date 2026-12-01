@@ -1,3 +1,5 @@
+import type { Logger } from '../logging/types.ts';
+import type { BufferedServerEvent } from '../shared/events.ts';
 import type { RequestExecutor } from '../shared/executor.ts';
 import type { TransportConnection } from '../transport/types.ts';
 import type {
@@ -40,4 +42,13 @@ export interface LayerHost extends EventDeliveryHost {
     work: () => Promise<void>,
     queued: QueuedRequest,
   ) => Promise<void>;
+  /**
+   * Hands a success's events to delivery without waiting. Passed in so request
+   * handling never sees delivery's queues.
+   */
+  readonly deliverEvents: (
+    requestId: string,
+    events: readonly BufferedServerEvent[],
+    logger: Logger,
+  ) => void;
 }

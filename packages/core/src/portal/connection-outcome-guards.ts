@@ -1,3 +1,4 @@
+import { isEventList } from '../shared/event-list.ts';
 import type { ExecutorOutcome, SessionChange } from '../shared/executor.ts';
 import { isRecord, messageOf } from '../shared/validation.ts';
 import { INTERNAL_ERROR } from '../shared/wire-codes.ts';
@@ -16,7 +17,9 @@ export function isExecutorOutcome(value: unknown): value is ExecutorOutcome {
   }
   if (value.ok === true) {
     return (
-      value.sessionChange === undefined || isSessionChange(value.sessionChange)
+      (value.sessionChange === undefined ||
+        isSessionChange(value.sessionChange)) &&
+      (value.events === undefined || isEventList(value.events))
     );
   }
   if (value.ok !== false) {

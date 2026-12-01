@@ -5,6 +5,7 @@ import type { ServerEvent } from '../shared/events.ts';
 import { isRecord, parseFrame, sleep, tick } from '../testing/common.ts';
 import {
   controlledExecutor,
+  deliverEvent,
   harness,
   lastFrame,
   sessionHarness,
@@ -394,7 +395,7 @@ describe('ConnectionLayer bounded input queue', () => {
     ).connections.get('c1');
 
     const held = h.transport.holdSends('c1');
-    h.controlled.emit({
+    h.deliver({
       eventId: 'e:0',
       event: 'note',
       payload: 'x',
@@ -678,8 +679,8 @@ describe('ConnectionLayer refusal writes', () => {
     await tick();
     const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
     await tick();
-    h.controlled.emit(connectionEvent('e:0'));
-    h.controlled.emit(connectionEvent('e:1'));
+    h.deliver(connectionEvent('e:0'));
+    h.deliver(connectionEvent('e:1'));
     await tick();
     expect(eventBacklogDisconnects(h.logs())).toHaveLength(1);
     const held: HeldSends[] = [];
@@ -817,8 +818,8 @@ describe('ConnectionLayer refusal writes', () => {
     // The event backlog close fails, so input keeps arriving after the table is
     // cleared, and a second close attempt would be logged.
     transport.failClose('c1', new Error('socket already gone'));
-    controlled.emit(connectionEvent('e:0'));
-    controlled.emit(connectionEvent('e:1'));
+    deliverEvent(layer, connectionEvent('e:0'));
+    deliverEvent(layer, connectionEvent('e:1'));
     await tick();
     expect(eventBacklogDisconnects(logs())).toHaveLength(1);
 

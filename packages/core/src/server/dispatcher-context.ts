@@ -76,8 +76,8 @@ export interface RequestContext extends RequestIdentity {
   emitToSession(sessionId: string, event: string, payload: unknown): void;
   /**
    * Buffers one broadcast addressed to every named Session. The
-   * list is one buffered entry costing one slot of the same cap as `emit`,
-   * crossing IPC as one message and encoding once on the Portal, while each
+   * list costs one slot of the same cap as `emit`, travels with the success
+   * result and is encoded once on the Portal, while each
    * Session still receives its own delivery. Per-Session semantics are the
    * single-target ones: the holder is resolved at delivery time, no holder
    * means a drop, and a replay sends the whole broadcast again under the same

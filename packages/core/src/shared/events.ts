@@ -16,10 +16,9 @@ export type ServerEventTarget =
 export interface BufferedServerEvent {
   /**
    * Every address this one emission goes to, in the order the caller named
-   * them. A single-target emission is a one-element list; a broadcast shares
-   * one entry, one IPC message and one `eventId` across all of its targets,
-   * so duplicate ids deliver twice — exactly like repeating the
-   * single-target call.
+   * them. A broadcast is one entry in the success result's events; all its
+   * targets share one `eventId`, so duplicate ids deliver twice — exactly
+   * like repeating the single-target call.
    */
   readonly targets: readonly ServerEventTarget[];
   readonly event: string;
@@ -35,4 +34,8 @@ export interface BufferedServerEvent {
  */
 export interface ServerEvent extends BufferedServerEvent {
   readonly eventId: string;
+}
+
+export function createEventId(requestId: string, index: number): string {
+  return `${requestId}:${index}`;
 }

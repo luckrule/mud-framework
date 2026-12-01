@@ -1,4 +1,4 @@
-import type { BufferedServerEvent, ServerEvent } from './events.ts';
+import type { BufferedServerEvent } from './events.ts';
 import type { RequestIdentity } from './identity.ts';
 
 /** Everything an executor needs about a request; the ids it carries are assigned. */
@@ -40,10 +40,11 @@ export type ExecutorOutcome =
       result: unknown;
       sessionChange?: SessionChange;
       /**
-       * Events the handler buffered, in emission order. Present only on a
-       * success and only within the Server process: they are not part of the
-       * IPC result (they travel as separate `event` messages after it), so a
-       * Portal-side outcome never carries them.
+       * Events the handler buffered, in emission order; omitted when there
+       * are none. They travel with the success itself, so a result the Portal
+       * discards takes them along, and the connection layer delivers them
+       * only after the Session change. One malformed event makes the whole
+       * outcome malformed.
        */
       events?: readonly BufferedServerEvent[];
     }
@@ -104,14 +105,6 @@ export interface RequestExecutor {
    * how to stop the work, but MUST NOT throw.
    */
   cancel(requestId: string, code: string): Promise<void>;
-  /**
-   * Registers a sink for Server-initiated events and returns the
-   * unsubscribe function. Events are best-effort: a sink that throws or a
-   * delivery that fails must not affect any request's outcome. The Connection
-   * layer registers one sink per executor; an executor with no sink drops
-   * events and says so in the log rather than buffering them.
-   */
-  onEvent(listener: (event: ServerEvent) => void): () => void;
   /**
    * Releases what this executor owns. In process that closes the dispatcher and
    * through it the storage backend; a remote executor can only ask the other

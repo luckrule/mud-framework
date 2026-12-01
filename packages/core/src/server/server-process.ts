@@ -314,7 +314,6 @@ class ServerProcess {
       case 'prepared':
       case 'ready':
       case 'result':
-      case 'event':
       case 'closed':
         // Server-to-Portal types: a Portal that sends one is out of protocol.
         this.logger.warn(

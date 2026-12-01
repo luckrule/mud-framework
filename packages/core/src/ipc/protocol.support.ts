@@ -60,11 +60,17 @@ export const validMessages: IpcMessage[] = [
     error: { code: 'FRAMEWORK_TIMEOUT', message: 'timed out' },
   },
   {
-    type: 'event',
-    eventId: 'req-1:0',
-    targets: [{ kind: 'connection', connectionId: 'conn-1' }],
-    event: 'room.description',
-    payload: { text: 'a cave' },
+    type: 'result',
+    requestId: 'req-1',
+    ok: true,
+    result: null,
+    events: [
+      {
+        targets: [{ kind: 'connection', connectionId: 'conn-1' }],
+        event: 'room.description',
+        payload: { text: 'a cave' },
+      },
+    ],
   },
   { type: 'closed', reason: 'shutdown complete' },
 ];

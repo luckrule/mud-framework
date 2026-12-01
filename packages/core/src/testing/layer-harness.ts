@@ -2,11 +2,14 @@ import { parseFrame } from 'mud-framework-test-support';
 
 import { createJsonLogger } from '../logging/json-logger.ts';
 import type { Logger, LogLevel } from '../logging/types.ts';
+import { deliverServerEvent } from '../portal/connection-events.ts';
 import { ConnectionLayer } from '../portal/connection-layer.ts';
+import type { EventDeliveryHost } from '../portal/event-frame.ts';
 import { DispatcherExecutor } from '../server/dispatcher-executor.ts';
 import { Dispatcher } from '../server/dispatcher.ts';
 import type { Codec } from '../shared/codec.ts';
-import type { SessionChange } from '../shared/executor.ts';
+import type { BufferedServerEvent, ServerEvent } from '../shared/events.ts';
+import type { ExecutorRequest, SessionChange } from '../shared/executor.ts';
 import { FakeTransport } from './fake-transport.ts';
 import type { ControlledExecutor } from './layer-controlled.ts';
 import { controlledExecutor } from './layer-controlled.ts';
@@ -89,11 +92,25 @@ export async function harness(
   };
 }
 
+/**
+ * Hands one emission to `deliverServerEvent` on the layer's own host, keeping
+ * the id the test chose. The handoff is synchronous, like a request's, and
+ * silent once shutdown has begun: no `EVENTS_DROPPED`, which only a request
+ * that finishes during shutdown reports.
+ */
+export function deliverEvent(layer: ConnectionLayer, event: ServerEvent): void {
+  // The host is private: delivery tests drive it without a request around it.
+  const { host } = layer as unknown as { readonly host: EventDeliveryHost };
+  void deliverServerEvent(host, event).catch(() => undefined);
+}
+
 export interface SessionHarness {
   transport: FakeTransport;
   layer: ConnectionLayer;
   controlled: ControlledExecutor;
   logs: () => Record<string, unknown>[];
+  /** `deliverEvent` on this harness's layer. */
+  deliver: (event: ServerEvent) => void;
 }
 
 /** A layer whose executor changes the Session for the methods the options name. */
@@ -107,6 +124,9 @@ export function sessionHarness(
     createRequestId?: () => string;
     sessionOf?: (method: string) => string | undefined;
     changeOf?: (method: string) => SessionChange | undefined;
+    eventsOf?: (
+      request: ExecutorRequest,
+    ) => readonly BufferedServerEvent[] | undefined;
     eventSendTimeoutMs?: number;
     shutdownTimeoutMs?: number;
     /** Declared as `Transport.sendTimeoutMs` on the harness transport. */
@@ -128,6 +148,7 @@ export function sessionHarness(
     sessionOf:
       options.sessionOf ?? ((method) => (method === 'bind' ? 's1' : undefined)),
     changeOf: options.changeOf,
+    eventsOf: options.eventsOf,
   });
   const layer = new ConnectionLayer({
     transport,
@@ -148,5 +169,8 @@ export function sessionHarness(
     layer,
     controlled,
     logs: () => lines.map(parseFrame),
+    deliver: (event) => {
+      deliverEvent(layer, event);
+    },
   };
 }

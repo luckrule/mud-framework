@@ -9,7 +9,7 @@ import { requestLogFields } from '../shared/identity.ts';
 import { elapsedMs, settleWithin } from '../shared/timeout.ts';
 import { messageOf } from '../shared/validation.ts';
 import { FRAMEWORK_SHUTDOWN, INTERNAL_ERROR } from '../shared/wire-codes.ts';
-import { report, resultEnvelope, sendEvents } from './request-result-writer.ts';
+import { report, resultEnvelope } from './request-result-writer.ts';
 import type { Runtime } from './server-startup.ts';
 
 interface PendingRequest {
@@ -34,8 +34,8 @@ export interface RequestRunnerDeps {
    * implementation must log a send failure (`IPC_SEND_FAILED`) rather than
    * propagate it: the link is gone, and Portal's replay buffer still holds
    * whatever it never acknowledged. The return value says whether the write
-   * happened: a failed result means the request's events must be dropped too,
-   * so "sent" cannot be inferred from the call alone.
+   * happened: a result that could not be sent with its events is sent again
+   * without them, so "sent" cannot be inferred from the call alone.
    */
   readonly send: (message: IpcMessage, what: string) => boolean;
   /**
@@ -310,17 +310,13 @@ export class RequestRunner {
         );
         return;
       }
-      const fields = this.requestFields(message);
-      const sent = report(
+      report(
         this.deps,
         message,
-        fields,
+        this.requestFields(message),
         outcome,
         elapsedMs(startedAt),
       );
-      if (outcome.ok) {
-        sendEvents(this.deps, message, fields, outcome.events, sent);
-      }
     } finally {
       this.inFlight.delete(message.requestId);
     }

@@ -6,7 +6,7 @@ import { withDeadline } from 'mud-framework-test-support';
 import { createJsonLogger } from '../logging/json-logger.ts';
 import type { ServerEvent } from '../shared/events.ts';
 import { parseFrame, sleep, tick } from '../testing/common.ts';
-import { sessionHarness } from '../testing/connection-layer.ts';
+import { deliverEvent, sessionHarness } from '../testing/connection-layer.ts';
 import type {
   Transport,
   TransportConnection,
@@ -124,7 +124,7 @@ describe('ConnectionLayer server events', () => {
     await h.layer.start();
     h.transport.connect('c1');
 
-    h.controlled.emit(event());
+    h.deliver(event());
     await tick();
 
     expect(h.transport.sentTo('c1').map(parseFrame)).toEqual([
@@ -143,7 +143,7 @@ describe('ConnectionLayer server events', () => {
     h.transport.connect('c1');
     await h.transport.receive('c1', '{"id":"bind-1","method":"bind"}');
 
-    h.controlled.emit(
+    h.deliver(
       event({ targets: [{ kind: 'session', sessionId: 's1' }], payload: 'hi' }),
     );
     await tick();
@@ -168,14 +168,14 @@ describe('ConnectionLayer server events', () => {
     // Both events wait behind c1's hanging request. The Session-addressed one
     // must be re-resolved, not written to the connection that queued it; the
     // connection-addressed one stays pinned to c1.
-    h.controlled.emit(
+    h.deliver(
       event({
         eventId: 'req-1:0',
         targets: [{ kind: 'session', sessionId: 's1' }],
         payload: 'follow',
       }),
     );
-    h.controlled.emit(
+    h.deliver(
       event({
         eventId: 'req-1:1',
         targets: [{ kind: 'connection', connectionId: 'c1' }],
@@ -231,7 +231,7 @@ describe('ConnectionLayer server events', () => {
     // The first event waits behind c1's hung request queue. The second arrives after
     // c2 took the Session over; it must still wait for the first one, or c2
     // would see the events in reverse emission order.
-    h.controlled.emit(
+    h.deliver(
       event({
         eventId: 'req-1:0',
         targets: [{ kind: 'session', sessionId: 's1' }],
@@ -242,7 +242,7 @@ describe('ConnectionLayer server events', () => {
 
     h.transport.connect('c2');
     await h.transport.receive('c2', '{"id":"3","method":"bind"}');
-    h.controlled.emit(
+    h.deliver(
       event({
         eventId: 'req-2:0',
         targets: [{ kind: 'session', sessionId: 's1' }],
@@ -275,7 +275,7 @@ describe('ConnectionLayer server events', () => {
     const hanging = h.transport.receive('c1', '{"id":"2","method":"hang"}');
     await sleep(0);
 
-    h.controlled.emit(
+    h.deliver(
       event({
         eventId: 'req-1:0',
         targets: [{ kind: 'session', sessionId: 's1' }],
@@ -301,7 +301,7 @@ describe('ConnectionLayer server events', () => {
 
     h.transport.connect('c2');
     await h.transport.receive('c2', '{"id":"3","method":"bind"}');
-    h.controlled.emit(
+    h.deliver(
       event({
         eventId: 'req-2:0',
         targets: [{ kind: 'session', sessionId: 's1' }],
@@ -331,7 +331,7 @@ describe('ConnectionLayer server events', () => {
     const hanging = h.transport.receive('c1', '{"id":"2","method":"hang"}');
     await sleep(0);
 
-    h.controlled.emit(
+    h.deliver(
       event({
         eventId: 'req-1:0',
         targets: [{ kind: 'session', sessionId: 's1' }],
@@ -342,14 +342,14 @@ describe('ConnectionLayer server events', () => {
 
     h.transport.connect('c2');
     await h.transport.receive('c2', '{"id":"3","method":"bind2"}');
-    h.controlled.emit(
+    h.deliver(
       event({
         eventId: 'req-2:0',
         targets: [{ kind: 'session', sessionId: 's2' }],
         payload: 'other session',
       }),
     );
-    h.controlled.emit(
+    h.deliver(
       event({
         eventId: 'req-3:0',
         targets: [{ kind: 'connection', connectionId: 'c2' }],
@@ -378,7 +378,7 @@ describe('ConnectionLayer server events', () => {
     const hanging = h.transport.receive('c1', '{"id":"2","method":"hang"}');
     await sleep(0);
 
-    h.controlled.emit(
+    h.deliver(
       event({
         eventId: 'req-1:0',
         targets: [{ kind: 'session', sessionId: 's1' }],
@@ -414,7 +414,7 @@ describe('ConnectionLayer server events', () => {
     // E1 starts writing on c1 and its send stays pending: the frame is on the
     // wire, but the transport has not settled it.
     const write = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('req-1:0', 'first'));
+    h.deliver(sessionEvent('req-1:0', 'first'));
     await write.entered;
 
     // c1 drops while E1 is writing, then c2 takes the Session over.
@@ -423,7 +423,7 @@ describe('ConnectionLayer server events', () => {
     await h.transport.receive('c2', '{"id":"3","method":"bind"}');
 
     // E2 must not start: E1 has not settled, so its serial slot is still held.
-    h.controlled.emit(sessionEvent('req-2:0', 'second'));
+    h.deliver(sessionEvent('req-2:0', 'second'));
     await tick();
     expect(eventFrames(h.transport, 'c2')).toEqual([]);
 
@@ -448,7 +448,7 @@ describe('ConnectionLayer server events', () => {
     await h.transport.receive('c1', '{"id":"1","method":"bind"}');
 
     const write = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('req-1:0', 'first'));
+    h.deliver(sessionEvent('req-1:0', 'first'));
     await write.entered;
     await h.transport.disconnect('c1');
 
@@ -471,7 +471,7 @@ describe('ConnectionLayer server events', () => {
     // The slot is free again, so a later event reaches the new holder.
     h.transport.connect('c2');
     await h.transport.receive('c2', '{"id":"3","method":"bind"}');
-    h.controlled.emit(sessionEvent('req-2:0', 'second'));
+    h.deliver(sessionEvent('req-2:0', 'second'));
     await tick();
 
     expect(
@@ -486,7 +486,7 @@ describe('ConnectionLayer server events', () => {
     await h.transport.receive('c1', '{"id":"1","method":"bind"}');
 
     const write = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('req-1:0', 'stuck'));
+    h.deliver(sessionEvent('req-1:0', 'stuck'));
     await write.entered;
     await sleep(30);
 
@@ -500,7 +500,7 @@ describe('ConnectionLayer server events', () => {
     });
 
     // The bound released the slot even though the send never settled.
-    h.controlled.emit(sessionEvent('req-2:0', 'next'));
+    h.deliver(sessionEvent('req-2:0', 'next'));
     await tick();
     expect(
       eventFrames(h.transport, 'c1').map((frame) => frame.payload),
@@ -519,7 +519,7 @@ describe('ConnectionLayer server events', () => {
     await h.transport.receive('c1', '{"id":"1","method":"bind"}');
 
     const write = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('req-1:0', 'stuck'));
+    h.deliver(sessionEvent('req-1:0', 'stuck'));
     await write.entered;
     await sleep(60);
     // Past the transport's own bound and still held: this layer has not given
@@ -546,7 +546,6 @@ describe('ConnectionLayer server events', () => {
     // message must be the one that lands.
     const lines: string[] = [];
     const logger = createJsonLogger({ sink: (line) => lines.push(line) });
-    const listeners = new Set<(event: ServerEvent) => void>();
     const transport = new TransportWithOwnSendTimeout(30);
     const layer = new ConnectionLayer({
       transport,
@@ -554,10 +553,6 @@ describe('ConnectionLayer server events', () => {
       executor: {
         start: () => Promise.resolve(),
         execute: () => Promise.resolve({ ok: true, result: null }),
-        onEvent: (listener) => {
-          listeners.add(listener);
-          return () => listeners.delete(listener);
-        },
         cancel: () => Promise.resolve(),
         close: () => Promise.resolve(),
         health: () => ({ state: 'ready', ready: true }),
@@ -566,9 +561,7 @@ describe('ConnectionLayer server events', () => {
     await layer.start();
     transport.connect('c1');
 
-    for (const listener of listeners) {
-      listener(event());
-    }
+    deliverEvent(layer, event());
     await sleep(30 + EVENT_SEND_SLACK_MS + 60);
 
     const failures = sendFailures(lines.map(parseFrame));
@@ -589,7 +582,7 @@ describe('ConnectionLayer server events', () => {
     await h.transport.receive('c1', '{"id":"1","method":"bind"}');
 
     const write = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('req-1:0', 'stuck'));
+    h.deliver(sessionEvent('req-1:0', 'stuck'));
     await write.entered;
     await sleep(40);
 
@@ -613,7 +606,7 @@ describe('ConnectionLayer server events', () => {
     // escaping throw would become an unhandled rejection instead of a log line.
     h.transport.throwOnSend('c1', new Error('send exploded'));
 
-    h.controlled.emit(sessionEvent('req-1:0', 'boom'));
+    h.deliver(sessionEvent('req-1:0', 'boom'));
     await tick();
 
     const failures = sendFailures(h.logs());
@@ -630,9 +623,7 @@ describe('ConnectionLayer server events', () => {
     await h.layer.start();
     h.transport.connect('c1');
 
-    h.controlled.emit(
-      event({ targets: [{ kind: 'session', sessionId: 'nobody' }] }),
-    );
+    h.deliver(event({ targets: [{ kind: 'session', sessionId: 'nobody' }] }));
     await tick();
 
     expect(h.transport.sentTo('c1')).toEqual([]);
@@ -653,7 +644,7 @@ describe('ConnectionLayer server events', () => {
 
     // Three drops end between doubling points; the third is only folded.
     for (let i = 0; i < 3; i += 1) {
-      h.controlled.emit(
+      h.deliver(
         event({
           eventId: `req-1:${i}`,
           targets: [{ kind: 'session', sessionId: 'nobody' }],
@@ -689,7 +680,7 @@ describe('ConnectionLayer server events', () => {
       // The route must be gone before the asynchronous part of the disconnect,
       // not after it: otherwise this event would resolve the closed holder and
       // reach the "holder is not tracked" branch, which has no reachable path.
-      h.controlled.emit(sessionEvent('req-1:0', 'during disconnect'));
+      h.deliver(sessionEvent('req-1:0', 'during disconnect'));
       await tick();
 
       expect(h.controlled.cancelled).toHaveLength(1);
@@ -724,9 +715,7 @@ describe('ConnectionLayer server events', () => {
     h.transport.connect('c1');
     await h.transport.disconnect('c1');
 
-    h.controlled.emit(
-      event({ targets: [{ kind: 'connection', connectionId: 'c1' }] }),
-    );
+    h.deliver(event({ targets: [{ kind: 'connection', connectionId: 'c1' }] }));
     await tick();
 
     const dropped = h.logs().filter((line) => line.code === 'EVENT_DROPPED');
@@ -745,20 +734,20 @@ describe('ConnectionLayer server events', () => {
     await h.transport.receive('s1', '{"id":"bind","method":"bind"}');
     const held = h.transport.holdSends('s1');
     try {
-      h.controlled.emit(
+      h.deliver(
         event({
           eventId: 'writing',
           targets: [{ kind: 'connection', connectionId: 's1' }],
         }),
       );
       await held.entered;
-      h.controlled.emit(
+      h.deliver(
         event({
           eventId: 'connection:0',
           targets: [{ kind: 'connection', connectionId: 's1' }],
         }),
       );
-      h.controlled.emit(sessionEvent('session:0', 'queued', 's1'));
+      h.deliver(sessionEvent('session:0', 'queued', 's1'));
       await tick();
       await h.transport.disconnect('s1');
       await tick();
@@ -796,7 +785,7 @@ describe('ConnectionLayer server events', () => {
     await h.layer.start();
     h.transport.connect('c1');
 
-    expect(() => h.controlled.emit(event({ payload: 1n }))).not.toThrow();
+    expect(() => h.deliver(event({ payload: 1n }))).not.toThrow();
     await tick();
 
     expect(h.transport.sentTo('c1')).toEqual([]);
@@ -820,7 +809,7 @@ describe('ConnectionLayer server events', () => {
     // failure: a frame still queued when its connection closes is a drop,
     // not a transport failure.
     const write = h.transport.holdSends('c1');
-    h.controlled.emit(event());
+    h.deliver(event());
     await write.entered;
     write.fail(new Error('socket closed mid-write'));
     await tick();
@@ -840,16 +829,6 @@ describe('ConnectionLayer server events', () => {
     );
   });
 
-  test('registers with the executor at start and releases at stop', async () => {
-    const h = sessionHarness();
-    await h.layer.start();
-    expect(h.controlled.listenerCount()).toBe(1);
-
-    await h.layer.stop();
-
-    expect(h.controlled.listenerCount()).toBe(0);
-  });
-
   test('clears the session queues on stop, so a restarted layer holds no stale entry', async () => {
     const h = sessionHarness({ shutdownTimeoutMs: 20 });
     await h.layer.start();
@@ -860,7 +839,7 @@ describe('ConnectionLayer server events', () => {
     // the map until the layer drops it. Without an explicit clear the entry
     // would outlive the layer.
     const write = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('req-1:0', 'stuck'));
+    h.deliver(sessionEvent('req-1:0', 'stuck'));
     await write.entered;
 
     const queues = sessionQueuesOf(h.layer);
@@ -896,8 +875,8 @@ describe('ConnectionLayer event write scheduling', () => {
     // The first event is handed to the transport and held there; the second
     // stays in the connection's event queue.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(event({ eventId: 'e:0' }));
-    h.controlled.emit(event({ eventId: 'e:1' }));
+    h.deliver(event({ eventId: 'e:0' }));
+    h.deliver(event({ eventId: 'e:1' }));
     await held.entered;
 
     const request = h.transport.receive('c1', '{"id":"r1","method":"work"}');
@@ -925,8 +904,8 @@ describe('ConnectionLayer event write scheduling', () => {
     await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
 
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(event({ eventId: 'e:0' }));
-    h.controlled.emit(event({ eventId: 'e:1' }));
+    h.deliver(event({ eventId: 'e:0' }));
+    h.deliver(event({ eventId: 'e:1' }));
     await held.entered;
 
     const first = h.transport.receive('c1', '{"id":"r1","method":"work"}');
@@ -959,8 +938,8 @@ describe('ConnectionLayer event write scheduling', () => {
     await h.transport.receive('c1', '{"id":"bind","method":"bind"}');
 
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(event({ eventId: 'e:0' }));
-    h.controlled.emit(event({ eventId: 'e:1' }));
+    h.deliver(event({ eventId: 'e:0' }));
+    h.deliver(event({ eventId: 'e:1' }));
     await held.entered;
     // The transport cannot be read once stopped, so the frames written so far
     // are captured here: e:0 is on the wire, e:1 is still in the queue.
@@ -1003,7 +982,7 @@ describe('ConnectionLayer event write scheduling', () => {
     await sleep(0);
 
     // E1 is queued for s1 on c1, behind the hanging request.
-    h.controlled.emit(sessionEvent('e:0', payload));
+    h.deliver(sessionEvent('e:0', payload));
     await tick();
 
     // c2 takes s1 over while E1 waits, so E1's write will observe a moved
@@ -1098,7 +1077,7 @@ describe('deliverServerEvent session re-resolution', () => {
     const heldC1 = h.transport.holdSends('c1');
     const bindingC1 = h.transport.receive('c1', '{"id":"1","method":"bind"}');
     await heldC1.entered;
-    h.controlled.emit(sessionEvent('req-1:0', 'chase'));
+    h.deliver(sessionEvent('req-1:0', 'chase'));
     await tick();
     expect(h.layer.health().eventBacklog).toMatchObject({
       connections: 1,
@@ -1177,9 +1156,9 @@ describe('deliverServerEvent session re-resolution', () => {
     // c1's writer is busy with the first frame: its send stays pending, so the
     // second event cannot start writing.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('req-1:0', 'first'));
+    h.deliver(sessionEvent('req-1:0', 'first'));
     await held.entered;
-    h.controlled.emit(sessionEvent('req-2:0', 'second'));
+    h.deliver(sessionEvent('req-2:0', 'second'));
     await tick();
 
     // Only the first frame reached the transport; the second still waits in the
@@ -1214,7 +1193,7 @@ describe('deliverServerEvent session re-resolution', () => {
     // held.
     const unbind = h.transport.receive('c1', '{"id":"2","method":"hang"}');
     await tick();
-    h.controlled.emit(sessionEvent('req-1:0', 'lost'));
+    h.deliver(sessionEvent('req-1:0', 'lost'));
     await tick();
     expect(sessionQueuesOf(h.layer).size).toBe(1);
 
@@ -1249,7 +1228,7 @@ describe('deliverServerEvent session re-resolution', () => {
     // transport failure rather than a drop, and it must still free the Session's
     // serial slot.
     const write = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('req-1:0', 'first'));
+    h.deliver(sessionEvent('req-1:0', 'first'));
     await write.entered;
     write.fail(new Error('socket closed'));
     await tick();
@@ -1273,12 +1252,12 @@ describe('deliverServerEvent session re-resolution', () => {
     // s1's frame is handed to c1 and held there, so s1's serial slot stays
     // taken for the whole test.
     const held = h.transport.holdSends('c1');
-    h.controlled.emit(sessionEvent('req-1:0', 'blocked', 's1'));
+    h.deliver(sessionEvent('req-1:0', 'blocked', 's1'));
     await held.entered;
 
     // s2 shares no queue with s1, so its frame must be written while s1's is
     // still in flight.
-    h.controlled.emit(sessionEvent('req-2:0', 'other session', 's2'));
+    h.deliver(sessionEvent('req-2:0', 'other session', 's2'));
     await tick();
 
     expect(

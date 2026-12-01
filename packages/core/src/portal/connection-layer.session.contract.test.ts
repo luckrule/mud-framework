@@ -206,7 +206,6 @@ describe('ConnectionLayer session routing', () => {
         transport: scriptedTransport([]).transport,
         executor: {
           start: () => local.start(),
-          onEvent: () => () => undefined,
           execute: (request) => {
             events.push(`execute ${request.method}`);
             return local.execute(request);

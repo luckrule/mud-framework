@@ -58,44 +58,80 @@ export async function reply(
   logger: Logger = host.logger,
   bound?: WriteBound,
 ): Promise<void> {
+  const { frame } = encodeReply(host, connection, response, logger);
+  if (frame !== undefined) {
+    await sendReply(host, connection, frame, logger, bound);
+  }
+}
+
+/**
+ * `replaced` marks a response that could not be encoded: `frame` is then the
+ * INTERNAL_ERROR fallback, or undefined when that could not be encoded either
+ * and nothing can be written.
+ */
+export interface ReplyFrame {
+  readonly frame: string | Uint8Array | undefined;
+  readonly replaced: boolean;
+}
+
+/**
+ * The encode half of `reply`, for a caller whose next step depends on whether
+ * the response it asked for is the one that will be written.
+ */
+export function encodeReply(
+  host: ReplyHost,
+  connection: TransportConnection,
+  response: ResponseEnvelope,
+  logger: Logger = host.logger,
+): ReplyFrame {
   try {
-    let frame: string | Uint8Array;
-    try {
-      frame = host.codec.encode(response);
-    } catch (error) {
-      logger.error(
-        {
-          connectionId: connection.id,
-          code: INTERNAL_ERROR,
-          stage: 'encode',
-          reason: messageOf(error),
-        },
-        'response could not be encoded',
-      );
-      try {
-        frame = host.codec.encode({
-          id: response.id,
-          ok: false,
-          error: {
-            code: INTERNAL_ERROR,
-            message: 'result could not be encoded',
-          },
-        });
-      } catch (fallbackError) {
-        // The fallback failed at the same stage as the frame it replaces;
-        // reporting it as a send failure would name the wrong stage.
-        logger.warn(
-          {
-            connectionId: connection.id,
-            code: TRANSPORT_SEND_FAILED,
-            stage: 'encode',
-            reason: messageOf(fallbackError),
-          },
-          'response could not be sent',
-        );
-        return;
-      }
-    }
+    return { frame: host.codec.encode(response), replaced: false };
+  } catch (error) {
+    logger.error(
+      {
+        connectionId: connection.id,
+        code: INTERNAL_ERROR,
+        stage: 'encode',
+        reason: messageOf(error),
+      },
+      'response could not be encoded',
+    );
+  }
+  try {
+    const frame = host.codec.encode({
+      id: response.id,
+      ok: false,
+      error: {
+        code: INTERNAL_ERROR,
+        message: 'result could not be encoded',
+      },
+    });
+    return { frame, replaced: true };
+  } catch (fallbackError) {
+    // The fallback failed at the same stage as the frame it replaces;
+    // reporting it as a send failure would name the wrong stage.
+    logger.warn(
+      {
+        connectionId: connection.id,
+        code: TRANSPORT_SEND_FAILED,
+        stage: 'encode',
+        reason: messageOf(fallbackError),
+      },
+      'response could not be sent',
+    );
+    return { frame: undefined, replaced: true };
+  }
+}
+
+/** The send half of `reply`. */
+export async function sendReply(
+  host: ReplyHost,
+  connection: TransportConnection,
+  frame: string | Uint8Array,
+  logger: Logger = host.logger,
+  bound?: WriteBound,
+): Promise<void> {
+  try {
     // Both wait shapes consume a rejection, so a late failure cannot escape as
     // an unhandled rejection; a synchronous throw still reaches the catch below.
     const pending = connection.send(frame);

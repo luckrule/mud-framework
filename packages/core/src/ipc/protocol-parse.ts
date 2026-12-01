@@ -1,4 +1,5 @@
-import type { ServerEventTarget } from '../shared/events.ts';
+import { checkEventList } from '../shared/event-list.ts';
+import type { BufferedServerEvent } from '../shared/events.ts';
 import type { SessionChange } from '../shared/executor.ts';
 import {
   describeValue,
@@ -9,7 +10,6 @@ import {
 import { checkWireCapabilities } from '../storage/capabilities.ts';
 import type { StorageCapabilities } from '../storage/types.ts';
 import type {
-  EventMessage,
   IpcMessage,
   IpcParseResult,
   RequestMessage,
@@ -89,8 +89,6 @@ function buildMessage(raw: unknown): IpcMessage {
       };
     case 'result':
       return buildResult(raw);
-    case 'event':
-      return buildEvent(raw);
     case 'closed':
       return {
         type: 'closed',
@@ -117,68 +115,6 @@ function buildRequest(raw: Record<string, unknown>): RequestMessage {
     timeoutMs: readPositiveNumber(raw, 'request', 'timeoutMs'),
     replayCount: readInteger(raw, 'request', 'replayCount', 0),
   };
-}
-
-function buildEvent(raw: Record<string, unknown>): EventMessage {
-  return {
-    type: 'event',
-    eventId: readString(raw, 'event', 'eventId', true),
-    targets: readEventTargets(raw, 'event', 'targets'),
-    event: readString(raw, 'event', 'event', true),
-    // Opaque to the framework: any value the business put there is passed on
-    // unchanged, so the Portal never has to know an event's schema.
-    payload: raw.payload,
-  };
-}
-
-/**
- * Strict like `readSessionChange`: a bad kind or an empty id must be refused
- * here, because a permissive target would make the Portal log a delivery
- * failure for an event that was malformed on the wire. One
- * emission is one non-empty target list; a single-target emission
- * is a one-element list.
- */
-function readEventTargets(
-  raw: Record<string, unknown>,
-  messageType: string,
-  field: string,
-): ServerEventTarget[] {
-  const value = raw[field];
-  if (!Array.isArray(value) || value.length === 0) {
-    throw new ShapeError(
-      fieldReason(messageType, field, 'a non-empty array of targets', value),
-    );
-  }
-  const prefix = `${messageType}.${field}`;
-  const targets: ServerEventTarget[] = [];
-  for (let index = 0; index < value.length; index += 1) {
-    const elementPath = `${prefix}[${index}]`;
-    const element: unknown = Object.hasOwn(value, index)
-      ? value[index]
-      : undefined;
-    if (!isRecord(element)) {
-      throw new ShapeError(
-        fieldReason(prefix, elementPath, 'an object', element),
-      );
-    }
-    const kind = element.kind;
-    if (kind === 'connection') {
-      targets.push({
-        kind: 'connection',
-        connectionId: readString(element, elementPath, 'connectionId', true),
-      });
-    } else if (kind === 'session') {
-      targets.push({
-        kind: 'session',
-        sessionId: readString(element, elementPath, 'sessionId', true),
-      });
-    } else {
-      throw new ShapeError(
-        fieldReason(elementPath, 'kind', '"connection" or "session"', kind),
-      );
-    }
-  }
-  return targets;
 }
 
 function buildResult(raw: Record<string, unknown>): ResultMessage {
@@ -208,7 +144,24 @@ function buildResult(raw: Record<string, unknown>): ResultMessage {
     // Absent means "no Session change", so it is passed through as
     // `undefined` rather than defaulted to an empty object.
     sessionChange: readSessionChange(raw, 'result', 'sessionChange'),
+    events: readResultEvents(raw, 'result', 'events'),
   };
+}
+
+function readResultEvents(
+  raw: Record<string, unknown>,
+  messageType: string,
+  field: string,
+): BufferedServerEvent[] | undefined {
+  const value = raw[field];
+  if (value === undefined) {
+    return undefined;
+  }
+  const checked = checkEventList(value, messageType, field);
+  if (!checked.ok) {
+    throw new ShapeError(`ipc ${checked.reason}`);
+  }
+  return checked.events;
 }
 
 /**
