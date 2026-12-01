@@ -9,6 +9,10 @@ import { RequestRunner } from './request-runner.ts';
 
 export interface RunnerHarness {
   readonly runner: RequestRunner;
+  /** Lets a test tell whether a transaction committed before its cancel. */
+  readonly backend: MemoryStorageBackend;
+  /** The executor the runner reports from, so a test can replace its outcome. */
+  readonly executor: DispatcherExecutor;
   /** Messages the runner handed to `send`, in order. */
   readonly sent: IpcMessage[];
   /** Parsed log lines, in emission order; debug lines included. */
@@ -45,11 +49,12 @@ export function startRunner(
     },
   });
   const dispatcher = new Dispatcher({ backend, timeoutMs, logger });
+  const executor = new DispatcherExecutor({ dispatcher });
   const sent: IpcMessage[] = [];
   const runner = new RequestRunner({
     runtime: {
       dispatcher,
-      executor: new DispatcherExecutor({ dispatcher }),
+      executor,
       capabilities: backend.capabilities(),
     },
     logger,
@@ -61,6 +66,8 @@ export function startRunner(
   });
   return {
     runner,
+    backend,
+    executor,
     sent,
     logs: () => lines.map(parseLine),
     register: (method, handler, handlerOptions) => {

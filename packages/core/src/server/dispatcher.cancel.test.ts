@@ -4,14 +4,29 @@ import {
   FrameworkTimeoutError,
   RequestCancelledError,
 } from '../shared/wire-codes.ts';
-import { rejectionOf, sleep } from '../testing/common.ts';
+import { rejectionOf, sleep, tick } from '../testing/common.ts';
 import {
   SlowCommitBackend,
+  afterMicrotasks,
   deferred,
   parseLines,
   quietDispatcher,
 } from '../testing/dispatcher.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
+import type { DispatchResult } from './dispatcher.ts';
+
+/** A dispatch's settlement as one comparable value. */
+async function settlementOf(
+  pending: Promise<DispatchResult>,
+): Promise<unknown> {
+  try {
+    return await pending;
+  } catch (error) {
+    return error instanceof RequestCancelledError
+      ? { cancelled: error.code }
+      : { failed: String(error) };
+  }
+}
 
 describe('Dispatcher.cancel', () => {
   test('cancel rejects later writes and rolls the transaction back', async () => {
@@ -175,11 +190,88 @@ describe('Dispatcher.cancel', () => {
     expect(lost).toHaveLength(1);
     expect(lost[0]).toMatchObject({
       level: 'warn',
-      msg: 'transaction committed after the request reached a terminal state',
+      msg: 'transaction committed but the request ended as a timeout or cancel',
       requestId: 'r-commit',
     });
     expect(lost[0]?.durationMs).toBeGreaterThanOrEqual(0);
     expect(Number.isFinite(lost[0]?.durationMs)).toBe(true);
+  });
+
+  test('an accepted cancel stays the only outcome after the transaction settled', async () => {
+    // The cancel is swept across the microtasks after the handler returns, so
+    // the window between the transaction settling and the dispatcher acting on
+    // it is hit whatever the exact hop count is.
+    const landed = new Set<string>();
+    for (let hops = 0; hops <= 10; hops += 1) {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher, lines } = quietDispatcher({
+        backend,
+        timeoutMs: 1000,
+      });
+      let accepted: boolean | undefined;
+      let committedFirst = false;
+      dispatcher.register(
+        'commit',
+        (ctx) => {
+          ctx.bindSession('session-1');
+          ctx.emit('committed', null);
+          afterMicrotasks(hops, () => {
+            committedFirst = backend.stats().committed === 1;
+            accepted = dispatcher.cancel(ctx.requestId, 'TRANSPORT_CLOSED');
+          });
+          return Promise.resolve('done');
+        },
+        { access: 'public', mayChangeSession: true },
+      );
+
+      const settlement = await settlementOf(
+        dispatcher.dispatch('commit', null, {
+          requestId: `r-${hops}`,
+          connectionId: 'conn-1',
+        }),
+      );
+      await tick();
+      if (accepted === undefined) {
+        throw new Error(`the cancel at hop ${hops} never ran`);
+      }
+      if (accepted) {
+        landed.add(committedFirst ? 'after commit' : 'before commit');
+      } else {
+        landed.add('after settlement');
+      }
+
+      // One terminal state per request: an accepted cancel leaves nothing of
+      // the success path, a refused one leaves all of it.
+      expect({ hops, settlement }).toEqual({
+        hops,
+        settlement: accepted
+          ? { cancelled: 'TRANSPORT_CLOSED' }
+          : {
+              result: 'done',
+              sessionChange: { type: 'bind', sessionId: 'session-1' },
+              events: [
+                {
+                  targets: [{ kind: 'connection', connectionId: 'conn-1' }],
+                  event: 'committed',
+                  payload: null,
+                },
+              ],
+            },
+      });
+      // A commit under an accepted cancel is durable, so it is logged once.
+      const lostCommits = parseLines(lines).filter(
+        (entry) => entry.code === 'CANCEL_LOST_TO_COMMIT',
+      ).length;
+      expect({ hops, lostCommits }).toEqual({
+        hops,
+        lostCommits: accepted ? backend.stats().committed : 0,
+      });
+    }
+    // The sweep spans the whole window, from before the commit to after the
+    // request settled.
+    expect(landed).toEqual(
+      new Set(['before commit', 'after commit', 'after settlement']),
+    );
   });
 
   test('logs nothing when the transaction commits before any cancel', async () => {

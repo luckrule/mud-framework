@@ -6,9 +6,9 @@ import {
   FrameworkTimeoutError,
   RequestCancelledError,
 } from '../shared/wire-codes.ts';
+import type { StorageBackend } from '../storage/types.ts';
 import { rejectionOf, sleep } from '../testing/common.ts';
 import {
-  BusyCommitBackend,
   HookedCommitBackend,
   deferred,
   parseLines,
@@ -20,37 +20,49 @@ import type { DispatchResult } from './dispatcher.ts';
 
 const DEADLINE_START_MS = 1_000;
 const DEADLINE_TIMEOUT_MS = 1_000;
+const DISCARDED_FAILURE_MSG =
+  'transaction failed but the request ended as a timeout or cancel';
 
 /**
- * Dispatches a committing handler whose transaction settles `offsetMs` after
- * the dispatcher recorded `startedAt`.
+ * Dispatches a committing handler whose transaction settles `settledAtOffsetMs`
+ * after the dispatcher recorded `startedAt`; with `commitError` the COMMIT
+ * fails at that instant instead of committing.
  *
  * The dispatcher reads `performance.now()` for `startedAt`, `deadlineAt` and
- * `committedAt`, so a stubbed clock pins all three and makes the boundary
+ * the settlement time, so a stubbed clock pins all three and makes the boundary
  * reachable exactly. Real time never advances, so the deadline timer cannot
- * fire: only the post-race `committedAt >= deadlineAt` check can time the
- * request out.
+ * fire: only the post-race settlement check can time the request out.
  */
-async function dispatchAt(committedAtOffsetMs: number): Promise<{
+async function dispatchAt(
+  settledAtOffsetMs: number,
+  commitError?: Error,
+): Promise<{
   result: DispatchResult | undefined;
   error: Error | undefined;
   stats: { committed: number; rolledBack: number };
   lostCommits: number;
+  timeouts: number;
+  aborted: boolean | undefined;
+  /** Debug lines for a transaction failure the request's terminal state replaced. */
+  discarded: Record<string, unknown>[];
 }> {
   const clock = { now: DEADLINE_START_MS };
   const backend = new HookedCommitBackend(() => {
-    clock.now = DEADLINE_START_MS + committedAtOffsetMs;
-  });
+    clock.now = DEADLINE_START_MS + settledAtOffsetMs;
+  }, commitError);
   const lines: string[] = [];
   const spy = spyOn(performance, 'now').mockImplementation(() => clock.now);
   try {
     const { dispatcher } = quietDispatcher(
       { backend, timeoutMs: DEADLINE_TIMEOUT_MS },
       lines,
+      'debug',
     );
+    let signal: AbortSignal | undefined;
     dispatcher.register(
       'commit-at',
       async (ctx) => {
+        signal = ctx.signal;
         ctx.bindSession('session-1');
         ctx.emit('committed', { ok: true });
         return 'done';
@@ -64,13 +76,18 @@ async function dispatchAt(committedAtOffsetMs: number): Promise<{
     } catch (caught) {
       error = caught instanceof Error ? caught : new Error(String(caught));
     }
+    const entries = parseLines(lines);
     return {
       result,
       error,
       stats: backend.stats(),
-      lostCommits: parseLines(lines).filter(
+      lostCommits: entries.filter(
         (entry) => entry.code === 'CANCEL_LOST_TO_COMMIT',
       ).length,
+      timeouts: entries.filter((entry) => entry.msg === 'request timed out')
+        .length,
+      aborted: signal?.aborted,
+      discarded: entries.filter((entry) => entry.msg === DISCARDED_FAILURE_MSG),
     };
   } finally {
     spy.mockRestore();
@@ -238,6 +255,45 @@ describe('Dispatcher.timeout', () => {
     },
   );
 
+  test('a business error whose ROLLBACK settles past the deadline is reported as a timeout', async () => {
+    const clock = { now: DEADLINE_START_MS };
+    // The handler fails before the deadline; only the ROLLBACK crosses it, as a
+    // synchronous ROLLBACK that holds the event loop would.
+    const backend = new HookedCommitBackend(() => {
+      clock.now = DEADLINE_START_MS + DEADLINE_TIMEOUT_MS;
+    });
+    const spy = spyOn(performance, 'now').mockImplementation(() => clock.now);
+    try {
+      const { dispatcher, lines } = quietDispatcher({
+        backend,
+        timeoutMs: DEADLINE_TIMEOUT_MS,
+      });
+      let signal: AbortSignal | undefined;
+      dispatcher.register(
+        'look',
+        async (ctx) => {
+          signal = ctx.signal;
+          throw new BusinessError('LOOK_FAILED', 'look failed');
+        },
+        { access: 'public' },
+      );
+
+      const error = await rejectionOf(dispatcher.dispatch('look', null));
+
+      // Any transaction failure first seen at the deadline loses to the
+      // timeout, the business code included.
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      expect(signal?.aborted).toBe(true);
+      expect(signal?.reason).toBe('timeout');
+      expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+      expect(
+        parseLines(lines).filter((entry) => entry.msg === 'request timed out'),
+      ).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   test.each(['returns', 'throws'] as const)(
     'an accepted cancel wins when the handler %s after the deadline',
     async (settlement) => {
@@ -287,126 +343,232 @@ describe('Dispatcher.timeout', () => {
   );
 
   test('rolls back when synchronous handler work outlives the timeout', async () => {
-    const backend = new MemoryStorageBackend();
-    const { dispatcher, lines } = quietDispatcher({ backend, timeoutMs: 5 });
-    const busyUntil = performance.now() + 30;
-    let returned = false;
-    dispatcher.register(
-      'block',
-      async () => {
-        // Synchronous work: the timer cannot fire until this returns.
-        while (performance.now() < busyUntil) {
-          // busy wait
-        }
-        returned = true;
-        return 'late';
-      },
-      { access: 'public' },
-    );
+    const clock = { now: DEADLINE_START_MS };
+    const spy = spyOn(performance, 'now').mockImplementation(() => clock.now);
+    try {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher, lines } = quietDispatcher({
+        backend,
+        timeoutMs: DEADLINE_TIMEOUT_MS,
+      });
+      let returned = false;
+      dispatcher.register(
+        'block',
+        async () => {
+          // Stands in for synchronous work past the deadline: the clock moves,
+          // but the timer cannot fire before the handler returns.
+          clock.now = DEADLINE_START_MS + DEADLINE_TIMEOUT_MS + 30;
+          returned = true;
+          return 'late';
+        },
+        { access: 'public' },
+      );
 
-    const error = await rejectionOf(dispatcher.dispatch('block', null));
+      const error = await rejectionOf(dispatcher.dispatch('block', null));
 
-    // The handler did run, but the deadline check before returning from the
-    // transaction callback must roll its outcome back, not commit it.
-    expect(returned).toBe(true);
-    expect(error).toBeInstanceOf(FrameworkTimeoutError);
-    if (error instanceof FrameworkTimeoutError) {
-      expect(error.timeoutMs).toBe(5);
+      // The handler did run, but the deadline check before returning from the
+      // transaction callback must roll its outcome back, not commit it.
+      expect(returned).toBe(true);
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      if (error instanceof FrameworkTimeoutError) {
+        expect(error.timeoutMs).toBe(DEADLINE_TIMEOUT_MS);
+      }
+      expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+      const timedOut = parseLines(lines).filter(
+        (entry) => entry.msg === 'request timed out',
+      );
+      expect(timedOut).toHaveLength(1);
+      expect(timedOut[0]).toMatchObject({
+        level: 'warn',
+        method: 'block',
+        timeoutMs: DEADLINE_TIMEOUT_MS,
+      });
+    } finally {
+      spy.mockRestore();
     }
-    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
-    const timedOut = parseLines(lines).filter(
-      (entry) => entry.msg === 'request timed out',
-    );
-    expect(timedOut).toHaveLength(1);
-    expect(timedOut[0]).toMatchObject({
-      level: 'warn',
-      method: 'block',
-      timeoutMs: 5,
-    });
   });
 
   test('times out when a synchronous COMMIT outlives the deadline', async () => {
-    const backend = new BusyCommitBackend(35);
-    const { dispatcher, lines } = quietDispatcher({ backend, timeoutMs: 5 });
-    dispatcher.register(
-      'commit-block',
-      async (ctx) => {
-        ctx.bindSession('session-1');
-        ctx.emit('committed', { ok: true });
-        return 'done';
-      },
-      { access: 'public', mayChangeSession: true },
-    );
-
-    const error = await rejectionOf(
-      dispatcher.dispatch('commit-block', null, { requestId: 'r-busy-commit' }),
-    );
-
-    // The COMMIT cannot be aborted, but the request must still end as a
-    // timeout: the deadline passed before the transaction settled.
-    expect(error).toBeInstanceOf(FrameworkTimeoutError);
-    if (error instanceof FrameworkTimeoutError) {
-      expect(error.requestId).toBe('r-busy-commit');
-      expect(error.code).toBe('FRAMEWORK_TIMEOUT');
-      expect(error.timeoutMs).toBe(5);
-    }
-    // The commit is durable, so the log must say so instead of implying a
-    // rollback.
-    expect(backend.stats()).toEqual({ committed: 1, rolledBack: 0 });
-    const entries = parseLines(lines);
-    expect(
-      entries.filter((entry) => entry.msg === 'request timed out'),
-    ).toHaveLength(1);
-    const lost = entries.filter(
-      (entry) => entry.code === 'CANCEL_LOST_TO_COMMIT',
-    );
-    expect(lost).toHaveLength(1);
-    expect(lost[0]).toMatchObject({
-      level: 'warn',
-      requestId: 'r-busy-commit',
-      msg: 'transaction committed after the request reached a terminal state',
+    // The clock moves only when the COMMIT settles, as it would for a COMMIT
+    // that holds the event loop, so real time cannot change the outcome.
+    const clock = { now: DEADLINE_START_MS };
+    const backend = new HookedCommitBackend(() => {
+      clock.now = DEADLINE_START_MS + DEADLINE_TIMEOUT_MS + 30;
     });
-    // The buffered session change and event belong to the success path; the
-    // timeout outcome must not hand either back.
-    expect(
-      entries.filter((entry) => entry.msg === 'session change recorded'),
-    ).toHaveLength(0);
-    // The request is already terminal, so a later cancel has nothing to accept.
-    expect(dispatcher.cancel('r-busy-commit', 'TRANSPORT_CLOSED')).toBe(false);
+    const spy = spyOn(performance, 'now').mockImplementation(() => clock.now);
+    try {
+      // `session change recorded` is a debug line.
+      const { dispatcher, lines } = quietDispatcher(
+        { backend, timeoutMs: DEADLINE_TIMEOUT_MS },
+        [],
+        'debug',
+      );
+      dispatcher.register(
+        'commit-block',
+        async (ctx) => {
+          ctx.bindSession('session-1');
+          ctx.emit('committed', { ok: true });
+          return 'done';
+        },
+        { access: 'public', mayChangeSession: true },
+      );
+
+      const error = await rejectionOf(
+        dispatcher.dispatch('commit-block', null, {
+          requestId: 'r-busy-commit',
+        }),
+      );
+
+      // The COMMIT cannot be aborted, but the request must still end as a
+      // timeout: the deadline passed before the transaction settled.
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      if (error instanceof FrameworkTimeoutError) {
+        expect(error.requestId).toBe('r-busy-commit');
+        expect(error.code).toBe('FRAMEWORK_TIMEOUT');
+        expect(error.timeoutMs).toBe(DEADLINE_TIMEOUT_MS);
+      }
+      // The commit is durable, so the log must say so instead of implying a
+      // rollback.
+      expect(backend.stats()).toEqual({ committed: 1, rolledBack: 0 });
+      const entries = parseLines(lines);
+      expect(
+        entries.filter((entry) => entry.msg === 'request timed out'),
+      ).toHaveLength(1);
+      const lost = entries.filter(
+        (entry) => entry.code === 'CANCEL_LOST_TO_COMMIT',
+      );
+      expect(lost).toHaveLength(1);
+      expect(lost[0]).toMatchObject({
+        level: 'warn',
+        requestId: 'r-busy-commit',
+        msg: 'transaction committed but the request ended as a timeout or cancel',
+      });
+      // The buffered session change and event belong to the success path; the
+      // timeout outcome must not hand either back.
+      expect(
+        entries.filter((entry) => entry.msg === 'session change recorded'),
+      ).toHaveLength(0);
+      // The request is already terminal, so a later cancel has nothing to
+      // accept.
+      expect(dispatcher.cancel('r-busy-commit', 'TRANSPORT_CLOSED')).toBe(
+        false,
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test('times out when a synchronous COMMIT outlives the deadline and then fails', async () => {
+    // The clock moves only when the COMMIT settles, as it would for a COMMIT
+    // that holds the event loop, so real time cannot change the outcome.
+    const clock = { now: DEADLINE_START_MS };
+    const backend = new HookedCommitBackend(() => {
+      clock.now = DEADLINE_START_MS + DEADLINE_TIMEOUT_MS + 30;
+    }, new Error('commit failed'));
+    const spy = spyOn(performance, 'now').mockImplementation(() => clock.now);
+    try {
+      const { dispatcher, lines } = quietDispatcher({
+        backend,
+        timeoutMs: DEADLINE_TIMEOUT_MS,
+      });
+      let signal: AbortSignal | undefined;
+      dispatcher.register(
+        'commit-fail',
+        async (ctx) => {
+          signal = ctx.signal;
+          ctx.emit('never.sent', null);
+          return 'done';
+        },
+        { access: 'public' },
+      );
+
+      const error = await rejectionOf(
+        dispatcher.dispatch('commit-fail', null, {
+          requestId: 'r-commit-fail',
+        }),
+      );
+
+      // The deadline passed while the COMMIT held the event loop, so the
+      // failure it then reports is not the request's outcome: the timeout is.
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      expect(error).toMatchObject({
+        code: 'FRAMEWORK_TIMEOUT',
+        requestId: 'r-commit-fail',
+        timeoutMs: DEADLINE_TIMEOUT_MS,
+      });
+      expect(signal?.aborted).toBe(true);
+      expect(signal?.reason).toBe('timeout');
+      expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+      const entries = parseLines(lines);
+      const timedOut = entries.filter(
+        (entry) => entry.msg === 'request timed out',
+      );
+      expect(timedOut).toHaveLength(1);
+      expect(timedOut[0]).toMatchObject({
+        level: 'warn',
+        requestId: 'r-commit-fail',
+        method: 'commit-fail',
+        timeoutMs: DEADLINE_TIMEOUT_MS,
+      });
+      // Nothing committed, so there is no lost commit to report.
+      expect(
+        entries.filter((entry) => entry.code === 'CANCEL_LOST_TO_COMMIT'),
+      ).toHaveLength(0);
+      expect(dispatcher.cancel('r-commit-fail', 'TRANSPORT_CLOSED')).toBe(
+        false,
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test('a commit that finishes before the deadline still succeeds', async () => {
-    const backend = new BusyCommitBackend(10);
-    const { dispatcher, lines } = quietDispatcher({ backend, timeoutMs: 250 });
-    dispatcher.register(
-      'commit-ok',
-      async (ctx) => {
-        ctx.bindSession('session-1');
-        ctx.emit('committed', { ok: true });
-        return 'done';
-      },
-      { access: 'public', mayChangeSession: true },
-    );
-
-    expect(
-      await dispatcher.dispatch('commit-ok', null, { connectionId: 'conn-1' }),
-    ).toEqual({
-      result: 'done',
-      sessionChange: { type: 'bind', sessionId: 'session-1' },
-      events: [
-        {
-          targets: [{ kind: 'connection', connectionId: 'conn-1' }],
-          event: 'committed',
-          payload: { ok: true },
-        },
-      ],
+    // The COMMIT takes 10ms on the pinned clock and still settles well before
+    // the deadline: a slow COMMIT is not a late one.
+    const clock = { now: DEADLINE_START_MS };
+    const backend = new HookedCommitBackend(() => {
+      clock.now = DEADLINE_START_MS + 10;
     });
-    expect(backend.stats()).toEqual({ committed: 1, rolledBack: 0 });
-    expect(
-      parseLines(lines).filter(
-        (entry) => entry.code === 'CANCEL_LOST_TO_COMMIT',
-      ),
-    ).toHaveLength(0);
+    const spy = spyOn(performance, 'now').mockImplementation(() => clock.now);
+    try {
+      const { dispatcher, lines } = quietDispatcher({
+        backend,
+        timeoutMs: DEADLINE_TIMEOUT_MS,
+      });
+      dispatcher.register(
+        'commit-ok',
+        async (ctx) => {
+          ctx.bindSession('session-1');
+          ctx.emit('committed', { ok: true });
+          return 'done';
+        },
+        { access: 'public', mayChangeSession: true },
+      );
+
+      expect(
+        await dispatcher.dispatch('commit-ok', null, {
+          connectionId: 'conn-1',
+        }),
+      ).toEqual({
+        result: 'done',
+        sessionChange: { type: 'bind', sessionId: 'session-1' },
+        events: [
+          {
+            targets: [{ kind: 'connection', connectionId: 'conn-1' }],
+            event: 'committed',
+            payload: { ok: true },
+          },
+        ],
+      });
+      expect(backend.stats()).toEqual({ committed: 1, rolledBack: 0 });
+      expect(
+        parseLines(lines).filter(
+          (entry) => entry.code === 'CANCEL_LOST_TO_COMMIT',
+        ),
+      ).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   describe('commit settlement against the deadline', () => {
@@ -440,6 +602,134 @@ describe('Dispatcher.timeout', () => {
       expect(stats).toEqual({ committed: 1, rolledBack: 0 });
       expect(lostCommits).toBe(0);
     });
+
+    test('a COMMIT failing exactly at the deadline is a timeout', async () => {
+      const { result, error, stats, lostCommits, timeouts, aborted } =
+        await dispatchAt(1_000, new Error('commit failed'));
+
+      // The same `>=` as a commit: a failure first seen at the deadline belongs
+      // to a request that already timed out.
+      expect(result).toBeUndefined();
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      expect(stats).toEqual({ committed: 0, rolledBack: 1 });
+      expect(lostCommits).toBe(0);
+      expect(timeouts).toBe(1);
+      expect(aborted).toBe(true);
+    });
+
+    test('logs at debug the COMMIT failure a timeout replaced', async () => {
+      const replaced = await dispatchAt(1_000, new Error('commit failed'));
+      const kept = await dispatchAt(999, new Error('commit failed'));
+
+      // The timeout carries no trace of why the COMMIT failed, so the failure
+      // itself is logged; one that stays the outcome is reported with it.
+      expect(replaced.error).toBeInstanceOf(FrameworkTimeoutError);
+      expect(replaced.discarded).toHaveLength(1);
+      expect(replaced.discarded[0]).toMatchObject({
+        level: 'debug',
+        reason: 'commit failed',
+      });
+      expect(kept.discarded).toEqual([]);
+    });
+
+    test('a COMMIT failing one millisecond before the deadline keeps its error', async () => {
+      const failure = new Error('commit failed');
+      const { result, error, timeouts, aborted } = await dispatchAt(
+        999,
+        failure,
+      );
+
+      expect(result).toBeUndefined();
+      expect(error).toBe(failure);
+      expect(timeouts).toBe(0);
+      expect(aborted).toBe(false);
+    });
+  });
+
+  test('logs no replaced failure when the handler throws synchronously past the deadline', async () => {
+    const clock = { now: DEADLINE_START_MS };
+    const spy = spyOn(performance, 'now').mockImplementation(() => clock.now);
+    try {
+      // Hands back the callback's own promise, so the transaction has already
+      // failed by the time `transaction()` returns.
+      const backend: StorageBackend = {
+        capabilities: () => ({
+          transactions: 'full',
+          concurrency: 'pooled',
+          snapshotRead: true,
+          uniqueConstraint: false,
+          maxTransactionDurationMs: Number.POSITIVE_INFINITY,
+        }),
+        transaction: (fn) =>
+          fn({
+            query: () => Promise.resolve([]),
+            execute: () => Promise.resolve(),
+          }),
+        close: () => Promise.resolve(),
+      };
+      const { dispatcher, lines } = quietDispatcher(
+        { backend, timeoutMs: DEADLINE_TIMEOUT_MS },
+        [],
+        'debug',
+      );
+      dispatcher.register(
+        'late-throw',
+        () => {
+          clock.now = DEADLINE_START_MS + DEADLINE_TIMEOUT_MS;
+          throw new Error('handler failed');
+        },
+        { access: 'public' },
+      );
+
+      const error = await rejectionOf(dispatcher.dispatch('late-throw', null));
+
+      // The callback's expiry check timed the request out before failing the
+      // transaction, so that failure replaced nothing.
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      const entries = parseLines(lines);
+      expect(
+        entries.filter((entry) => entry.msg === 'request timed out'),
+      ).toHaveLength(1);
+      expect(
+        entries.filter((entry) => entry.msg === DISCARDED_FAILURE_MSG),
+      ).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test('logs no replaced failure when the transaction fails after an accepted cancel', async () => {
+    const backend = new MemoryStorageBackend();
+    const { dispatcher, lines } = quietDispatcher(
+      { backend, timeoutMs: 1000 },
+      [],
+      'debug',
+    );
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    dispatcher.register(
+      'look',
+      async () => {
+        entered.resolve();
+        await release.promise;
+        throw new BusinessError('LOOK_FAILED', 'look failed');
+      },
+      { access: 'public' },
+    );
+
+    const pending = dispatcher.dispatch('look', null, { requestId: 'r-first' });
+    await entered.promise;
+    expect(dispatcher.cancel('r-first', 'TRANSPORT_CLOSED')).toBe(true);
+    const error = await rejectionOf(pending);
+    release.resolve();
+    await sleep(0);
+
+    // The transaction failed only after the cancel ended the request.
+    expect(error).toBeInstanceOf(RequestCancelledError);
+    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+    expect(
+      parseLines(lines).filter((entry) => entry.msg === DISCARDED_FAILURE_MSG),
+    ).toEqual([]);
   });
 
   test('uses the smaller of the configured timeout and the backend ceiling', async () => {
