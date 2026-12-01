@@ -19,6 +19,8 @@ PORTAL_PORT=9090 bun run examples/game-slice/src/client.ts --name alice
 GAME_SLICE_URL=ws://127.0.0.1:9090/ bun run examples/game-slice/src/demo.ts
 ```
 
+演示每次以带随机后缀的新玩家（`alice-<后缀>`、`bob-<后缀>`）登录，从 `square` 出发，因此可在同一数据上重复运行。前提是 `market` 地面上有 `bread`：演示拾取后会放回，后续步骤失败时也放回；若 `bread` 被其他玩家持有，或演示在拾取与放回之间被强制终止或断线，按下文重置数据。
+
 | 配置                      | 用途                                                              |
 | ------------------------- | ----------------------------------------------------------------- |
 | `PORTAL_PORT`             | WebSocket 端口，默认 8080，0 为随机端口；监听地址打印到 stdout    |

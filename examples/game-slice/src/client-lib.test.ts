@@ -78,6 +78,16 @@ async function withClient(
   }
 }
 
+/** Runs `action` in a timer callback, so it keeps its place in timer order. */
+function afterDelay(delayMs: number, action: () => void): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(() => {
+      action();
+      resolve();
+    }, delayMs);
+  });
+}
+
 test.each(['connect', 'nextEvent'] as const)(
   '%s rejects a timeout above the platform timer limit',
   async (operation) => {
@@ -146,10 +156,10 @@ test('unknown frames do not settle calls or consume the next valid event', async
     let settled = false;
     const call = client
       .call('game.move', undefined, 'known-request')
-      .catch((error: unknown) => {
+      .finally(() => {
         settled = true;
-        return error;
-      });
+      })
+      .catch((error: unknown) => error);
     const event = client.nextEvent();
     for (const frame of [
       'not JSON',
@@ -157,6 +167,9 @@ test('unknown frames do not settle calls or consume the next valid event', async
       '{"kind":"event","eventId":"","event":"room.left"}',
       '{"id":"known-request","ok":false}',
       '{"id":"other-request","ok":true,"result":{}}',
+      '{"kind":"future-frame","id":"known-request","ok":true,"result":"unexpected"}',
+      '{"kind":"future-frame","id":"known-request","ok":false,"error":{"code":"UNEXPECTED","message":"unexpected"}}',
+      '{"kind":null,"id":"known-request","ok":true,"result":"unexpected"}',
       new Uint8Array([1, 2]),
     ]) {
       socket.receive(frame);
@@ -181,6 +194,122 @@ test('unknown frames do not settle calls or consume the next valid event', async
       payload: { text: 'hello' },
     });
   });
+});
+
+test('a call the default codec would reject is refused before it is sent', async () => {
+  await withClient(async (client, socket) => {
+    const refused = await client
+      .call('', undefined, 'no-method')
+      .catch((error: unknown) => error);
+    expect(refused).toMatchObject({
+      name: 'GameClientError',
+      code: 'INVALID_ENVELOPE',
+    });
+    expect(socket.sent).toEqual([]);
+
+    const call = client.call('game.look', undefined, 'no-method');
+    socket.receive('{"id":"no-method","ok":true,"result":"looked"}');
+    expect(await call).toBe('looked');
+  });
+});
+
+test('a late answer to a timed-out attempt does not settle a retry under the same id', async () => {
+  await withClient(async (client, socket) => {
+    const request =
+      '{"id":"move-1","method":"game.move","payload":{"direction":"north"}}';
+    const first = client
+      .call('game.move', { direction: 'north' }, 'move-1')
+      .catch((error: unknown) => error);
+    expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+
+    const retry = client
+      .call('game.move', { direction: 'north' }, 'move-1')
+      .catch((error: unknown) => error);
+    socket.receive('{"id":"move-1","ok":true,"result":{"attempt":"first"}}');
+    socket.receive(
+      '{"id":"move-1","ok":false,"error":{"code":"NO_EXIT","message":"retry refused"}}',
+    );
+
+    expect(await retry).toMatchObject({
+      name: 'GameClientError',
+      code: 'NO_EXIT',
+      message: 'retry refused',
+    });
+    expect(socket.sent).toEqual([request, request]);
+  }, 50);
+});
+
+test('a retry that times out while held back leaves the id reusable after the late answer', async () => {
+  await withClient(async (client, socket) => {
+    const request = '{"id":"look-1","method":"game.look"}';
+    const first = client
+      .call('game.look', undefined, 'look-1')
+      .catch((error: unknown) => error);
+    expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+    const retry = client
+      .call('game.look', undefined, 'look-1')
+      .catch((error: unknown) => error);
+    expect(await retry).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+    expect(socket.sent).toEqual([request]);
+
+    socket.receive('{"id":"look-1","ok":true,"result":"first"}');
+    const third = client.call('game.look', undefined, 'look-1');
+    socket.receive('{"id":"look-1","ok":true,"result":"third"}');
+
+    expect(await third).toBe('third');
+    expect(socket.sent).toEqual([request, request]);
+  }, 50);
+});
+
+test('a retry held back when the connection closes is rejected without being sent', async () => {
+  await withClient(async (client, socket) => {
+    const first = client
+      .call('game.look', undefined, 'look-1')
+      .catch((error: unknown) => error);
+    expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+    const retry = client
+      .call('game.look', undefined, 'look-1')
+      .catch((error: unknown) => error);
+
+    socket.finishClose();
+
+    expect(await retry).toMatchObject({
+      name: 'GameClientError',
+      code: 'CLIENT_CLOSED',
+    });
+    expect(socket.sent).toEqual(['{"id":"look-1","method":"game.look"}']);
+  }, 50);
+});
+
+test('a released retry keeps the deadline that started at its call', async () => {
+  await withClient(async (client, socket) => {
+    const request = '{"id":"look-1","method":"game.look"}';
+    const first = client
+      .call('game.look', undefined, 'look-1')
+      .catch((error: unknown) => error);
+    expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+    const retry = client
+      .call('game.look', undefined, 'look-1')
+      .catch((error: unknown) => error);
+
+    // Timers fire in due order even under load: the late answer releases the
+    // retry inside its 100ms deadline, and its own answer arrives after it.
+    await Promise.all([
+      afterDelay(40, () => {
+        socket.receive(
+          '{"id":"look-1","ok":true,"result":{"attempt":"first"}}',
+        );
+      }),
+      afterDelay(120, () => {
+        socket.receive(
+          '{"id":"look-1","ok":true,"result":{"attempt":"retry"}}',
+        );
+      }),
+    ]);
+
+    expect(await retry).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+    expect(socket.sent).toEqual([request, request]);
+  }, 100);
 });
 
 test.each([

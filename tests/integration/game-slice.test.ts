@@ -48,9 +48,19 @@ const PORTAL_ENTRY = join(
   'src',
   'portal.ts',
 );
+const DEMO_ENTRY = join(
+  import.meta.dir,
+  '..',
+  '..',
+  'examples',
+  'game-slice',
+  'src',
+  'demo.ts',
+);
 const READY_TIMEOUT_MS = 20_000;
 const REQUEST_TIMEOUT_MS = 5000;
 const EVENT_TIMEOUT_MS = 5000;
+const DEMO_EXIT_TIMEOUT_MS = 20_000;
 const PORTAL_EXIT_TIMEOUT_MS = 20_000;
 const FORCE_EXIT_TIMEOUT_MS = 5000;
 const SERVER_EXIT_TIMEOUT_MS = 5000;
@@ -282,6 +292,47 @@ function stderrTail(lines: readonly string[]): string {
   return lines.slice(-STDERR_TAIL_LINES).join('\n');
 }
 
+function emit(
+  to: Bun.ServerWebSocket | undefined,
+  event: string,
+  payload: unknown,
+): void {
+  to?.send(
+    JSON.stringify({ kind: 'event', eventId: `${event}:0`, event, payload }),
+  );
+}
+
+interface DemoRun {
+  readonly exited: Promise<number>;
+  readonly stdout: Promise<string>;
+  readonly stderr: Promise<string>;
+}
+
+/** Runs the demo against `url`; the child is reaped whatever `use` does. */
+async function withDemo(
+  url: string,
+  use: (demo: DemoRun) => Promise<void>,
+): Promise<void> {
+  const child = Bun.spawn({
+    cmd: [process.execPath, 'run', DEMO_ENTRY],
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    env: { ...process.env, GAME_SLICE_URL: url },
+  });
+  const stdout = new Response(child.stdout).text();
+  const stderr = new Response(child.stderr).text();
+  try {
+    await use({ exited: child.exited, stdout, stderr });
+  } finally {
+    if (child.exitCode === null) {
+      child.kill('SIGKILL');
+    }
+    await withDeadline(child.exited, FORCE_EXIT_TIMEOUT_MS, 'demo exit');
+    await Promise.all([stdout, stderr]);
+  }
+}
+
 describe('game slice over a real Portal and Server', () => {
   test('delivers room events and restores room and inventory after takeover', async () => {
     const database = tempDatabase({ prefix: 'mud-game-slice-' });
@@ -447,17 +498,55 @@ describe('game slice over a real Portal and Server', () => {
   }, 60_000);
 });
 
+describe('game slice demo against a real Portal', () => {
+  test('passes again on the data a previous run left behind', async () => {
+    const database = tempDatabase({ prefix: 'mud-game-slice-demo-' });
+    let portal: RunningPortal | undefined;
+    try {
+      portal = await startPortal(database.directory);
+      for (const run of [1, 2]) {
+        await withDemo(portal.url, async (demo) => {
+          const exitCode = await withDeadline(
+            demo.exited,
+            DEMO_EXIT_TIMEOUT_MS,
+            `demo run ${run} exit`,
+          );
+          expect({ run, exitCode, stderr: await demo.stderr }).toEqual({
+            run,
+            exitCode: 0,
+            stderr: '',
+          });
+          expect(await demo.stdout).toContain('demo: all assertions passed\n');
+        });
+      }
+    } finally {
+      await portal?.stop();
+      database.remove();
+    }
+  }, 60_000);
+});
+
 describe('game slice demo cleanup', () => {
-  test.each(['second-connect', 'game.login', 'game.say', 'game.move'] as const)(
+  test.each([
+    'second-connect',
+    'game.login',
+    'game.say',
+    'game.move',
+    'game.take',
+    'game.inventory',
+  ] as const)(
     '%s failure closes acquired clients and reports only the primary error',
     async (failAt) => {
       const acquiredClients = failAt === 'second-connect' ? 1 : 2;
       let attempts = 0;
-      let bobSocket: Bun.ServerWebSocket | undefined;
-      const logoutMethods: string[] = [];
+      // Login order: the demo logs Alice in first, then Bob.
+      const players: { name: string; socket: Bun.ServerWebSocket }[] = [];
+      const methods: string[] = [];
+      const drops: { by: string | undefined; payload: unknown }[] = [];
       const closeInfo: { code: number; reason: string }[] = [];
       const closed =
         Promise.withResolvers<readonly { code: number; reason: string }[]>();
+      const bread = { id: 'bread', name: 'loaf of bread' };
       const server = Bun.serve({
         hostname: '127.0.0.1',
         port: 0,
@@ -474,55 +563,74 @@ describe('game slice demo cleanup', () => {
             if (!isRecord(frame) || typeof frame.id !== 'string') {
               return;
             }
-            if (frame.method === 'game.logout') {
-              logoutMethods.push(frame.method);
-              socket.send(
-                JSON.stringify({ id: frame.id, ok: true, result: {} }),
-              );
-            } else if (
-              frame.method === 'game.login' &&
-              failAt !== 'game.login' &&
-              isRecord(frame.payload) &&
-              typeof frame.payload.name === 'string'
-            ) {
-              if (frame.payload.name === 'bob') {
-                bobSocket = socket;
-              }
+            const { id, method, payload } = frame;
+            methods.push(String(method));
+            const [alice, bob] = players;
+            const answer = (result: unknown): void => {
+              socket.send(JSON.stringify({ id, ok: true, result }));
+            };
+            if (method === failAt) {
               socket.send(
                 JSON.stringify({
-                  id: frame.id,
-                  ok: true,
-                  result: {
-                    sessionId: `player:${frame.payload.name}`,
-                    room: { id: 'square' },
-                  },
-                }),
-              );
-            } else if (frame.method === 'game.say' && failAt !== 'game.say') {
-              socket.send(
-                JSON.stringify({
-                  id: frame.id,
-                  ok: true,
-                  result: { said: true },
-                }),
-              );
-              bobSocket?.send(
-                JSON.stringify({
-                  kind: 'event',
-                  eventId: 'say:0',
-                  event: 'room.say',
-                  payload: { from: 'alice', text: 'hello bob' },
-                }),
-              );
-            } else {
-              socket.send(
-                JSON.stringify({
-                  id: frame.id,
+                  id,
                   ok: false,
                   error: {
                     code: 'DEMO_FAILURE',
-                    message: `refused ${String(frame.method)}`,
+                    message: `refused ${String(method)}`,
                   },
+                }),
+              );
+            } else if (method === 'game.logout') {
+              answer({});
+            } else if (
+              method === 'game.login' &&
+              isRecord(payload) &&
+              typeof payload.name === 'string'
+            ) {
+              players.push({ name: payload.name, socket });
+              answer({
+                sessionId: `player:${payload.name}`,
+                room: { id: 'square' },
+              });
+            } else if (method === 'game.say' && isRecord(payload)) {
+              answer({ said: true });
+              emit(bob?.socket, 'room.say', {
+                from: alice?.name,
+                text: payload.text,
+              });
+            } else if (method === 'game.move') {
+              answer({ moved: true, room: { id: 'market' } });
+              const mover = socket === alice?.socket ? alice : bob;
+              const move = {
+                player: mover?.name,
+                direction: 'north',
+                from: 'square',
+                to: 'market',
+              };
+              if (mover === alice) {
+                emit(bob?.socket, 'room.left', move);
+              } else {
+                emit(alice?.socket, 'room.entered', move);
+              }
+            } else if (method === 'game.take') {
+              answer({ item: bread, alreadyOwned: false });
+              emit(bob?.socket, 'item.taken', {
+                player: alice?.name,
+                item: bread,
+                room: 'market',
+              });
+            } else if (method === 'game.drop') {
+              drops.push({
+                by: players.find((player) => player.socket === socket)?.name,
+                payload,
+              });
+              answer({ item: bread, alreadyHere: false });
+            } else {
+              socket.send(
+                JSON.stringify({
+                  id,
+                  ok: false,
+                  error: { code: 'UNEXPECTED', message: String(method) },
                 }),
               );
             }
@@ -536,23 +644,7 @@ describe('game slice demo cleanup', () => {
         },
       });
       try {
-        const child = Bun.spawn({
-          cmd: [
-            process.execPath,
-            'run',
-            join(import.meta.dir, '../../examples/game-slice/src/demo.ts'),
-          ],
-          stdin: 'ignore',
-          stdout: 'pipe',
-          stderr: 'pipe',
-          env: {
-            ...process.env,
-            GAME_SLICE_URL: `ws://127.0.0.1:${server.port}/`,
-          },
-        });
-        const stdout = new Response(child.stdout).text();
-        const stderr = new Response(child.stderr).text();
-        try {
+        await withDemo(`ws://127.0.0.1:${server.port}/`, async (demo) => {
           const confirmedCloses = await Promise.race([
             closed.promise,
             sleep(1000).then(() => undefined),
@@ -564,27 +656,48 @@ describe('game slice demo cleanup', () => {
               reason: 'client closed',
             })),
           );
-          expect(logoutMethods).toEqual(
-            Array.from({ length: acquiredClients }, () => 'game.logout'),
+          const beforeTake = [
+            'game.login',
+            'game.login',
+            'game.say',
+            'game.move',
+            'game.move',
+          ];
+          const reached = {
+            'second-connect': [],
+            'game.login': ['game.login'],
+            'game.say': ['game.login', 'game.login', 'game.say'],
+            'game.move': ['game.login', 'game.login', 'game.say', 'game.move'],
+            // From the take on, a failure puts the bread back before logout.
+            'game.take': [...beforeTake, 'game.take', 'game.drop'],
+            'game.inventory': [
+              ...beforeTake,
+              'game.take',
+              'game.inventory',
+              'game.drop',
+            ],
+          }[failAt];
+          expect(methods).toEqual([
+            ...reached,
+            ...Array.from({ length: acquiredClients }, () => 'game.logout'),
+          ]);
+          expect(drops).toEqual(
+            failAt === 'game.take' || failAt === 'game.inventory'
+              ? [{ by: players[0]?.name, payload: { item: 'bread' } }]
+              : [],
           );
           expect(attempts).toBe(2);
           expect(
-            await withDeadline(child.exited, 2000, 'failed demo exit'),
+            await withDeadline(demo.exited, 2000, 'failed demo exit'),
           ).toBe(1);
           const primaryError =
             failAt === 'second-connect'
               ? `could not connect to ws://127.0.0.1:${server.port}/`
               : `refused ${failAt}`;
-          const diagnostics = await stderr;
+          const diagnostics = await demo.stderr;
           expect(diagnostics).toContain(`demo failed: ${primaryError}\n`);
           expect(diagnostics).toBe(`demo failed: ${primaryError}\n`);
-        } finally {
-          if (child.exitCode === null) {
-            child.kill('SIGKILL');
-          }
-          await withDeadline(child.exited, 2000, 'demo cleanup exit');
-          await Promise.all([stdout, stderr]);
-        }
+        });
       } finally {
         await server.stop(true);
       }
