@@ -217,8 +217,8 @@ export class VersionSwitch {
   onServerLost(server: ServerState, reason: string): boolean {
     const op = this.deps.slot.switching;
     if (op?.staged === server && !op.promoted) {
-      // The replacement died while the switch was waiting on it. Record the
-      // loss; the switch's own await reacts to `closedSignal` and reports it.
+      // A barrier wait reacts to `closedSignal`; retirement and activation
+      // check this record before they start.
       op.stagedLost ??= new Error(`replacement server lost: ${reason}`);
       if (!server.exited) {
         killQuietly(server, this.deps.logger);
@@ -386,6 +386,12 @@ export class VersionSwitch {
    * writing, and the exit wait is what says the storage is released.
    */
   private async retirePrevious(op: SwitchOperation): Promise<boolean> {
+    // A replacement lost after `prepared` is only recorded; this is the last
+    // point where failing still leaves the previous Server serving.
+    if (op.stagedLost !== undefined) {
+      op.failure ??= op.stagedLost;
+      return false;
+    }
     const previous = op.previous;
     const logger = this.deps.logger;
     op.phase = 'retiring';
@@ -462,6 +468,12 @@ export class VersionSwitch {
    * is why it comes last.
    */
   private async activateReplacement(op: SwitchOperation): Promise<void> {
+    // Before the phase moves: a replacement lost during retirement is reported
+    // as that loss and stage, not as a failed `activate`.
+    if (op.stagedLost !== undefined) {
+      op.failure ??= op.stagedLost;
+      return;
+    }
     const staged = op.staged;
     op.phase = 'activating';
     if (staged === undefined) {

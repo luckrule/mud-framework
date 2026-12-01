@@ -8,6 +8,7 @@ import {
   flushMicrotasks,
   flushTicks,
   flushUntil,
+  preparedMessage,
   readyMessage,
   request,
   requestIds,
@@ -16,10 +17,12 @@ import {
   successMessage,
   waitFor,
 } from '../../testing/ipc-executor.ts';
+import { isServerSwitchError } from './switch-failure.ts';
 import {
   failFirstDeliveryAfterActivate,
   labelledServer,
   messagesTo,
+  NEW_PID,
   SWITCH_FAILED,
   SWITCH_LOST,
   SWITCH_ROLLBACK,
@@ -305,6 +308,90 @@ describe('IpcExecutor switchTo', () => {
     expect(await outcome).toEqual({ ok: true, result: 'still-old' });
     await h.executor.close();
   });
+
+  test('keeps the old server serving when the replacement exits after prepared', async () => {
+    const h = switchable();
+    const old = await started(h);
+
+    const switching = h.executor.switchTo({
+      spawn: () =>
+        h.makeServer({
+          label: 'new',
+          silentOnHello: true,
+          closeChannelOnExit: true,
+        }),
+    });
+    // Same turn: `prepared` resolves the barrier, then the process exits
+    // before the switch resumes, so retirement has not started yet.
+    const replacement = serverAt(h, 1);
+    replacement.send(preparedMessage(NEW_PID));
+    replacement.crash(1);
+
+    const error = await rejectionOf(switching);
+    expect(messagesTo(old)).toEqual(['hello', 'activate']);
+    expect(old.killCount).toBe(0);
+    if (!isServerSwitchError(error)) {
+      throw new Error(`expected a ServerSwitchError, got: ${error.message}`);
+    }
+    expect(error.details).toMatchObject({
+      stage: 'preparing',
+      previousServing: true,
+      rolledBack: false,
+    });
+    expect(error.message).toMatch(/replacement server lost/);
+
+    const outcome = h.executor.execute(request({ requestId: 'after' }));
+    old.send(successMessage('after', 'still-old'));
+    expect(await outcome).toEqual({ ok: true, result: 'still-old' });
+    await h.executor.close();
+  });
+
+  // The real spawn closes the channel before `exited` settles, so `activate`
+  // would throw; with the channel still open it would reach the dead process.
+  test.each([
+    { channel: 'closed by the exit', closeChannelOnExit: true },
+    { channel: 'left open by the exit', closeChannelOnExit: false },
+  ] as const)(
+    'rolls back without activating a replacement that exits during retirement (channel $channel)',
+    async ({ closeChannelOnExit }) => {
+      // The old process acknowledges `shutdown` and lingers, which holds the
+      // switch in retirement while the replacement exits.
+      const h = switchable({ exitOnShutdown: false, restartBackoffMs: 5 });
+      const old = await started(h);
+
+      const switching = h.executor.switchTo({
+        spawn: () =>
+          h.makeServer({
+            label: 'new',
+            pid: NEW_PID,
+            readyOnActivate: true,
+            closeChannelOnExit,
+          }),
+      });
+      await flushUntil(() => h.timeline.includes('old:closed'));
+      const replacement = serverAt(h, 1);
+      replacement.crash(1);
+      // The loss has to be recorded while retirement still waits on the old exit.
+      await flushTicks();
+      old.crash(0);
+
+      const error = await rejectionOf(switching);
+      expect(messagesTo(replacement)).toEqual(['hello']);
+      if (!isServerSwitchError(error)) {
+        throw new Error(`expected a ServerSwitchError, got: ${error.message}`);
+      }
+      expect(error.details).toMatchObject({
+        stage: 'retiring',
+        previousServing: false,
+        rolledBack: true,
+        promoted: false,
+      });
+      expect(error.message).toMatch(/replacement server lost/);
+
+      await waitFor(() => h.servers.length === 3);
+      await h.executor.close();
+    },
+  );
 
   test('carries the replacement stderr tail into the rejection', async () => {
     // A Server that dies before the handshake is the case the tail exists for:
