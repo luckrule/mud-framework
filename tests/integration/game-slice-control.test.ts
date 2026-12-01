@@ -11,12 +11,17 @@ import {
 } from 'mud-framework-test-support';
 
 import {
+  CONTROL_TIMEOUT_MS,
   FORCE_EXIT_TIMEOUT_MS,
   PORTAL_STOP_BUDGET_MS,
   SERVER_EXIT_TIMEOUT_MS,
 } from '../../examples/game-slice/hot-switch/config.ts';
 import { parsePortalLine } from '../../examples/game-slice/src/portal-log.ts';
-import { killPids, readProcessOutput } from './support/two-process-harness.ts';
+import {
+  killPids,
+  readProcessOutput,
+  realProcessTestTimeout,
+} from './support/two-process-harness.ts';
 
 /**
  * The Portal's loopback control endpoint: off unless asked for, and its
@@ -26,6 +31,12 @@ const WORKSPACE = join(import.meta.dir, '..', '..');
 const PORTAL = join(WORKSPACE, 'examples', 'game-slice', 'src', 'portal.ts');
 const READY_TIMEOUT_MS = 20_000;
 const POLL_INTERVAL_MS = 25;
+/** The one deadline every wait in `stop()` shares, so also its worst case. */
+const STOP_BUDGET_MS =
+  PORTAL_STOP_BUDGET_MS + FORCE_EXIT_TIMEOUT_MS + SERVER_EXIT_TIMEOUT_MS;
+const FIXTURE_SETTLE_TIMEOUT_MS = 1000;
+const EOF_READY_TIMEOUT_MS = 1000;
+const SILENT_WATCHDOG_MS = 500;
 
 interface PortalRun {
   readonly listeningUrl: string;
@@ -70,11 +81,7 @@ async function startPortal(
   const stop = (original?: unknown, remove?: () => void): Promise<void> => {
     stopped ??= (async () => {
       const problems: unknown[] = [];
-      const deadline =
-        Date.now() +
-        PORTAL_STOP_BUDGET_MS +
-        FORCE_EXIT_TIMEOUT_MS +
-        SERVER_EXIT_TIMEOUT_MS;
+      const deadline = Date.now() + STOP_BUDGET_MS;
       if (child !== undefined && !exited) {
         try {
           child.kill('SIGTERM');
@@ -229,7 +236,7 @@ async function finishFixture(
     if (starting !== undefined) {
       await withDeadline(
         starting.catch(() => undefined),
-        1000,
+        FIXTURE_SETTLE_TIMEOUT_MS,
         'fixture startup settled',
       );
     }
@@ -247,17 +254,22 @@ async function finishFixture(
   }
 }
 
-function post(url: string, body: string): Promise<Response> {
+function post(
+  url: string,
+  body: string,
+  signal: AbortSignal,
+): Promise<Response> {
   return fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body,
+    signal,
   });
 }
 
 describe('game-slice control endpoint', () => {
   test.each([false, true])(
-    'rejects EOF before listening while the child is alive (control=%s)',
+    'rejects EOF before listening while the child is alive (control=%p)',
     async (control) => {
       const dataDirectory = mkdtempSync(join(tmpdir(), 'control-eof-'));
       const pidPath = join(dataDirectory, 'pid');
@@ -278,7 +290,7 @@ describe('game-slice control endpoint', () => {
           `,
               pidPath,
             ],
-            readyTimeoutMs: 1000,
+            readyTimeoutMs: EOF_READY_TIMEOUT_MS,
           });
         } catch (error) {
           failure = error;
@@ -297,119 +309,152 @@ describe('game-slice control endpoint', () => {
         await finishFixture(dataDirectory, pidPath, () => portal, testFailure);
       }
     },
+    realProcessTestTimeout({
+      waitsMs: [EOF_READY_TIMEOUT_MS],
+      // The failed start runs the stop itself before it rejects.
+      cleanupMs: STOP_BUDGET_MS,
+    }),
   );
 
-  test('bounds a listening read when the child prints no next chunk', async () => {
-    const dataDirectory = mkdtempSync(join(tmpdir(), 'control-silent-'));
-    const pidPath = join(dataDirectory, 'pid');
-    let portal: PortalRun | undefined;
-    let testFailure: unknown;
-    const starting = startPortal(dataDirectory, false, {
-      command: [
-        process.execPath,
-        '-e',
-        `
+  test(
+    'bounds a listening read when the child prints no next chunk',
+    async () => {
+      const dataDirectory = mkdtempSync(join(tmpdir(), 'control-silent-'));
+      const pidPath = join(dataDirectory, 'pid');
+      let portal: PortalRun | undefined;
+      let testFailure: unknown;
+      const starting = startPortal(dataDirectory, false, {
+        command: [
+          process.execPath,
+          '-e',
+          `
         require('node:fs').writeFileSync(process.argv[1], String(process.pid));
         setInterval(() => {}, 1000);
       `,
-        pidPath,
-      ],
-      readyTimeoutMs: 100,
-    }).then((value) => {
-      portal = value;
-      return value;
-    });
-    try {
-      const failure = await rejectionOf(
-        withDeadline(starting, 500, 'outer watchdog'),
-      );
-      expect(failure.message).toContain('Portal listening');
-      expect(isProcessAlive(Number(readFileSync(pidPath, 'utf8')))).toBe(false);
-    } catch (error) {
-      testFailure = error;
-      throw error;
-    } finally {
-      await finishFixture(
-        dataDirectory,
-        pidPath,
-        () => portal,
-        testFailure,
-        starting,
-      );
-    }
-  });
-
-  test('is off by default', async () => {
-    const dataDirectory = mkdtempSync(join(tmpdir(), 'game-slice-control-'));
-    let portal: PortalRun | undefined;
-    let failure: unknown;
-    try {
-      portal = await startPortal(dataDirectory, false);
-      expect(portal.listeningUrl).toStartWith('ws://127.0.0.1:');
-      expect(portal.pids.length).toBeGreaterThan(0);
-      expect(portal.controlUrl).toBeUndefined();
-    } catch (error) {
-      failure = error;
-      if (portal === undefined) {
-        throw new Error(`Portal startup failed; preserved ${dataDirectory}`, {
-          cause: error,
-        });
-      }
-      throw error;
-    } finally {
-      if (portal !== undefined) {
-        await portal.stop(failure, () =>
-          rmSync(dataDirectory, { recursive: true, force: true }),
+          pidPath,
+        ],
+        readyTimeoutMs: 100,
+      }).then((value) => {
+        portal = value;
+        return value;
+      });
+      try {
+        const failure = await rejectionOf(
+          withDeadline(starting, SILENT_WATCHDOG_MS, 'outer watchdog'),
+        );
+        expect(failure.message).toContain('Portal listening');
+        expect(isProcessAlive(Number(readFileSync(pidPath, 'utf8')))).toBe(
+          false,
+        );
+      } catch (error) {
+        testFailure = error;
+        throw error;
+      } finally {
+        await finishFixture(
+          dataDirectory,
+          pidPath,
+          () => portal,
+          testFailure,
+          starting,
         );
       }
-    }
-  }, 60_000);
+    },
+    realProcessTestTimeout({
+      waitsMs: [SILENT_WATCHDOG_MS, FIXTURE_SETTLE_TIMEOUT_MS],
+      // A start that succeeded after all would leave finishFixture a full stop.
+      cleanupMs: STOP_BUDGET_MS,
+    }),
+  );
 
-  test('refuses unknown paths, methods and bodies, and serialises switches', async () => {
-    const dataDirectory = mkdtempSync(join(tmpdir(), 'game-slice-control-'));
-    let portal: PortalRun | undefined;
-    let failure: unknown;
-    try {
-      portal = await startPortal(dataDirectory, true);
-      const url = portal.controlUrl;
-      expect(portal.listeningUrl).toStartWith('ws://127.0.0.1:');
-      expect(url).toBeDefined();
-      if (url === undefined) {
-        throw new Error('expected the control address after readiness');
+  test(
+    'is off by default',
+    async () => {
+      const dataDirectory = mkdtempSync(join(tmpdir(), 'game-slice-control-'));
+      let portal: PortalRun | undefined;
+      let failure: unknown;
+      try {
+        portal = await startPortal(dataDirectory, false);
+        expect(portal.listeningUrl).toStartWith('ws://127.0.0.1:');
+        expect(portal.pids.length).toBeGreaterThan(0);
+        expect(portal.controlUrl).toBeUndefined();
+      } catch (error) {
+        failure = error;
+        if (portal === undefined) {
+          throw new Error(`Portal startup failed; preserved ${dataDirectory}`, {
+            cause: error,
+          });
+        }
+        throw error;
+      } finally {
+        if (portal !== undefined) {
+          await portal.stop(failure, () =>
+            rmSync(dataDirectory, { recursive: true, force: true }),
+          );
+        }
       }
-      expect(url).toStartWith('http://127.0.0.1:');
-      const other = url.replace(/\/switch$/, '/other');
-      expect((await fetch(other)).status).toBe(404);
-      expect((await fetch(url)).status).toBe(405);
-      expect((await post(url, 'not json')).status).toBe(400);
-      expect((await post(url, '{"version":"v9"}')).status).toBe(400);
+    },
+    realProcessTestTimeout({
+      waitsMs: [READY_TIMEOUT_MS],
+      cleanupMs: STOP_BUDGET_MS,
+    }),
+  );
 
-      // Five concurrent switches: one wins, the rest are refused.
-      const statuses = await Promise.all(
-        Array.from({ length: 5 }, () => post(url, '{"version":"v2"}')),
-      );
-      const codes = statuses
-        .map((response) => response.status)
-        .toSorted((left, right) => left - right);
-      expect(codes.filter((code) => code === 200)).toHaveLength(1);
-      expect(codes.filter((code) => code === 409)).toHaveLength(4);
-      const winner = statuses.find((response) => response.status === 200);
-      const body: unknown = await winner?.json();
-      expect(body).toMatchObject({ ok: true });
-    } catch (error) {
-      failure = error;
-      if (portal === undefined) {
-        throw new Error(`Portal startup failed; preserved ${dataDirectory}`, {
-          cause: error,
-        });
-      }
-      throw error;
-    } finally {
-      if (portal !== undefined) {
-        await portal.stop(failure, () =>
-          rmSync(dataDirectory, { recursive: true, force: true }),
+  test(
+    'refuses unknown paths, methods and bodies, and serialises switches',
+    async () => {
+      const dataDirectory = mkdtempSync(join(tmpdir(), 'game-slice-control-'));
+      let portal: PortalRun | undefined;
+      let failure: unknown;
+      try {
+        portal = await startPortal(dataDirectory, true);
+        const url = portal.controlUrl;
+        expect(portal.listeningUrl).toStartWith('ws://127.0.0.1:');
+        expect(url).toBeDefined();
+        if (url === undefined) {
+          throw new Error('expected the control address after readiness');
+        }
+        expect(url).toStartWith('http://127.0.0.1:');
+        const other = url.replace(/\/switch$/, '/other');
+        // One deadline for every control request, the winning switch included.
+        const signal = AbortSignal.timeout(CONTROL_TIMEOUT_MS);
+        expect((await fetch(other, { signal })).status).toBe(404);
+        expect((await fetch(url, { signal })).status).toBe(405);
+        expect((await post(url, 'not json', signal)).status).toBe(400);
+        expect((await post(url, '{"version":"v9"}', signal)).status).toBe(400);
+
+        // Five concurrent switches: one wins, the rest are refused.
+        const statuses = await Promise.all(
+          Array.from({ length: 5 }, () =>
+            post(url, '{"version":"v2"}', signal),
+          ),
         );
+        const codes = statuses
+          .map((response) => response.status)
+          .toSorted((left, right) => left - right);
+        expect(codes.filter((code) => code === 200)).toHaveLength(1);
+        expect(codes.filter((code) => code === 409)).toHaveLength(4);
+        const winner = statuses.find((response) => response.status === 200);
+        const body: unknown = await winner?.json();
+        expect(body).toMatchObject({ ok: true });
+      } catch (error) {
+        failure = error;
+        if (portal === undefined) {
+          throw new Error(`Portal startup failed; preserved ${dataDirectory}`, {
+            cause: error,
+          });
+        }
+        throw error;
+      } finally {
+        if (portal !== undefined) {
+          await portal.stop(failure, () =>
+            rmSync(dataDirectory, { recursive: true, force: true }),
+          );
+        }
       }
-    }
-  }, 60_000);
+    },
+    realProcessTestTimeout({
+      waitsMs: [READY_TIMEOUT_MS, CONTROL_TIMEOUT_MS],
+      cleanupMs: STOP_BUDGET_MS,
+    }),
+  );
 });

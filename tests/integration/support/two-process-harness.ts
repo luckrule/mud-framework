@@ -28,7 +28,11 @@ import {
   DEFAULT_STOP_TIMEOUT_MS,
   EXECUTOR_CLOSE_SLACK_MS,
 } from '../../../packages/core/src/portal/connection-layer-options.ts';
-import { EXIT_WAIT_TIMEOUT_MS } from '../../../packages/core/src/shared/budget.ts';
+import {
+  closeBudget,
+  DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  EXIT_WAIT_TIMEOUT_MS,
+} from '../../../packages/core/src/shared/budget.ts';
 
 /**
  * Exercises spawn, handshake, exit and restart using a real Server child rather
@@ -240,29 +244,105 @@ export function probeExecutions(
     : [];
 }
 
+export const REPLY_TIMEOUT_MS = 5000;
+/**
+ * Covers work and timer lateness outside the counted waits; in a `--parallel`
+ * run a test overran its expired wait by under 100ms.
+ */
+const REAL_PROCESS_TEST_MARGIN_MS = 5000;
+
+interface StopDeadlineOptions {
+  stopTimeoutMs?: number;
+  exitTimeoutMs?: number;
+}
+
+/**
+ * The single source of `stopQuietly`'s deadlines, shared with its budget. The
+ * layer-stop default sums the layer's own shutdown waits: drain, executor close
+ * and transport stop.
+ */
+function stopDeadlines(
+  closeBudgetMs: number,
+  options: StopDeadlineOptions,
+): Required<StopDeadlineOptions> {
+  return {
+    stopTimeoutMs:
+      options.stopTimeoutMs ??
+      2 * DEFAULT_STOP_TIMEOUT_MS +
+        Math.max(
+          DEFAULT_STOP_TIMEOUT_MS,
+          closeBudgetMs + EXECUTOR_CLOSE_SLACK_MS,
+        ),
+    exitTimeoutMs: options.exitTimeoutMs ?? EXIT_WAIT_TIMEOUT_MS,
+  };
+}
+
+/**
+ * Worst case of one `stopQuietly` call with these options on a Portal created
+ * with `shutdownTimeoutMs`. Repeating the call on the same stop adds nothing.
+ */
+export function stopQuietlyBudgetMs(
+  options: StopDeadlineOptions & { shutdownTimeoutMs?: number } = {},
+): number {
+  const { stopTimeoutMs, exitTimeoutMs } = stopDeadlines(
+    closeBudget(options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS),
+    options,
+  );
+  return stopTimeoutMs + exitTimeoutMs;
+}
+
+/**
+ * A runner timeout that outlasts every bounded wait in a test plus one
+ * cleanup, so a wait that expires still reaches cleanup and reports its own
+ * error. `waitsMs` lists each wait the body can spend, a stop included; a body
+ * `stopQuietly` that the cleanup repeats is already the cleanup.
+ */
+export function realProcessTestTimeout(budget: {
+  waitsMs: readonly number[];
+  cleanupMs: number;
+}): number {
+  return (
+    budget.waitsMs.reduce((total, waitMs) => total + waitMs, 0) +
+    budget.cleanupMs +
+    REAL_PROCESS_TEST_MARGIN_MS
+  );
+}
+
 /** One request on an already-open socket, which survives a Server restart. */
 export async function callOnSocket(
   socket: WebSocket,
   request: { id: string; method: string; payload?: unknown },
-  timeoutMs?: number,
+  timeoutMs = REPLY_TIMEOUT_MS,
 ): Promise<Record<string, unknown>> {
-  const reply = nextMessage(socket);
-  socket.send(JSON.stringify(request));
-  const raw =
-    timeoutMs === undefined
-      ? await reply
-      : await withDeadline(reply, timeoutMs, `reply to ${request.id}`);
-  return parseFrame(raw);
+  const controller = new AbortController();
+  const reply = nextMessage(socket, { signal: controller.signal });
+  try {
+    socket.send(JSON.stringify(request));
+    const raw = await withDeadline(reply, timeoutMs, `reply to ${request.id}`);
+    return parseFrame(raw);
+  } finally {
+    controller.abort();
+    await reply.catch(() => undefined);
+  }
 }
 
-/** One request over a fresh socket, so each call also crosses a new connection. */
+/**
+ * One request over a fresh socket, so each call also crosses a new connection.
+ * The handshake and the reply share one `timeoutMs` deadline.
+ */
 export async function call(
   url: string,
   request: { id: string; method: string; payload?: unknown },
+  timeoutMs = REPLY_TIMEOUT_MS,
 ): Promise<Record<string, unknown>> {
-  const socket = await openClient(url);
+  const deadline = Date.now() + timeoutMs;
+  const socket = await openClient(url, { timeoutMs });
   try {
-    return await callOnSocket(socket, request);
+    return await callOnSocket(
+      socket,
+      request,
+      Math.max(0, deadline - Date.now()),
+    );
   } finally {
     socket.close();
   }
@@ -275,6 +355,8 @@ export function attemptLog(databasePath: string): string[] {
     .filter((line) => line.length > 0);
 }
 
+export const STARTUP_FAILURE_WAIT_MS = 2000;
+
 /**
  * The fixture writes the startup failure reason next to the database because
  * its stderr is inherited and therefore unreadable here. `start()` rejects on
@@ -283,7 +365,7 @@ export function attemptLog(databasePath: string): string[] {
  */
 export async function startupFailure(databasePath: string): Promise<string> {
   const path = `${databasePath}.startup-error`;
-  const deadline = Date.now() + 2000;
+  const deadline = Date.now() + STARTUP_FAILURE_WAIT_MS;
   while (!existsSync(path)) {
     if (Date.now() >= deadline) {
       throw new Error(`no startup failure reason was written to ${path}`);
@@ -360,27 +442,25 @@ export function killPids(pids: Iterable<number>): void {
   }
 }
 
-/** Resolves only after stop succeeds and every known Server is confirmed gone. */
-export async function stopQuietly(
+/**
+ * Keyed by the promise `ConnectionLayer.stop()` returns on every call, so a
+ * repeated cleanup of one stop reuses its outcome instead of a second deadline
+ * and a test budget counts that stop once.
+ */
+const stopOutcomes = new WeakMap<Promise<void>, Promise<unknown[]>>();
+
+async function confirmStopped(
   portal: Portal,
-  options: {
-    stopTimeoutMs?: number;
-    exitTimeoutMs?: number;
-    extraPids?: Iterable<number>;
-    remove?: () => void;
-    failure?: unknown;
-  } = {},
-): Promise<void> {
+  stopping: Promise<void>,
+  options: StopDeadlineOptions & { extraPids?: Iterable<number> },
+): Promise<unknown[]> {
   const problems: unknown[] = [];
-  const stopTimeoutMs =
-    options.stopTimeoutMs ??
-    2 * DEFAULT_STOP_TIMEOUT_MS +
-      Math.max(
-        DEFAULT_STOP_TIMEOUT_MS,
-        portal.executor.closeBudgetMs + EXECUTOR_CLOSE_SLACK_MS,
-      );
+  const { stopTimeoutMs, exitTimeoutMs } = stopDeadlines(
+    portal.executor.closeBudgetMs,
+    options,
+  );
   try {
-    await withDeadline(portal.layer.stop(), stopTimeoutMs, 'layer stop');
+    await withDeadline(stopping, stopTimeoutMs, 'layer stop');
   } catch (error) {
     problems.push(error);
   }
@@ -392,7 +472,7 @@ export async function stopQuietly(
   } catch (error) {
     problems.push(error);
   }
-  const deadline = Date.now() + (options.exitTimeoutMs ?? EXIT_WAIT_TIMEOUT_MS);
+  const deadline = Date.now() + exitTimeoutMs;
   await Promise.all(
     portal.servers.map(async (server) => {
       if (server.lastExit()?.observed === true) {
@@ -428,6 +508,31 @@ export async function stopQuietly(
       ),
     );
   }
+  return problems;
+}
+
+/**
+ * Resolves only after stop succeeds and every known Server is confirmed gone.
+ * A repeated call on the same layer stop reuses the first call's outcome,
+ * deadlines and pids included; only `remove` and `failure` are its own.
+ */
+export async function stopQuietly(
+  portal: Portal,
+  options: {
+    stopTimeoutMs?: number;
+    exitTimeoutMs?: number;
+    extraPids?: Iterable<number>;
+    remove?: () => void;
+    failure?: unknown;
+  } = {},
+): Promise<void> {
+  const stopping = portal.layer.stop();
+  let outcome = stopOutcomes.get(stopping);
+  if (outcome === undefined) {
+    outcome = confirmStopped(portal, stopping, options);
+    stopOutcomes.set(stopping, outcome);
+  }
+  const problems = [...(await outcome)];
   if (problems.length === 0) {
     try {
       options.remove?.();

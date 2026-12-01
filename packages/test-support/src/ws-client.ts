@@ -1,56 +1,79 @@
 /**
- * Resolves with the next text or binary message, rejecting on a socket error.
- *
- * It listens for `message` and `error` only: a `close` without either leaves it
- * pending forever, and it has no timeout. Pair it with `withDeadline` whenever a
- * missing reply must fail the test.
+ * Rejects on error, close or abort, and every settlement releases the wait's
+ * listeners. It has no timeout: a caller that gives up must abort `signal`.
  */
-export function nextMessage(socket: WebSocket): Promise<string | Uint8Array> {
+export function nextMessage(
+  socket: WebSocket,
+  options: { signal?: AbortSignal } = {},
+): Promise<string | Uint8Array> {
   return new Promise((resolve, reject) => {
-    socket.addEventListener(
-      'message',
-      (event: MessageEvent) => {
-        const data: unknown = event.data;
-        if (typeof data === 'string' || data instanceof Uint8Array) {
-          resolve(data);
-          return;
-        }
-        reject(new Error(`unexpected message type: ${typeof data}`));
-      },
-      { once: true },
-    );
-    socket.addEventListener(
-      'error',
-      () => {
-        reject(new Error('socket errored before a reply arrived'));
-      },
-      { once: true },
-    );
+    function cleanup(): void {
+      socket.removeEventListener('message', onMessage);
+      socket.removeEventListener('error', onError);
+      socket.removeEventListener('close', onClose);
+      options.signal?.removeEventListener('abort', onAbort);
+    }
+
+    function onMessage(event: MessageEvent): void {
+      cleanup();
+      const data: unknown = event.data;
+      if (typeof data === 'string' || data instanceof Uint8Array) {
+        resolve(data);
+        return;
+      }
+      reject(new Error(`unexpected message type: ${typeof data}`));
+    }
+
+    function onError(): void {
+      cleanup();
+      reject(new Error('socket errored before a reply arrived'));
+    }
+
+    function onClose(): void {
+      cleanup();
+      reject(new Error('socket closed before a reply arrived'));
+    }
+
+    function onAbort(): void {
+      cleanup();
+      const reason: unknown = options.signal?.reason;
+      reject(
+        reason instanceof Error
+          ? reason
+          : new Error('reply wait aborted', { cause: reason }),
+      );
+    }
+
+    socket.addEventListener('message', onMessage);
+    socket.addEventListener('error', onError);
+    socket.addEventListener('close', onClose);
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (options.signal?.aborted === true) {
+      onAbort();
+    } else if (socket.readyState >= WebSocket.CLOSING) {
+      onClose();
+    }
   });
 }
 
+const OPEN_TIMEOUT_MS = 5000;
+
 export interface OpenClientOptions {
-  /**
-   * When set, the connection also fails if it does not open within this
-   * budget. Without it the helper still rejects on `error` or `close` before
-   * `open`, but never times out.
-   */
   readonly timeoutMs?: number;
 }
 
 export function openClient(
   url: string,
-  options: OpenClientOptions = {},
+  { timeoutMs = OPEN_TIMEOUT_MS }: OpenClientOptions = {},
 ): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url);
-    const timeoutMs = options.timeoutMs;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timer = setTimeout(() => {
+      fail(new Error(`connection to ${url} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
 
     function cleanup(): void {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
+      clearTimeout(timer);
       socket.removeEventListener('open', onOpen);
       socket.removeEventListener('error', onError);
       socket.removeEventListener('close', onClose);
@@ -78,10 +101,5 @@ export function openClient(
     socket.addEventListener('open', onOpen);
     socket.addEventListener('error', onError);
     socket.addEventListener('close', onClose);
-    if (timeoutMs !== undefined) {
-      timer = setTimeout(() => {
-        fail(new Error(`connection to ${url} timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-    }
   });
 }

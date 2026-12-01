@@ -15,8 +15,10 @@ import {
   holdHello,
   observeNextRequest,
   probeExecutions,
+  realProcessTestTimeout,
   spawnFor,
   stopQuietly,
+  stopQuietlyBudgetMs,
   urlOf,
 } from './support/two-process-harness.ts';
 
@@ -30,7 +32,7 @@ import {
 const REQUEST_TIMEOUT_MS = 10_000;
 const START_TIMEOUT_MS = 10_000;
 const SWITCH_TIMEOUT_MS = 15_000;
-const TEST_TIMEOUT_MS = 45_000;
+const OPEN_TIMEOUT_MS = 5000;
 function portalFor(databasePath: string, maxPending?: number) {
   return createPortal({
     databasePath,
@@ -125,7 +127,9 @@ describe('version switch with real processes', () => {
       let failure: unknown;
       try {
         await portal.layer.start();
-        socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
+        socket = await openClient(urlOf(portal), {
+          timeoutMs: OPEN_TIMEOUT_MS,
+        });
         const dropped = trackDrop(socket);
 
         const before = await callOnSocket(
@@ -169,7 +173,9 @@ describe('version switch with real processes', () => {
 
         // A second real connection must see the slot occupied by `during`.
         // This is a buffer witness, not a pending Promise or a socket-send time.
-        const witness = await openClient(urlOf(portal), { timeoutMs: 5000 });
+        const witness = await openClient(urlOf(portal), {
+          timeoutMs: OPEN_TIMEOUT_MS,
+        });
         try {
           expect(
             await callOnSocket(
@@ -267,7 +273,21 @@ describe('version switch with real processes', () => {
         await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
-    TEST_TIMEOUT_MS,
+    realProcessTestTimeout({
+      waitsMs: [
+        START_TIMEOUT_MS,
+        OPEN_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+        START_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+        OPEN_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+        SWITCH_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+      ],
+      cleanupMs: stopQuietlyBudgetMs(),
+    }),
   );
 
   test(
@@ -279,7 +299,9 @@ describe('version switch with real processes', () => {
       let failure: unknown;
       try {
         await portal.layer.start();
-        socket = await openClient(urlOf(portal), { timeoutMs: 5000 });
+        socket = await openClient(urlOf(portal), {
+          timeoutMs: OPEN_TIMEOUT_MS,
+        });
         const dropped = trackDrop(socket);
 
         const before = await callOnSocket(
@@ -348,6 +370,15 @@ describe('version switch with real processes', () => {
         await stopQuietly(portal, { failure, remove: () => database.remove() });
       }
     },
-    TEST_TIMEOUT_MS,
+    realProcessTestTimeout({
+      waitsMs: [
+        START_TIMEOUT_MS,
+        OPEN_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+        SWITCH_TIMEOUT_MS,
+        REQUEST_TIMEOUT_MS,
+      ],
+      cleanupMs: stopQuietlyBudgetMs(),
+    }),
   );
 });

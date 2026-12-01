@@ -3,6 +3,10 @@ import { join } from 'node:path';
 
 import { withDeadline } from 'mud-framework-test-support';
 
+import { realProcessTestTimeout } from '../../../tests/integration/support/two-process-harness.ts';
+
+const PORTAL_OUTPUT_PROBE_TIMEOUT_MS = 5000;
+
 test.each(['read error', 'pending read'] as const)(
   'Portal exit with a %s is not an inherited stdout EOF',
   async (outcome) => {
@@ -46,7 +50,7 @@ test.each(['read error', 'pending read'] as const)(
     try {
       const [exitCode, text, diagnostic] = await withDeadline(
         Promise.all([child.exited, stdout, stderr]),
-        5000,
+        PORTAL_OUTPUT_PROBE_TIMEOUT_MS,
         'Portal output barrier probe',
       );
       expect(exitCode, diagnostic).toBe(0);
@@ -59,7 +63,15 @@ test.each(['read error', 'pending read'] as const)(
       if (child.exitCode === null) {
         child.kill('SIGKILL');
       }
-      await withDeadline(child.exited, 5000, 'Portal output probe exit');
+      await withDeadline(
+        child.exited,
+        PORTAL_OUTPUT_PROBE_TIMEOUT_MS,
+        'Portal output probe exit',
+      );
     }
   },
+  realProcessTestTimeout({
+    waitsMs: [PORTAL_OUTPUT_PROBE_TIMEOUT_MS],
+    cleanupMs: PORTAL_OUTPUT_PROBE_TIMEOUT_MS,
+  }),
 );
