@@ -11,6 +11,7 @@
 - `runServerProcess` 正常关闭时 resolve，启动失败或 IPC 链路断开时 reject；Server 入口将异常退出映射为非零退出码。
 - 子进程 stdout、stderr 默认继承 Portal 对应流，框架默认日志写 stdout；要求纯结构化输出的装配须分离应用裸输出与日志流。
 - `stderrTailLines` 捕获并转发子进程 stderr 尾部，尾部只经 `SpawnedServer.stderrTail()` 与切换失败详情提供诊断，不参与退出确认；`exited` 与 `lastExit()` 只报告退出状态。每行只保留前 2000 个码点。转发尽力而为：Portal stderr 写失败只停止转发，不改变 Portal 的退出码与退出观测。
+- 捕获模式最多只有一个 Portal stderr 镜像 write/flush 在途；在途期间到达的 chunk 不排队，直接丢弃并累计到 `stderrMirrorStatus()` 的 `droppedChunks` / `droppedBytes`，但仍进入有界 tail。调用方可通过 `stderrMirrorStatus()` 的冻结快照查看 `state`、丢弃计数与可选的 `failure`；失败后状态保持 `failed`、停止转发，后续 chunk 继续计入丢弃量。镜像失败不影响 tail 捕获或 Portal 退出码。
 - 捕获模式下 Server 退出后有界等待 stderr 排空，宽限到期即停止读取并发起关闭管道读端，之后 `exited` 才 resolve。`stderrTail()` 每次返回冻结快照，`exited` resolve 后返回最终尾部且不再变化。读端可能晚于 `exited` 才关闭：宽限到期后、读端关闭前，后代进程写入 stderr 不报错，但内容既不转发也不记录；读端关闭后，继承该管道的后代进程再写 stderr 会得到 EPIPE，未忽略 SIGPIPE 的进程会被该信号终止。
 
 ## 存储

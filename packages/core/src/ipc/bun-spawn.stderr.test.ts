@@ -134,7 +134,7 @@ const PORTAL = [
   'const exit = await server.exited;',
   // Fails in the cases that break the Portal's stderr on purpose.
   `try { writeSync(2, ${JSON.stringify(`${STDERR_MARKER}\n`)}); } catch {}`,
-  "writeSync(1, JSON.stringify({ probe, exit, tail: server.stderrTail?.() }) + '\\n');",
+  "writeSync(1, JSON.stringify({ probe, exit, tail: server.stderrTail?.(), mirror: server.stderrMirrorStatus?.() }) + '\\n');",
 ].join('\n');
 
 const SPAWN_MODULE = new URL('./bun-spawn.ts', import.meta.url).href;
@@ -425,16 +425,14 @@ describe('spawnBunServer stderr capture after the Server exits', () => {
           PORTAL_TIMEOUT_MS,
           'the Portal did not exit',
         );
-        expect({
-          code,
-          report: stdout === '' ? undefined : parseJsonLine(stdout.trim()),
-        }).toEqual({
-          code: 0,
-          report: {
-            probe: 'EPIPE',
-            exit: { code: 0, signal: null, observed: true },
-            tail: ['server line'],
-          },
+        expect(code).toBe(0);
+        expect(
+          stdout === '' ? undefined : parseJsonLine(stdout.trim()),
+        ).toMatchObject({
+          probe: 'EPIPE',
+          exit: { code: 0, signal: null, observed: true },
+          tail: ['server line'],
+          mirror: { state: 'failed' },
         });
       } finally {
         portal.kill();
@@ -496,19 +494,16 @@ describe('spawnBunServer stderr capture after the Server exits', () => {
           PORTAL_TIMEOUT_MS,
           'the Portal did not exit',
         );
-        expect({
-          code,
-          report:
-            report === undefined
-              ? undefined
-              : parseJsonLine(report, 'portal report'),
-        }).toEqual({
-          code: 0,
-          report: {
-            probe: 'written',
-            exit: { code: 0, signal: null, observed: true },
-            tail: [...Array.from({ length: 9 }, () => 'x'), 'flooded'],
-          },
+        expect(code).toBe(0);
+        const details =
+          report === undefined
+            ? undefined
+            : parseJsonLine(report, 'portal report');
+        expect(details).toMatchObject({
+          probe: 'written',
+          exit: { code: 0, signal: null, observed: true },
+          tail: [...Array.from({ length: 9 }, () => 'x'), 'flooded'],
+          mirror: { state: 'failed' },
         });
       } finally {
         killQuietly(server);

@@ -1,5 +1,13 @@
 import type { IpcChannel } from './channel.ts';
 
+/** A snapshot of the best-effort Portal stderr mirror's health. */
+export interface StderrMirrorStatus {
+  readonly state: 'active' | 'closing' | 'closed' | 'failed';
+  readonly droppedChunks: number;
+  readonly droppedBytes: number;
+  readonly failure?: string;
+}
+
 /**
  * How a Server process ended. `observed` is false when the exit could not be
  * determined (a failed waitpid): `code` and `signal` are then `null` because
@@ -49,6 +57,8 @@ export interface SpawnedServer {
    * missing module) otherwise exists only on the Portal's console.
    */
   stderrTail?: () => readonly string[];
+  /** A frozen snapshot of Portal stderr mirror health and dropped output. */
+  stderrMirrorStatus?: () => StderrMirrorStatus;
   /** Forcible termination, used when graceful shutdown stalls. */
   kill(): void;
 }
