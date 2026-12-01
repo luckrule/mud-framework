@@ -6,6 +6,10 @@ import type { ServerEventTarget } from '../shared/events.ts';
  * low-rate stream — a room broadcasting to players who are offline — would stay
  * quiet as its cumulative count grows, because the doubling rule only asks for
  * rarer lines the longer it runs.
+ *
+ * It is also the longest a folded drop waits for its line: a stream that stops
+ * between doubling points sends no later drop to carry its tail, so a sweep
+ * writes it instead.
  */
 const QUIET_RESET_MS = 60_000;
 
@@ -51,7 +55,9 @@ interface DropBucket {
  * unbounded output: it blocks the event loop. The first drop of a bucket is
  * therefore written at once, and later ones fold into a line each time the
  * cumulative count doubles: the line count follows log2(drops) while `count`
- * and `droppedTotal` keep every drop visible, so nothing is silent.
+ * and `droppedTotal` keep every drop visible. A batch still folded when the
+ * drops stop is written by a sweep within `QUIET_RESET_MS`, or by `close` at
+ * shutdown, so the logged counts add up to every drop.
  *
  * A folded line keeps the batch's first `eventId` and `event` (the "which event
  * was dropped" answer) and adds `count` — how many drops this line stands for —
@@ -73,6 +79,9 @@ export class EventDropLog {
    * so the head is the least recently used.
    */
   private readonly buckets = new Map<string, DropBucket>();
+  /** Armed by a fold; when it fires, it writes every batch still folded. */
+  private sweep: ReturnType<typeof setTimeout> | undefined;
+  private closed = false;
 
   constructor(options: { logger: Logger; now?: () => number }) {
     this.logger = options.logger;
@@ -100,10 +109,49 @@ export class EventDropLog {
     const quiet = now - bucket.loggedAt >= QUIET_RESET_MS;
     // First line, then each doubling, then the first drop after log silence.
     // Unlogged drops do not restart that interval; they fold into `count`.
-    if (bucket.logged > 0 && bucket.dropped < bucket.logged * 2 && !quiet) {
+    if (
+      !this.closed &&
+      bucket.logged > 0 &&
+      bucket.dropped < bucket.logged * 2 &&
+      !quiet
+    ) {
+      this.armSweep();
       return;
     }
     this.flush(bucket, now);
+  }
+
+  /**
+   * Writes every folded batch, for shutdown. A drop recorded later gets its
+   * own line at once: no sweep runs after close, and with events no longer
+   * accepted only work already in flight can still drop.
+   */
+  close(): void {
+    this.closed = true;
+    if (this.sweep !== undefined) {
+      clearTimeout(this.sweep);
+      this.sweep = undefined;
+    }
+    this.flushAll();
+  }
+
+  private armSweep(): void {
+    if (this.sweep !== undefined) {
+      return;
+    }
+    this.sweep = setTimeout(() => {
+      this.sweep = undefined;
+      this.flushAll();
+    }, QUIET_RESET_MS);
+    // A pending log line must not keep the process alive.
+    this.sweep.unref();
+  }
+
+  private flushAll(): void {
+    const now = this.now();
+    for (const bucket of this.buckets.values()) {
+      this.flush(bucket, now);
+    }
   }
 
   private bucketFor(key: string, now: number): DropBucket {

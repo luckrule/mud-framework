@@ -14,7 +14,7 @@ import type { LayerHost } from './connection-host.ts';
 import { isExecutorOutcome, toFailure } from './connection-outcome-guards.ts';
 import { rawLengthOf, rejectEnvelope, reply } from './connection-reply.ts';
 import type { ConnectionState, RequestSeat } from './connection-state.ts';
-import { BACKLOG_CLOSED_REASON, acquireSeat } from './connection-state.ts';
+import { acquireSeat, backlogClosedReason } from './connection-state.ts';
 import type { ConnectionLayerStatus } from './health.ts';
 
 /**
@@ -124,17 +124,12 @@ async function startAfterGate(
   );
   if (!ran) {
     seat.release();
-    if (state.backlogClosed) {
+    const fenced = backlogClosedReason(state);
+    if (fenced !== undefined) {
       // The layer closed this connection itself, so no reply is
       // written: a shutdown refusal would tell the client this layer is
       // shutting down when it is not, and the socket is on its way out anyway.
-      logDroppedBeforeStart(
-        host,
-        state,
-        envelope,
-        requestId,
-        BACKLOG_CLOSED_REASON,
-      );
+      logDroppedBeforeStart(host, state, envelope, requestId, fenced);
       return;
     }
     // Shutdown can stop waiting, but cannot start overlapping Session work.
@@ -218,14 +213,15 @@ async function handle(
   // transport reports the close, so the identity check alone would let a queued
   // request start in that window. The Session gate is not enough either: with
   // no unfinished work for the Session it returns without observing the abort.
-  if (host.connections.get(connection.id) !== state || state.backlogClosed) {
+  if (
+    host.connections.get(connection.id) !== state ||
+    state.backlogClosed !== undefined
+  ) {
     logger.warn(
       {
         method,
         code: TRANSPORT_CLOSED,
-        reason: state.backlogClosed
-          ? BACKLOG_CLOSED_REASON
-          : 'connection closed',
+        reason: backlogClosedReason(state) ?? 'connection closed',
       },
       'request dropped before start',
     );
@@ -280,7 +276,7 @@ async function handle(
     if (
       change !== undefined &&
       host.connections.get(connection.id) === state &&
-      !state.backlogClosed
+      state.backlogClosed === undefined
     ) {
       if (change.type === 'bind') {
         host.router.bind(connection.id, change.sessionId, terminal, logger);

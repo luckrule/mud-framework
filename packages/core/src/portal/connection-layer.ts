@@ -74,8 +74,8 @@ export class ConnectionLayer implements TransportHandlers {
   /** Every event buffer reports here, so health sees detached queues too. */
   private readonly backlog: EventBacklog;
   /**
-   * Aggregates `EVENT_DROPPED` lines. Stateless across shutdown: a
-   * restart is a new layer with a fresh log.
+   * Aggregates `EVENT_DROPPED` lines. Closed at the end of shutdown so its
+   * folded batches are written; a restart is a new layer with a fresh log.
    */
   private readonly dropLog: EventDropLog;
   /** Which connection holds which Session, and the reconnect gate. */
@@ -84,6 +84,11 @@ export class ConnectionLayer implements TransportHandlers {
   private readonly host: LayerHost;
   /** Set while the layer is subscribed to the executor's event stream. */
   private unsubscribeEvents: (() => void) | undefined;
+  /**
+   * Memoised unsubscribe outcome, so a failed start and a later stop report the
+   * same failure without calling outside code twice.
+   */
+  private eventsReleased: { readonly failure: Error | undefined } | undefined;
   /** False from the first instant of shutdown; no event is accepted after it. */
   private eventsOpen = true;
   private status: ConnectionLayerStatus = 'idle';
@@ -138,6 +143,8 @@ export class ConnectionLayer implements TransportHandlers {
       connections: this.connections,
       maxConnections,
       maxQueuedPerConnection,
+      refusals: new WeakMap(),
+      backlogCloses: new WeakMap(),
       maxQueuedEvents,
       maxQueuedEventBytes,
       backlog: this.backlog,
@@ -181,8 +188,7 @@ export class ConnectionLayer implements TransportHandlers {
       );
       await this.transportStart;
     } catch (error) {
-      this.unsubscribeEvents?.();
-      this.unsubscribeEvents = undefined;
+      this.releaseEvents();
       if (this.status === 'starting') {
         this.status = 'stopped';
       }
@@ -207,6 +213,30 @@ export class ConnectionLayer implements TransportHandlers {
       throw new Error('connection layer startup interrupted by shutdown');
     }
     this.status = 'started';
+  }
+
+  /**
+   * Detaches the event sink once. The unsubscribe is outside code, and a throw
+   * from it must not cost the executor close and transport stop that follow,
+   * so the failure is logged and returned instead of thrown.
+   */
+  private releaseEvents(): Error | undefined {
+    if (this.eventsReleased === undefined) {
+      const unsubscribe = this.unsubscribeEvents;
+      this.unsubscribeEvents = undefined;
+      let failure: Error | undefined;
+      try {
+        unsubscribe?.();
+      } catch (error) {
+        failure = toError(error);
+        this.logger.error(
+          { reason: messageOf(error) },
+          'event unsubscribe failed',
+        );
+      }
+      this.eventsReleased = { failure };
+    }
+    return this.eventsReleased.failure;
   }
 
   /** One close per executor, whether it comes from a failed start or `stop()`. */
@@ -306,8 +336,7 @@ export class ConnectionLayer implements TransportHandlers {
     // event that would be delivered mid-shutdown is dropped by the executor
     // instead of racing the transport close.
     this.eventsOpen = false;
-    this.unsubscribeEvents?.();
-    this.unsubscribeEvents = undefined;
+    const unsubscribeFailure = this.releaseEvents();
     // Queued frames cannot be written any more, and shutdown does not wait for
     // the unreliable event path to drain. A frame already handed to
     // the transport is left to its own send bound.
@@ -399,6 +428,8 @@ export class ConnectionLayer implements TransportHandlers {
     // executor step already failed.
     const stopped = await settleWithin(this.stopTransport(), timeoutMs);
     this.status = 'stopped';
+    // Last, so drops recorded while shutdown ran are in the final lines too.
+    this.dropLog.close();
     if (stopped.status === 'timeout') {
       // An unconfirmed transport close is a failed close, not a
       // logged footnote. Reporting success would tell the caller the listener
@@ -413,19 +444,16 @@ export class ConnectionLayer implements TransportHandlers {
     } else if (stopped.status === 'rejected') {
       transportFailure = toError(stopped.error);
     }
-    if (executorFailure !== undefined && transportFailure !== undefined) {
-      throw new AggregateError(
-        [executorFailure, transportFailure],
-        'executor and transport failed to close',
-      );
+    const failures = [
+      unsubscribeFailure,
+      executorFailure,
+      transportFailure,
+    ].filter((failure) => failure !== undefined);
+    if (failures.length > 1) {
+      throw new AggregateError(failures, 'connection layer failed to close');
     }
-    // The sequence is complete, but the transport never confirmed it closed:
-    // that is the caller's to handle, so it is thrown rather than logged away.
-    if (transportFailure !== undefined) {
-      throw transportFailure;
-    }
-    if (executorFailure !== undefined) {
-      throw executorFailure;
+    if (failures.length === 1) {
+      throw failures[0];
     }
   }
 

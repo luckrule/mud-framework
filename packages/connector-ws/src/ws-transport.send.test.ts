@@ -309,7 +309,7 @@ describe('WsTransport sends', () => {
     }
   });
 
-  test.each(['connection-limit', 'event-backlog'] as const)(
+  test.each(['connection-limit', 'event-backlog', 'refusal-backlog'] as const)(
     'maps the framework %s reason to WebSocket 1013',
     async (reason) => {
       const transport = new WsTransport();

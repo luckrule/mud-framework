@@ -1,5 +1,4 @@
 import type { ServerEvent, ServerEventTarget } from '../shared/events.ts';
-import { BACKLOG_CLOSED_REASON } from './connection-state.ts';
 import type { EncodedEvent, EventDeliveryHost } from './event-frame.ts';
 import {
   closedReason,
@@ -108,13 +107,13 @@ function deliverEncoded(
         event: event.event,
       });
       if (!closing) {
-        // The connection was already being closed for backlog, so this frame
-        // has nowhere to go: a closed target is a drop.
+        // The connection was already being closed for a backlog, so this
+        // frame has nowhere to go: a closed target is a drop.
         warnDropped(
           host,
           event,
           { targetKind: 'connection', connectionId: target.connectionId },
-          BACKLOG_CLOSED_REASON,
+          closedReason(state),
         );
       }
       return Promise.resolve();

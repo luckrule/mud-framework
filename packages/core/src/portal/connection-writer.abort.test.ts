@@ -60,7 +60,7 @@ function dispatchHarness(): {
     queued: 0,
     inFlight: new Set(),
     closed,
-    backlogClosed: false,
+    backlogClosed: undefined,
   };
   const host = {
     codec: new JsonCodec(),
@@ -101,7 +101,7 @@ describe('ConnectionWriter abort dispatch', () => {
     );
     await entered.promise;
     host.router.bind('c1', 's1', Promise.resolve());
-    state.backlogClosed = true;
+    state.backlogClosed = 'event-backlog';
     state.closed.abort();
     const offered: EventWrite[] = [];
     const deliveryHost: EventDeliveryHost = {

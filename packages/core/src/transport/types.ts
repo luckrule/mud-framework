@@ -1,5 +1,8 @@
 /** Protocol codes belong to transports; core names only its own close causes. */
-export type TransportCloseReason = 'connection-limit' | 'event-backlog';
+export type TransportCloseReason =
+  | 'connection-limit'
+  | 'event-backlog'
+  | 'refusal-backlog';
 
 export interface TransportConnection {
   /**
@@ -15,8 +18,15 @@ export interface TransportConnection {
    * A promise, not a fire-and-forget call: the transport may have to wait for
    * the underlying write or for backpressure to clear, and a failed write must
    * reach the caller as a rejection instead of disappearing into the stack.
+   *
+   * MUST accept a call made before an earlier one on the same connection
+   * settled: refusals are written outside the connection's single writer.
    */
   send(payload: string | Uint8Array): Promise<void>;
+  /**
+   * The disconnect this causes MAY be reported through `onDisconnect` inside
+   * the call or at any later point.
+   */
   close(reason: TransportCloseReason): Promise<void>;
 }
 

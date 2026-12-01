@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 
 import type { LogFields, Logger } from '../logging/types.ts';
 import { EventDropLog } from './event-drop-log.ts';
@@ -192,6 +192,103 @@ describe('EventDropLog', () => {
       count: 2,
       droppedTotal: 13,
     });
+  });
+
+  test('close writes every folded batch, so the logged total equals the drops', () => {
+    const { logger, lines } = recordingLogger();
+    const log = new EventDropLog({ logger, now: manualClock().now });
+    const drop = (sessionId: string, eventId: string): void => {
+      log.record(
+        { eventId, sessionId },
+        'no connection holds the session',
+        'session',
+        sessionId,
+      );
+    };
+
+    // Neither 3 nor 5 is a doubling point, so each target's last drop is still
+    // folded when the drops stop.
+    for (let i = 0; i < 3; i += 1) {
+      drop('s1', `a:${i}`);
+    }
+    for (let i = 0; i < 5; i += 1) {
+      drop('s2', `b:${i}`);
+    }
+    expect(lines.map((line) => line.fields.droppedTotal)).toEqual([
+      1, 2, 1, 2, 4,
+    ]);
+
+    log.close();
+
+    expect(lines.slice(5).map((line) => line.fields)).toMatchObject([
+      { eventId: 'a:2', sessionId: 's1', count: 1, droppedTotal: 3 },
+      { eventId: 'b:4', sessionId: 's2', count: 1, droppedTotal: 5 },
+    ]);
+    const logged = (sessionId: string): number =>
+      lines
+        .filter((line) => line.fields.sessionId === sessionId)
+        .reduce((sum, line) => sum + (line.fields.count as number), 0);
+    expect([logged('s1'), logged('s2')]).toEqual([3, 5]);
+
+    // After close nothing is left to a later line: a straggler is written at once.
+    drop('s1', 'late');
+    expect(lines.at(-1)?.fields).toMatchObject({
+      eventId: 'late',
+      count: 1,
+      droppedTotal: 4,
+    });
+    log.close();
+    expect(lines).toHaveLength(8);
+  });
+
+  test('writes a folded batch QUIET_RESET_MS after drops stop', () => {
+    jest.useFakeTimers();
+    try {
+      const { logger, lines } = recordingLogger();
+      const clock = manualClock();
+      const log = new EventDropLog({ logger, now: clock.now });
+      const drop = (eventId: string): void => {
+        log.record(
+          { eventId },
+          'no connection holds the session',
+          'session',
+          's1',
+        );
+      };
+      for (let i = 0; i < 3; i += 1) {
+        drop(`e:${i}`);
+      }
+      expect(lines).toHaveLength(2);
+
+      clock.advance(59_999);
+      jest.advanceTimersByTime(59_999);
+      expect(lines).toHaveLength(2);
+      clock.advance(1);
+      jest.advanceTimersByTime(1);
+
+      expect(lines).toHaveLength(3);
+      expect(lines.at(-1)?.fields).toMatchObject({
+        eventId: 'e:2',
+        count: 1,
+        droppedTotal: 3,
+      });
+      // Nothing is folded any more, so no timer stays armed.
+      expect(jest.getTimerCount()).toBe(0);
+
+      // A new fold arms the sweep again, and close cancels it.
+      drop('e:3');
+      drop('e:4');
+      expect(jest.getTimerCount()).toBe(1);
+      log.close();
+      expect(jest.getTimerCount()).toBe(0);
+      expect(lines.at(-1)?.fields).toMatchObject({
+        eventId: 'e:3',
+        count: 2,
+        droppedTotal: 5,
+      });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('does not grow its bucket table without bound', () => {

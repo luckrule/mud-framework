@@ -6,7 +6,7 @@ import type { ServerEvent, ServerEventTarget } from '../shared/events.ts';
 import { messageOf } from '../shared/validation.ts';
 import { TRANSPORT_SEND_FAILED } from '../shared/wire-codes.ts';
 import type { ConnectionState } from './connection-state.ts';
-import { BACKLOG_CLOSED_REASON } from './connection-state.ts';
+import { backlogClosedReason } from './connection-state.ts';
 import type { EventBacklog } from './event-backlog.ts';
 import type { EventDropLog } from './event-drop-log.ts';
 import type {
@@ -284,14 +284,16 @@ function logSendFailure(
 
 /**
  * Why a closed connection can no longer take a frame. A backlog
- * close is this layer's decision, so it is named as such: otherwise its drops
- * would be indistinguishable from a client that disconnected on its own, and
- * the two need different responses from whoever reads the log.
+ * close is this layer's decision, so it is named as such, by the backlog that
+ * caused it: otherwise its drops would be indistinguishable from a client that
+ * disconnected on its own, and the two need different responses from whoever
+ * reads the log.
  */
 export function closedReason(state: ConnectionState): string {
-  return state.backlogClosed
-    ? BACKLOG_CLOSED_REASON
-    : 'the target connection closed before the event was written';
+  return (
+    backlogClosedReason(state) ??
+    'the target connection closed before the event was written'
+  );
 }
 
 /**

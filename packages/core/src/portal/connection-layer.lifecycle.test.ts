@@ -443,6 +443,47 @@ describe('ConnectionLayer lifecycle', () => {
     expect(stops).toBe(1);
   });
 
+  test('failed start keeps its own error and still cleans up when the event unsubscribe throws', async () => {
+    const failure = new Error('listener startup failed');
+    const unsubscribeFailure = new Error('unsubscribe failed');
+    const { executor, closeCalls } = scriptedExecutor([]);
+    const lines: string[] = [];
+    let stops = 0;
+    const layer = new ConnectionLayer({
+      executor: {
+        ...executor,
+        onEvent: () => () => {
+          throw unsubscribeFailure;
+        },
+      },
+      transport: {
+        start: () => Promise.reject(failure),
+        stop: () => {
+          stops += 1;
+          return Promise.resolve();
+        },
+      },
+      logger: createJsonLogger({ sink: (line) => lines.push(line) }),
+    });
+
+    expect(await rejectionOf(layer.start())).toBe(failure);
+    expect(closeCalls()).toBe(1);
+    expect(stops).toBe(1);
+    expect(lines.map(parseFrame)).toMatchObject([
+      {
+        level: 'error',
+        msg: 'event unsubscribe failed',
+        reason: 'unsubscribe failed',
+      },
+    ]);
+    // Like the executor and transport cleanup, the failure stays observable
+    // through a later stop without unsubscribing twice.
+    expect(await rejectionOf(layer.stop())).toBe(unsubscribeFailure);
+    expect(lines).toHaveLength(1);
+    expect(closeCalls()).toBe(1);
+    expect(stops).toBe(1);
+  });
+
   test('closes the executor once when the transport fails to start', async () => {
     const order: string[] = [];
     const { executor, closeCalls } = scriptedExecutor(order);

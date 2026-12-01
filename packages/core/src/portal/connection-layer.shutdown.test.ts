@@ -516,6 +516,68 @@ describe('ConnectionLayer shutdown', () => {
     expect(scripted.stopCalls()).toBe(1);
   });
 
+  test('a throwing event unsubscribe still closes the executor and stops the transport', async () => {
+    const unsubscribeFailure = new Error('unsubscribe failed');
+    const order: string[] = [];
+    const scripted = scriptedExecutor(order);
+    const transport = scriptedTransport(order);
+    const lines: string[] = [];
+    const layer = new ConnectionLayer({
+      transport: transport.transport,
+      executor: {
+        ...scripted.executor,
+        onEvent: () => () => {
+          throw unsubscribeFailure;
+        },
+      },
+      logger: createJsonLogger({ sink: (line) => lines.push(line) }),
+    });
+    await layer.start();
+
+    expect(await rejectionOf(layer.stop())).toBe(unsubscribeFailure);
+    expect(order).toEqual([
+      'executor.start',
+      'transport.start',
+      'executor.close',
+      'transport.stop',
+    ]);
+    expect(
+      lines
+        .map(parseFrame)
+        .find((entry) => entry.msg === 'event unsubscribe failed'),
+    ).toMatchObject({ level: 'error', reason: 'unsubscribe failed' });
+    expect(await rejectionOf(layer.stop())).toBe(unsubscribeFailure);
+    expect(scripted.closeCalls()).toBe(1);
+    expect(transport.stopCalls()).toBe(1);
+  });
+
+  test('reports an unsubscribe failure together with the executor and transport failures', async () => {
+    const unsubscribeFailure = new Error('unsubscribe failed');
+    const executorFailure = new Error('server refused to die');
+    const transportFailure = new Error('socket refused to close');
+    const scripted = scriptedTransport([]);
+    scripted.failStop(transportFailure);
+    const layer = new ConnectionLayer({
+      transport: scripted.transport,
+      executor: {
+        ...scriptedExecutor([]).executor,
+        onEvent: () => () => {
+          throw unsubscribeFailure;
+        },
+        close: () => Promise.reject(executorFailure),
+      },
+      logger: createJsonLogger({ sink: () => undefined }),
+    });
+    await layer.start();
+
+    const failure = await rejectionOf(layer.stop());
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect(failure).toMatchObject({
+      errors: [unsubscribeFailure, executorFailure, transportFailure],
+    });
+    expect(scripted.stopCalls()).toBe(1);
+  });
+
   test('rejects stop when transport stop never settles, calls it once, and repeats the same rejection', async () => {
     const never = Promise.withResolvers<void>();
     let stops = 0;

@@ -295,9 +295,11 @@ describe('ConnectionLayer event backlog bounds', () => {
     expect(h.transport.closedWith('c1')).toMatchObject({
       reason: 'event-backlog',
     });
-    // The backlog close is not a client disconnect: the request keeps running.
+    // The backlog close is not a client disconnect: the request keeps running,
+    // and the executor was never asked to cancel it.
     expect(h.controlled.started).toContain('hang');
     expect(h.controlled.finished).not.toContain('hang');
+    expect(h.controlled.cancelled).toEqual([]);
 
     h.controlled.release();
     await hanging;
@@ -306,6 +308,7 @@ describe('ConnectionLayer event backlog bounds', () => {
 
     // It ran to completion; the result simply had nowhere to go.
     expect(h.controlled.finished).toContain('hang');
+    expect(h.controlled.cancelled).toEqual([]);
     expect(
       h.logs().filter((line) => line.code === 'TRANSPORT_SEND_FAILED'),
     ).toHaveLength(1);
@@ -376,10 +379,9 @@ describe('ConnectionLayer event backlog bounds', () => {
     await h.layer.start();
     h.transport.connect('c1');
 
-    // The report of the close is withheld, which is the ordering a socket
-    // transport has: `close()` returns at once, its `close` event lands in a
-    // later macrotask. The writer's next drain turn is a microtask, so without a
-    // fence at the decision the queued request would start in this window.
+    // The report of the close is withheld, as a transport may deliver it after
+    // `close()` returns. The writer's next drain turn is a microtask, so without
+    // a fence at the decision the queued request would start in this window.
     h.transport.deferCloseReport('c1');
     const hanging = h.transport.receive('c1', '{"id":"a","method":"hang"}');
     await tick();

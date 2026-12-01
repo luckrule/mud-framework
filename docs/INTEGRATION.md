@@ -59,17 +59,18 @@
 - 事件只在成功提交后发送，Server 先发结果再发事件；请求失败、超时、取消、回滚或结果 IPC 发送失败时，丢弃本请求的全部事件。
 - 投递为 best-effort：目标缺失、连接关闭、编码或写出失败时记录并丢弃，不重试、不改变请求结果；重放可产生重复事件。
 - 同一 Session 的 Session 目标事件串行写出，排队期间 takeover 至多改投一次；同一 Connection 的 Connection 目标事件保持发射序，不同目标路径之间无发射序保证。
-- 每连接单写者优先处理请求，同时限制事件等待的请求数；结果可越过待写事件，不能抢占已开始写出的帧，abort 也不提前释放该帧的串行位。
+- 每连接单写者串行写出结果与事件，优先处理请求，同时限制事件等待的请求数；结果可越过待写事件，不能抢占已开始写出的帧，abort 也不提前释放该帧的串行位。部分拒绝响应不经单写者，规则见下节。
 
 ## 容量、健康与部署
 
 - `maxConnections` 限制活跃连接数，`maxQueuedPerConnection` 限制每连接输入队列，`maxPending` 限制 Portal 未确认请求总数；超限行为见 [PROTOCOL](PROTOCOL.md)。
 - `maxQueuedEvents` 与 `maxQueuedEventBytes` 分别配置各事件缓冲的帧数与编码后字节数，不是进程总量上限；积压主动断开不取消已开始的请求，尚未开始的请求与事件不再执行或写出。
+- 因队列满被拒的输入与关闭开始后到达的输入，其拒绝响应不进入请求队列，立即写出，因此可与单写者的写出并发，传输须容许同一连接上的并发 `send`。每连接在途拒绝写出至多 64 个（`MAX_REFUSALS_IN_FLIGHT`），已达上限时新的拒绝不写出：连接层尚未以积压原因请求断开该连接时，以 `refusal-backlog` 请求传输断开并记录 `REFUSAL_BACKLOG_DISCONNECTED`，断开后果与事件积压断开相同；已请求断开时记录 `REFUSAL_DROPPED`，不重复断开。
 - `eventBacklogWarnBytes` 仅触发聚合告警 `EVENT_BACKLOG_HIGH`，不改变投递；部署方按容器内存设置连接数、各队列预算与告警阈值。
 - `eventSendTimeoutMs` 同时约束响应与事件写出；未显式设置时，采用可用的 `Transport.sendTimeoutMs` 加固定余量并封顶，否则采用默认值；显式值与连接层 `shutdownTimeoutMs` 均须在 `[1, 2^31−1]` 毫秒内。
 - `WsTransport` 另以 `maxMessageBytes` 限制单帧、`maxQueuedFrames` / `maxQueuedBytes` 限制每连接出站容量，`maxQueuedBytes` 不得小于 `maxMessageBytes`；`idleTimeoutSeconds` 限制空闲时长。
 - `layer.health()` 是无副作用的同步快照，不提供 HTTP 端点；`ready` 表示当下可服务，`degraded` 表示已启动但执行器未就绪，`blocked` 表示写者退出未确认；快照不能替代请求准入或资源释放确认。
-- `health().eventBacklog` 的 `frames` / `bytes` 包含全部事件缓冲及在写帧，`connections` 只数非空 Connection 队列，`backlogDisconnects` 是积压断开的累计连接数，不含关闭期丢弃。
+- `health().eventBacklog` 的 `frames` / `bytes` 包含全部事件缓冲及在写帧，`connections` 只数非空 Connection 队列，`backlogDisconnects` 是事件积压断开的累计连接数，不含拒绝积压断开与关闭期丢弃。
 - core 与 `WsTransport` 不终止 TLS；不可信网络前由反向代理或其他传输实现终止 TLS，代理须转发 WebSocket Upgrade，后端明文监听与健康端点置于受保护网络；TLS 不替代认证与授权。
 
 ## 运行与关闭
@@ -79,6 +80,6 @@
 - 版本入口由 `spawn` 选择，`switchTo({spawn})` 不解释版本兼容性；切换失败详情 `ServerSwitchError.details` 区分阶段、旧进程服务状态、回滚、提升、退出待确认与关闭接管状态。
 - `stop()` 停止接收新输入，丢弃待写事件并有界排空请求；屏障前已取出的请求可被关闭结算，未取出的请求在排空后丢弃并逐条记录 `REQUEST_DROPPED_AT_SHUTDOWN`，不执行、不回执。
 - Server 的 `closed` 只表示有界关闭流程结束，不代表后端关闭成功或资源已释放；后端关闭失败或等待超时后仍可能发送它，不能用它代替旧写者的进程退出确认。
-- 执行器关闭后仍尝试关闭传输；单项失败直接传播，两项均失败时用 `AggregateError` 报告；重复 `stop()` 返回同一结果，`stopped` 或 `listening: false` 不证明资源已释放。
+- 事件退订、执行器关闭、传输关闭依次执行，前一步失败不跳过后续步骤；单项失败直接传播，多项失败时按此顺序用 `AggregateError` 报告。启动失败的清理失败只记录日志，调用方得到原始启动错误，之后的 `stop()` 仍报告这些失败；重复 `stop()` 返回同一结果，`stopped` 或 `listening: false` 不证明资源已释放。
 - 外部停止预算覆盖连接层排空、执行器关闭、传输关闭三段；`IpcExecutor.closeBudgetMs` 仅覆盖执行器，预算来源见 [`budget.ts`](../packages/core/src/shared/budget.ts) 与 [`connection-layer-options.ts`](../packages/core/src/portal/connection-layer-options.ts)。
 - Portal 丢失后 Server 尝试有界排空与关闭后端，入口 Promise reject；Portal 内存中的未确认输入随之丢失。
