@@ -183,6 +183,10 @@ export class DeliveryLedger {
    * stays stable, so the correlation still works — there is just nothing
    * left to settle).
    *
+   * A passed deadline is such a state even before its timer runs: a blocked
+   * event loop can hand over the result first, and accepting it then would let
+   * timer scheduling, not the deadline, decide whether the request succeeded.
+   *
    * `requestSessionId` is envelope metadata for logging only: it must never
    * reach the settled outcome. Splitting it off with `type` and `requestId` is
    * what keeps the outcome equal to `ExecutorOutcome`.
@@ -206,6 +210,17 @@ export class DeliveryLedger {
       this.logger.debug(fields, 'late result discarded');
       return;
     }
+    if (pending.deadlineAt <= Date.now()) {
+      this.expire(pending);
+      this.logger.debug(
+        {
+          ...requestLogFields(pending.request),
+          reason: 'deadline passed before the result arrived',
+        },
+        'late result discarded',
+      );
+      return;
+    }
     const fields: LogFields = {
       ...requestLogFields(pending.request),
       durationMs: Date.now() - pending.startedAt,
@@ -224,13 +239,17 @@ export class DeliveryLedger {
       return;
     }
     this.expire(pending);
+    // Only the timer can find the Server still working on the request: delivery
+    // expires one no live Server holds, and a result means it finished. Best
+    // effort; a result that arrives later is discarded by requestId.
+    this.cancelOnServer(pending, FRAMEWORK_TIMEOUT);
   }
 
   /**
-   * Settles `pending` as a timeout: one log line, a best-effort cancel to the
-   * Server that holds it, and the terminal outcome. Shared by the deadline
-   * timer and delivery, so a deadline discovered to be already past produces
-   * exactly the same observable result as one that fired on time.
+   * Settles `pending` as a timeout: one log line and the terminal outcome.
+   * Shared by the deadline timer, delivery and result acceptance, so a deadline
+   * discovered to be already past ends exactly like one whose timer fired on
+   * time.
    */
   private expire(pending: PendingRequest): void {
     // warn, not error: the connection layer records the failed outcome at error
@@ -243,10 +262,6 @@ export class DeliveryLedger {
       },
       'request timed out',
     );
-    // The Server may still be working on it; tell it to stop. Best effort: the
-    // terminal state is decided here, and a result that arrives later is
-    // discarded by requestId.
-    this.cancelOnServer(pending, FRAMEWORK_TIMEOUT);
     this.settle(
       pending,
       failure(
