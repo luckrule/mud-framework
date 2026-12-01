@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
+import type { IpcMessage } from '../../ipc/protocol.ts';
 import { sleep } from '../../testing/common.ts';
 import {
   failureOf,
@@ -8,11 +9,36 @@ import {
   messagesOf,
   readyMessage,
   request,
+  requestIds,
   requestMessages,
   serverAt,
   started,
   successMessage,
 } from '../../testing/ipc-executor.ts';
+
+const resultsPastDeadline: [string, IpcMessage][] = [
+  [
+    'success',
+    {
+      type: 'result',
+      requestId: 'req-1',
+      requestSessionId: 's1',
+      ok: true,
+      result: 'late',
+      sessionChange: { type: 'bind', sessionId: 's-late' },
+    },
+  ],
+  [
+    'failure',
+    {
+      type: 'result',
+      requestId: 'req-1',
+      requestSessionId: 's1',
+      ok: false,
+      error: { code: 'INTERNAL_ERROR', message: 'commit failed late' },
+    },
+  ],
+];
 
 describe('IpcExecutor timeout', () => {
   test('times out, cancels, and discards the late result', async () => {
@@ -175,6 +201,52 @@ describe('IpcExecutor timeout', () => {
     ).toHaveLength(1);
     await h.executor.close();
   });
+
+  test.each(resultsPastDeadline)(
+    'a %s result that beats a delayed deadline timer settles as a timeout',
+    async (_kind, message) => {
+      const h = harness({ timeoutMs: 15 });
+      const server = await started(h);
+
+      const outcomePromise = h.executor.execute(
+        request({ requestId: 'req-1', sessionId: 's1' }),
+      );
+      expect(requestIds(server)).toEqual(['req-1']);
+      // A blocked event loop: the deadline passes while its timer cannot run,
+      // so the result is handled first.
+      Bun.sleepSync(40);
+      server.send(message);
+
+      // Only the timeout reaches the caller: no result, no Session change.
+      const outcome = await outcomePromise;
+      expect(failureOf(outcome).code).toBe('FRAMEWORK_TIMEOUT');
+      // If the overdue timer still fires, it must not end the request again.
+      await flushTicks();
+      const timedOut = h
+        .logs()
+        .filter((line) => line.msg === 'request timed out');
+      expect(timedOut).toHaveLength(1);
+      expect(timedOut[0]).toMatchObject({
+        level: 'warn',
+        requestId: 'req-1',
+        sessionId: 's1',
+        code: 'FRAMEWORK_TIMEOUT',
+      });
+      expect(h.logs().some((line) => line.msg === 'result received')).toBe(
+        false,
+      );
+      expect(
+        h.logs().find((line) => line.msg === 'late result discarded'),
+      ).toMatchObject({ level: 'debug', requestId: 'req-1', sessionId: 's1' });
+      // The Server already finished the request: there is nothing to cancel.
+      expect(messagesOf(server).map((sent) => sent.type)).toEqual([
+        'hello',
+        'activate',
+        'request',
+      ]);
+      await h.executor.close();
+    },
+  );
 
   test('a request timeoutMs tightens the deadline and cannot extend it', async () => {
     const h = harness({ timeoutMs: 5000 });
