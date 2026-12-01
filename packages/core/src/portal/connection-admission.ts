@@ -1,3 +1,5 @@
+import type { Logger } from '../logging/types.ts';
+import type { ResponseEnvelope } from '../shared/codec.ts';
 import { messageOf } from '../shared/validation.ts';
 import {
   FRAMEWORK_QUEUE_FULL,
@@ -6,7 +8,11 @@ import {
 import type { TransportConnection } from '../transport/types.ts';
 import type { LayerHost } from './connection-host.ts';
 import { reply } from './connection-reply.ts';
-import type { ConnectionState } from './connection-state.ts';
+import type {
+  BacklogCloseReason,
+  ConnectionState,
+} from './connection-state.ts';
+import { BACKLOG_CLOSED_REASONS } from './connection-state.ts';
 import { ConnectionWriter } from './connection-writer.ts';
 import type { BacklogOverflow } from './event-write.ts';
 import type { ConnectionLayerStatus } from './health.ts';
@@ -58,8 +64,20 @@ export const DEFAULT_MAX_QUEUED_EVENT_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_EVENT_BACKLOG_WARN_BYTES = 1024 * 1024 * 1024;
 
 /**
+ * Refusal writes one connection may have in flight. A refusal (queue full,
+ * shutdown) skips the request queue so the client hears it at once, which
+ * leaves it outside the writer's one-write-at-a-time bound. A client that reads
+ * settles each refusal as soon as the transport takes it, so writes piling up
+ * here mean it keeps sending while not reading; past this bound the connection
+ * is closed like an overflowing event buffer. 64 absorbs a pipelined burst
+ * while keeping the writes, timers and promises one connection can pin small.
+ */
+export const MAX_REFUSALS_IN_FLIGHT = 64;
+
+/**
  * What admission and the refusal paths need from the layer: fixed limits, the
- * live connection table, the wire format for answering a refused frame, and the
+ * live connection table, the wire format for answering a refused frame, the
+ * refusal writes in flight, the backlog closes already started, and the event
  * backlog a new connection's queue reports to. The status is passed per call,
  * because a refusal must observe it at the moment the transport delivers the
  * connection or message.
@@ -71,6 +89,8 @@ export type AdmissionHost = Pick<
   | 'connections'
   | 'maxConnections'
   | 'maxQueuedPerConnection'
+  | 'refusals'
+  | 'backlogCloses'
   | 'maxQueuedEvents'
   | 'maxQueuedEventBytes'
   | 'backlog'
@@ -115,7 +135,7 @@ export function onConnect(
     queued: 0,
     inFlight: new Set(),
     closed,
-    backlogClosed: false,
+    backlogClosed: undefined,
   };
   host.connections.set(connection.id, state);
   return Promise.resolve();
@@ -146,20 +166,8 @@ async function closeRefused(
  * the route and queued frames but leave executing requests alone, and let
  * their result fail to write (`TRANSPORT_SEND_FAILED`).
  *
- * `closed` is aborted here, at the decision, rather than waiting for that
- * report: a transport closes its socket synchronously but reports the close in
- * a later macrotask, while the writer's next drain turn is a microtask. In that
- * window the table still holds the state, so a queued request would start and
- * commit writes for a player this layer has already decided to disconnect.
- * Aborting releases a waiter on the Session barrier at once and marks the fence
- * `handle` and `startAfterGate` check.
- *
- * Best effort like `closeRefused`: a transport failure is logged rather than
- * thrown, because there is no caller to hand it to and the connection is
- * unusable either way.
- *
- * Returns false when this connection is already being closed for backlog: the
- * caller then treats the frame as a closed-target drop instead of a second
+ * Returns false when this connection is already being closed for a backlog:
+ * the caller then treats the frame as a closed-target drop instead of a second
  * close, so a frame refused in that window is still reported rather than
  * silently discarded.
  */
@@ -168,11 +176,9 @@ export function closeForBacklog(
   state: ConnectionState,
   overflow: BacklogOverflow,
 ): boolean {
-  if (state.backlogClosed) {
+  if (state.backlogClosed !== undefined) {
     return false;
   }
-  state.backlogClosed = true;
-  state.closed.abort();
   host.backlog.recordBacklogDisconnect();
   host.logger.warn(
     {
@@ -193,13 +199,45 @@ export function closeForBacklog(
     },
     'connection closed: server event backlog reached its bound',
   );
-  void state.connection.close('event-backlog').catch((error: unknown) => {
+  requestBacklogClose(host, state.connection, state, 'event-backlog');
+  return true;
+}
+
+/**
+ * The close both backlog bounds issue, recorded in `backlogCloses` for the
+ * refusal bound and on a tracked state for the fences.
+ *
+ * The state is marked and its `closed` aborted at the decision, before the
+ * transport is asked to close. The interface lets the report arrive inside
+ * `close()` or any time after it: a report inside the call must already see the
+ * mark, and until a later one arrives the table still holds the state, so a
+ * queued request would start and commit writes for a player this layer has
+ * already decided to disconnect. Aborting releases a waiter on the Session
+ * barrier at once and marks the fence `handle` and `startAfterGate` check.
+ *
+ * Best effort like `closeRefused`: a transport failure is logged rather than
+ * thrown, because there is no caller to hand it to and the connection is
+ * unusable either way.
+ */
+function requestBacklogClose(
+  host: AdmissionHost,
+  connection: TransportConnection,
+  state: ConnectionState | undefined,
+  reason: BacklogCloseReason,
+): void {
+  host.backlogCloses.set(connection, reason);
+  if (state !== undefined) {
+    state.backlogClosed = reason;
+    state.closed.abort();
+  }
+  void connection.close(reason).catch((error: unknown) => {
     host.logger.warn(
-      { connectionId: state.connection.id, reason: messageOf(error) },
-      'connection could not be closed after an event backlog overflow',
+      { connectionId: connection.id, reason: messageOf(error) },
+      reason === 'event-backlog'
+        ? 'connection could not be closed after an event backlog overflow'
+        : 'connection could not be closed after a refusal backlog overflow',
     );
   });
-  return true;
 }
 
 export function refuseQueue(
@@ -221,7 +259,7 @@ export function refuseQueue(
     },
     'request refused: input queue is full',
   );
-  return reply(
+  return writeRefusal(
     host,
     state.connection,
     {
@@ -232,12 +270,7 @@ export function refuseQueue(
         message: `input queue is full (${host.maxQueuedPerConnection} waiting)`,
       },
     },
-    // A refused frame skips the scheduler, so this is the only place its write
-    // failure can be correlated with the request it answers.
-    host.logger.child({
-      connectionId: state.connection.id,
-      ...(requestId === undefined ? {} : { requestId }),
-    }),
+    requestId,
   );
 }
 
@@ -260,15 +293,40 @@ export async function refuseAfterShutdown(
     // Unreadable frame during shutdown: still answer, with no correlation.
     id = undefined;
   }
-  await refuseWithId(host, connection, id);
+  logShutdownRefusal(host, connection, id, undefined);
+  await writeRefusal(host, connection, shutdownRefusal(id), undefined);
 }
 
+/**
+ * Refuses a queued request whose wait shutdown ended. It runs inside the
+ * writer's turn, so unlike the other refusals it needs no bound of its own.
+ */
 export async function refuseWithId(
   host: AdmissionHost,
   connection: TransportConnection,
   id: string | undefined,
   requestId?: string,
 ): Promise<void> {
+  logShutdownRefusal(host, connection, id, requestId);
+  await reply(
+    host,
+    connection,
+    shutdownRefusal(id),
+    // The request's own logger is not in scope here, so this child is the only
+    // correlation a failed write gets.
+    host.logger.child({
+      connectionId: connection.id,
+      ...(requestId === undefined ? {} : { requestId }),
+    }),
+  );
+}
+
+function logShutdownRefusal(
+  host: AdmissionHost,
+  connection: TransportConnection,
+  id: string | undefined,
+  requestId: string | undefined,
+): void {
   host.logger.warn(
     {
       connectionId: connection.id,
@@ -279,23 +337,103 @@ export async function refuseWithId(
     },
     'request refused',
   );
-  await reply(
+}
+
+/** The failure response a refused frame is answered with. */
+type Refusal = Extract<ResponseEnvelope, { ok: false }>;
+
+function shutdownRefusal(id: string | undefined): Refusal {
+  return {
+    id: id ?? '',
+    ok: false,
+    error: {
+      code: FRAMEWORK_SHUTDOWN,
+      message: 'connection layer is shutting down',
+    },
+  };
+}
+
+/**
+ * Writes a refusal outside the connection writer, within
+ * `MAX_REFUSALS_IN_FLIGHT`. A refusal that finds the bound full is not written.
+ */
+async function writeRefusal(
+  host: AdmissionHost,
+  connection: TransportConnection,
+  response: Refusal,
+  requestId: string | undefined,
+): Promise<void> {
+  // A refused frame skips the scheduler, so this is the only place its lines
+  // can be correlated with the request it answers.
+  const logger = host.logger.child({
+    connectionId: connection.id,
+    ...(requestId === undefined ? {} : { requestId }),
+  });
+  let writes = host.refusals.get(connection);
+  if (writes === undefined) {
+    writes = { inFlight: 0 };
+    host.refusals.set(connection, writes);
+  }
+  if (writes.inFlight >= MAX_REFUSALS_IN_FLIGHT) {
+    refuseOverBound(host, connection, writes.inFlight, response, logger);
+    return;
+  }
+  writes.inFlight += 1;
+  try {
+    await reply(host, connection, response, logger);
+  } finally {
+    writes.inFlight -= 1;
+  }
+}
+
+/**
+ * Records the refusal that found the bound full. A connection this layer is not
+ * closing yet is closed with the `refusal-backlog` reason, by the same rules as
+ * an event backlog close: executing requests keep running and work that never
+ * started stays fenced. One already being closed for either bound is not closed
+ * again: the refusal is a drop, as an overflowing event on such a connection
+ * is.
+ */
+function refuseOverBound(
+  host: AdmissionHost,
+  connection: TransportConnection,
+  inFlight: number,
+  response: Refusal,
+  logger: Logger,
+): void {
+  const refused = {
+    ...(response.id === '' ? {} : { clientRequestId: response.id }),
+    refusal: response.error.code,
+    refusalsInFlight: inFlight,
+    maxRefusalsInFlight: MAX_REFUSALS_IN_FLIGHT,
+  };
+  const closing = host.backlogCloses.get(connection);
+  if (closing !== undefined) {
+    logger.warn(
+      {
+        ...refused,
+        code: 'REFUSAL_DROPPED',
+        reason: BACKLOG_CLOSED_REASONS[closing],
+      },
+      'refusal dropped: the connection is already being closed',
+    );
+    return;
+  }
+  logger.warn(
+    {
+      ...refused,
+      code: 'REFUSAL_BACKLOG_DISCONNECTED',
+      reason: 'refusal writes in flight reached their bound',
+      closeReason: 'refusal-backlog',
+    },
+    'connection closed: refusal backlog reached its bound',
+  );
+  const state = host.connections.get(connection.id);
+  requestBacklogClose(
     host,
     connection,
-    {
-      id: id ?? '',
-      ok: false,
-      error: {
-        code: FRAMEWORK_SHUTDOWN,
-        message: 'connection layer is shutting down',
-      },
-    },
-    // Same reason as `refuseQueue`: this frame never entered the scheduler, so
-    // its own log context is the only correlation a failed write gets.
-    host.logger.child({
-      connectionId: connection.id,
-      ...(requestId === undefined ? {} : { requestId }),
-    }),
+    state?.connection === connection ? state : undefined,
+    'refusal-backlog',
   );
 }
 
@@ -325,7 +463,7 @@ export async function onDisconnect(
   // Only this connection's wait is released; other holders still wait for its
   // framework request completion, even when cancellation settles later.
   state.closed.abort();
-  if (state.backlogClosed) {
+  if (state.backlogClosed !== undefined) {
     // The layer closed this connection itself: requests already
     // executing keep running and settle normally, because the contract keeps
     // their terminal state unchanged. `inFlight` is not cleared here for the

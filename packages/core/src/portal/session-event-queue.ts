@@ -1,10 +1,10 @@
 import type { ServerEvent } from '../shared/events.ts';
 import { messageOf } from '../shared/validation.ts';
 import type { ConnectionState } from './connection-state.ts';
-import { BACKLOG_CLOSED_REASON } from './connection-state.ts';
 import type { EventBacklog } from './event-backlog.ts';
 import type { EncodedEvent, EventDeliveryHost } from './event-frame.ts';
 import {
+  closedReason,
   warnDropped,
   watchQueuedWrite,
   writeEventFrame,
@@ -137,7 +137,7 @@ export function enqueueSessionEvent(
           host,
           event,
           { targetKind: 'session', sessionId },
-          BACKLOG_CLOSED_REASON,
+          closedReason(holder),
         );
       }
     }
@@ -374,7 +374,7 @@ async function deliverToHolder(
           sessionId,
           connectionId: queuedFor.connection.id,
         },
-        BACKLOG_CLOSED_REASON,
+        closedReason(queuedFor),
       );
     }
     return 'dropped';

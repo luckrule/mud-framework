@@ -180,9 +180,9 @@ export class FakeTransport implements Transport {
    * Withholds the `onDisconnect` a `close` would cause, so a test can observe
    * the window between the close call and its report. `reportClose` delivers it.
    *
-   * This is the real ordering a socket transport has: `ws.close()` returns
-   * immediately, but the `close` event arrives in a later macrotask. Without the
-   * hook the fake collapses both into one call and the window is untestable.
+   * The transport interface allows the report inside `close()`, which the fake
+   * does by default, or at any later point; this hook makes the later case
+   * testable.
    */
   deferCloseReport(id: string): void {
     this.assertStarted();

@@ -10,6 +10,7 @@ export const FRAMEWORK_CLOSE_CODES: Readonly<
 > = {
   'connection-limit': 1013,
   'event-backlog': 1013,
+  'refusal-backlog': 1013,
 };
 
 /** Kept separate so the send-capacity policy can change independently. */

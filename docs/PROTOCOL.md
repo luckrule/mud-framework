@@ -71,11 +71,13 @@ Portal 是连接层进程，Server 是业务进程；IPC 消息类型见 [`proto
 
 框架码由 [`WIRE_CODES`](../packages/core/src/shared/wire-codes.ts) 的显式集合判定，不按 `FRAMEWORK_` 前缀分类。其他日志诊断码不属于客户端错误码集合。
 
-默认 WebSocket 传输将 `connection-limit` 与 `event-backlog` 关闭原因映射为 `1013`；其他传输自行映射关闭动作。
+默认 WebSocket 传输将 `connection-limit`、`event-backlog` 与 `refusal-backlog` 关闭原因映射为 `1013`；其他传输自行映射关闭动作。传输可在 `close()` 调用内或之后报告断开，连接层对两种时序作相同处理。
 
-## 事件积压日志
+## 积压日志
 
-用于诊断 Portal 的事件缓冲积压。
+用于诊断 Portal 的事件缓冲积压与拒绝写出积压。
 
 - `EVENT_BACKLOG_DISCONNECTED`：`code`、`reason`、`connectionId`、`buffer`、`closeReason`、`eventId`、`event`、`queuedEvents`、`queuedEventBytes`、`maxQueuedEvents`、`maxQueuedEventBytes`、`sessionId`。
 - `EVENT_BACKLOG_HIGH`：`code`、`bytes`、`frames`、`activeConnections`、`warnBytes`。
+- `REFUSAL_BACKLOG_DISCONNECTED`：`code`、`reason`、`connectionId`、`closeReason`、`refusal`、`refusalsInFlight`、`maxRefusalsInFlight`、`requestId`、`clientRequestId`；`refusal` 为超限那条拒绝的错误码，后两项在可得时出现。
+- `REFUSAL_DROPPED`：`code`、`reason`、`connectionId`、`refusal`、`refusalsInFlight`、`maxRefusalsInFlight`、`requestId`、`clientRequestId`；连接已因积压被请求断开时记录超限的拒绝，不再次断开，`reason` 说明已有断开的原因，其余字段同 `REFUSAL_BACKLOG_DISCONNECTED`。

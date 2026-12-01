@@ -1,5 +1,10 @@
 import type { RequestExecutor } from '../shared/executor.ts';
-import type { ConnectionState } from './connection-state.ts';
+import type { TransportConnection } from '../transport/types.ts';
+import type {
+  BacklogCloseReason,
+  ConnectionState,
+  RefusalWrites,
+} from './connection-state.ts';
 import type { QueuedRequest } from './connection-writer.ts';
 import type { EventDeliveryHost } from './event-frame.ts';
 
@@ -16,6 +21,13 @@ export interface LayerHost extends EventDeliveryHost {
   readonly connections: Map<string, ConnectionState>;
   readonly maxConnections: number;
   readonly maxQueuedPerConnection: number;
+  readonly refusals: WeakMap<TransportConnection, RefusalWrites>;
+  /**
+   * The backlog close this layer started on a connection, by either bound.
+   * Keyed by the connection object, like `refusals`, so the refusal bound still
+   * sees it after shutdown clears the table and does not close twice.
+   */
+  readonly backlogCloses: WeakMap<TransportConnection, BacklogCloseReason>;
   /** Mints the framework request id at the moment a request enters. */
   readonly createRequestId: () => string;
   readonly executor: RequestExecutor;

@@ -13,8 +13,15 @@ export interface ControlledExecutor {
   finished: string[];
   /** Every `ExecutorRequest` the layer handed over, in call order. */
   requests: ExecutorRequest[];
+  /** Request ids the layer asked to cancel, in call order. */
+  cancelled: string[];
   /** Settles every `hang` call that is waiting. */
   release: () => void;
+  /**
+   * Keeps every later `cancel` pending until the returned function runs, so a
+   * test can act while a disconnect is still cancelling.
+   */
+  holdCancels: () => () => void;
   /** Pushes one Server event to the registered sink. */
   emit: (event: ServerEvent) => void;
   /** How many sinks the layer currently has registered. */
@@ -25,9 +32,10 @@ export interface ControlledExecutor {
  * An executor that reports a Session change for the methods the options name
  * (`sessionOf` binds, `changeOf` can return either change or none), hangs on
  * `hang` until released, and succeeds immediately otherwise. `cancel` is
- * deliberately a no-op: the reconnect tests need a request that outlives its
- * connection, so the layer's own bounded waits are what get measured rather
- * than the executor's.
+ * recorded but never ends a request: the reconnect tests need a request that
+ * outlives its connection, so the layer's own bounded waits are what get
+ * measured rather than the executor's, and a test that must rule out a cancel
+ * asserts on `cancelled` instead.
  */
 export function controlledExecutor(
   options: {
@@ -38,14 +46,25 @@ export function controlledExecutor(
   const started: string[] = [];
   const finished: string[] = [];
   const requests: ExecutorRequest[] = [];
+  const cancelled: string[] = [];
   const eventListeners = new Set<(event: ServerEvent) => void>();
   const hang = Promise.withResolvers<void>();
+  let cancelGate: Promise<void> | undefined;
   return {
     started,
     finished,
     requests,
+    cancelled,
     release: () => {
       hang.resolve();
+    },
+    holdCancels: () => {
+      const gate = Promise.withResolvers<void>();
+      cancelGate = gate.promise;
+      return () => {
+        cancelGate = undefined;
+        gate.resolve();
+      };
     },
     emit: (event) => {
       for (const listener of new Set(eventListeners)) {
@@ -79,7 +98,10 @@ export function controlledExecutor(
           eventListeners.delete(listener);
         };
       },
-      cancel: () => Promise.resolve(),
+      cancel: (requestId) => {
+        cancelled.push(requestId);
+        return cancelGate ?? Promise.resolve();
+      },
       close: () => Promise.resolve(),
       health: () => ({ state: 'ready', ready: true }),
     },

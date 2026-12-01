@@ -12,12 +12,13 @@
 - IPC 事件统一为 `{type:'event', eventId, targets, event, payload}`，`targets` 为非空的 connection/session 地址数组。`eventId` 为 `${requestId}:${index}`，从 0 递增；客户端事件帧为 `{kind:'event', eventId, event, payload}`，响应帧为 `{id, ok, ...}`，不带 `kind`。
 - Connection 目标固定寻址该连接；Session 目标在实际写出前解析当前 holder，无 holder 即丢弃，不等待上线。takeover 至多改投一次，再次变化则丢弃；同一 Session 的目标事件串行，写出或丢弃后才推进下一条。
 - 每 Connection 的事件队列与每 Session 的待投递队列分别受 `maxQueuedEvents`、`maxQueuedEventBytes` 限制，按编码后帧数和字节数计量。尝试入队将超出任一上限时立即以 `event-backlog` 原因请求传输断开当前持有连接，记录 `EVENT_BACKLOG_DISCONNECTED`；恰好装满不触发断开，无 holder 时按目标缺失丢弃。
-- 积压断开在决策时刻生效，不等排空或传输回报。已开始请求继续结算、不取消，尚未开始的请求与尚未写出的事件不再执行或写出；具体关闭编码由传输决定，不属于 core 契约。
+- 积压断开在决策时刻生效，不等排空或传输回报，传输在 `close()` 内或之后回报均可。已开始请求继续结算、不取消，尚未开始的请求与尚未写出的事件不再执行或写出；具体关闭编码由传输决定，不属于 core 契约。
 - 每 Connection 由单一调度器串行执行请求工作与事件，不同 Connection 并发。请求工作覆盖输入准入至结果写出，优先于待写事件，但事件等待受有界数量的请求限制。结果可越过待写事件，不能抢占已开始的帧；同一 Session 的目标事件、同一 Connection 的 connection 目标事件各自保序，两种寻址之间及跨连接不保证发射序。
+- 因队列满被拒的输入与关闭开始后到达的输入，其拒绝响应不进入调度器，立即写出，让客户端尽快得知被拒；它们与调度器的写出并发，每连接在途数量受固定上限约束。超限按事件积压的同一规则处理：该条不写出；连接尚未因积压被请求断开时，以 `refusal-backlog` 原因请求传输断开，记录 `REFUSAL_BACKLOG_DISCONNECTED`，断开效果与事件积压断开相同；已请求断开时按关闭目标丢弃，记录 `REFUSAL_DROPPED`。
 - 响应与事件写出共用有界等待：显式 `eventSendTimeoutMs` 优先，否则取传输有效的 `sendTimeoutMs` 加固定余量，无有效声明时用默认值。已开始写出的帧按实际有界结果结算，断线不提前释放其 Session 串行位；编码或写出失败记录 `TRANSPORT_SEND_FAILED`，目标缺失等丢弃记录 `EVENT_DROPPED`。
 - 关闭时停止接收事件，丢弃全部未写出缓冲与 Session 交接中的在手帧，只记一条 `EVENT_BACKLOG_DISCARDED` 汇总；只排空请求工作，不为待写事件延长关闭。运行期断线取消未写帧，已开始写帧仍按写结果结算。
-- `EVENT_DROPPED` 按原因、目标类型与目标 id 分桶，首条立即记录，此后累计翻倍或日志静默达到 `QUIET_RESET_MS` 时记录。桶数受 `MAX_BUCKETS` 限制，按最近丢弃时间淘汰并先 flush；聚合行保留目标、`count`、`droppedTotal` 与本批首条事件标识，避免日志成为另一条高频流。
-- 健康快照汇总事件帧与字节，`backlogDisconnects` 每连接只统计一次积压断开，不计普通丢弃或关闭丢弃。聚合字节达到 `eventBacklogWarnBytes` 时告警，稳定归零后重新武装；该阈值不参与准入或投递。
+- `EVENT_DROPPED` 按原因、目标类型与目标 id 分桶，首条立即记录，此后累计翻倍或日志静默达到 `QUIET_RESET_MS` 时记录；丢弃停止时仍折叠未记的尾批最迟 `QUIET_RESET_MS` 后由清扫写出，关闭时全部写出，各行 `count` 之和等于实际丢弃数。桶数受 `MAX_BUCKETS` 限制，按最近丢弃时间淘汰并先 flush；聚合行保留目标、`count`、`droppedTotal` 与本批首条事件标识，避免日志成为另一条高频流。
+- 健康快照汇总事件帧与字节，`backlogDisconnects` 每连接只统计一次事件积压断开，不计拒绝积压断开、普通丢弃或关闭丢弃。聚合字节达到 `eventBacklogWarnBytes` 时告警，稳定归零后重新武装；该阈值不参与准入或投递。
 
 ## 后果
 

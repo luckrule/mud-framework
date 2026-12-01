@@ -1,7 +1,22 @@
 import { describe, expect, test } from 'bun:test';
 
-import { isRecord, parseFrame, sleep } from '../testing/common.ts';
-import { harness, sessionHarness } from '../testing/connection-layer.ts';
+import { createJsonLogger } from '../logging/json-logger.ts';
+import type { ServerEvent } from '../shared/events.ts';
+import { isRecord, parseFrame, sleep, tick } from '../testing/common.ts';
+import {
+  controlledExecutor,
+  harness,
+  lastFrame,
+  sessionHarness,
+} from '../testing/connection-layer.ts';
+import { FakeTransport } from '../testing/fake-transport.ts';
+import type { HeldSends } from '../testing/fake-transport.ts';
+import { MAX_REFUSALS_IN_FLIGHT } from './connection-admission.ts';
+import { ConnectionLayer } from './connection-layer.ts';
+import {
+  BACKLOG_CLOSED_REASON,
+  REFUSAL_BACKLOG_CLOSED_REASON,
+} from './connection-state.ts';
 
 describe('ConnectionLayer bounded input queue', () => {
   test('malformed frames consume the same bounded backlog without changing reply order or session binding', async () => {
@@ -439,5 +454,408 @@ describe('ConnectionLayer bounded input queue', () => {
       h.logs().filter((entry) => entry.msg === 'request dropped before start'),
     ).toHaveLength(1);
     await h.layer.stop();
+  });
+});
+
+function refusalDisconnects(
+  lines: Record<string, unknown>[],
+): Record<string, unknown>[] {
+  return lines.filter((line) => line.code === 'REFUSAL_BACKLOG_DISCONNECTED');
+}
+
+function refusalDrops(
+  lines: Record<string, unknown>[],
+): Record<string, unknown>[] {
+  return lines.filter((line) => line.code === 'REFUSAL_DROPPED');
+}
+
+function eventBacklogDisconnects(
+  lines: Record<string, unknown>[],
+): Record<string, unknown>[] {
+  return lines.filter((line) => line.code === 'EVENT_BACKLOG_DISCONNECTED');
+}
+
+function refusalCloseFailures(
+  lines: Record<string, unknown>[],
+): Record<string, unknown>[] {
+  return lines.filter(
+    (line) =>
+      line.msg ===
+      'connection could not be closed after a refusal backlog overflow',
+  );
+}
+
+function connectionEvent(eventId: string): ServerEvent {
+  return {
+    eventId,
+    targets: [{ kind: 'connection', connectionId: 'c1' }],
+    event: 'note',
+    payload: 'x',
+  };
+}
+
+/**
+ * Sends `count` refusals to `connectionId` and keeps each write pending, as a
+ * client that stopped reading would.
+ */
+async function holdRefusals(
+  transport: FakeTransport,
+  connectionId: string,
+  count: number,
+  held: HeldSends[],
+  replies: Promise<void>[],
+): Promise<void> {
+  for (let i = 0; i < count; i += 1) {
+    const hold = transport.holdSends(connectionId);
+    replies.push(
+      transport.receive(connectionId, `{"id":"r${i}","method":"work"}`),
+    );
+    await hold.entered;
+    held.push(hold);
+  }
+}
+
+describe('ConnectionLayer refusal writes', () => {
+  test('refusal writes that settle free their place under the bound', async () => {
+    const h = sessionHarness({ maxQueuedPerConnection: 1 });
+    await h.layer.start();
+    h.transport.connect('c1');
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await tick();
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    await tick();
+
+    for (let i = 0; i <= MAX_REFUSALS_IN_FLIGHT; i += 1) {
+      await h.transport.receive('c1', `{"id":"r${i}","method":"work"}`);
+    }
+
+    expect(h.transport.closedWith('c1')).toBeUndefined();
+    expect(h.transport.sentTo('c1')).toHaveLength(MAX_REFUSALS_IN_FLIGHT + 1);
+    expect(refusalDisconnects(h.logs())).toEqual([]);
+    h.controlled.release();
+    await Promise.all([running, queued]);
+    await h.layer.stop();
+  });
+
+  test.each([
+    { report: 'inside close()', defer: false },
+    { report: 'after close()', defer: true },
+  ])(
+    'closes a connection whose queue-full refusals reach their bound, with the report $report',
+    async ({ defer }) => {
+      const h = sessionHarness({
+        maxQueuedPerConnection: 1,
+        eventSendTimeoutMs: 1000,
+      });
+      await h.layer.start();
+      h.transport.connect('c1');
+      if (defer) {
+        h.transport.deferCloseReport('c1');
+      }
+      const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+      await tick();
+      const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+      await tick();
+      const held: HeldSends[] = [];
+      const replies: Promise<void>[] = [running, queued];
+
+      try {
+        await holdRefusals(
+          h.transport,
+          'c1',
+          MAX_REFUSALS_IN_FLIGHT,
+          held,
+          replies,
+        );
+        expect(h.transport.closedWith('c1')).toBeUndefined();
+
+        replies.push(
+          h.transport.receive('c1', '{"id":"over","method":"work"}'),
+        );
+        await tick();
+
+        expect(h.transport.closedWith('c1')).toEqual({
+          reason: 'refusal-backlog',
+        });
+        expect(h.transport.sentTo('c1')).toHaveLength(MAX_REFUSALS_IN_FLIGHT);
+        const disconnects = refusalDisconnects(h.logs());
+        expect(disconnects).toHaveLength(1);
+        expect(disconnects[0]).toMatchObject({
+          level: 'warn',
+          connectionId: 'c1',
+          requestId: expect.any(String),
+          clientRequestId: 'over',
+          refusal: 'FRAMEWORK_QUEUE_FULL',
+          refusalsInFlight: MAX_REFUSALS_IN_FLIGHT,
+          maxRefusalsInFlight: MAX_REFUSALS_IN_FLIGHT,
+          closeReason: 'refusal-backlog',
+        });
+        if (defer) {
+          await h.transport.reportClose('c1');
+        }
+        // As with an event backlog close, the executing request is not
+        // cancelled, whenever the report arrives.
+        expect(h.controlled.cancelled).toEqual([]);
+      } finally {
+        for (const hold of held) {
+          hold.release();
+        }
+        h.controlled.release();
+        await Promise.all(replies);
+      }
+
+      expect(h.controlled.finished).toEqual(['hang']);
+      expect(
+        h.logs().filter((line) => line.msg === 'request dropped before start'),
+      ).toMatchObject([
+        { clientRequestId: 'wait', reason: REFUSAL_BACKLOG_CLOSED_REASON },
+      ]);
+      await h.layer.stop();
+    },
+  );
+
+  test('bounds shutdown refusals too, on a connection the layer never admitted', async () => {
+    const h = sessionHarness({ eventSendTimeoutMs: 1000 });
+    await h.layer.start();
+    h.transport.connect('c0');
+    const running = h.transport.receive('c0', '{"id":"run","method":"hang"}');
+    await tick();
+    const stopping = h.layer.stop();
+    // Connected once shutdown began, so the layer never tracks it.
+    h.transport.connect('c1');
+    const held: HeldSends[] = [];
+    const replies: Promise<void>[] = [running];
+
+    try {
+      await holdRefusals(
+        h.transport,
+        'c1',
+        MAX_REFUSALS_IN_FLIGHT,
+        held,
+        replies,
+      );
+      expect(h.transport.closedWith('c1')).toBeUndefined();
+
+      replies.push(h.transport.receive('c1', '{"id":"over","method":"work"}'));
+      await tick();
+
+      expect(h.transport.closedWith('c1')).toEqual({
+        reason: 'refusal-backlog',
+      });
+      expect(h.transport.sentTo('c1')).toHaveLength(MAX_REFUSALS_IN_FLIGHT);
+      expect(refusalDisconnects(h.logs())).toMatchObject([
+        {
+          connectionId: 'c1',
+          clientRequestId: 'over',
+          refusal: 'FRAMEWORK_SHUTDOWN',
+          refusalsInFlight: MAX_REFUSALS_IN_FLIGHT,
+          maxRefusalsInFlight: MAX_REFUSALS_IN_FLIGHT,
+          closeReason: 'refusal-backlog',
+        },
+      ]);
+    } finally {
+      for (const hold of held) {
+        hold.release();
+      }
+      h.controlled.release();
+      await Promise.all(replies);
+      await stopping;
+    }
+  });
+
+  test('records a refusal over the bound on a connection already closing for an event backlog, without a second close', async () => {
+    const h = sessionHarness({
+      maxQueuedPerConnection: 1,
+      maxQueuedEvents: 1,
+      eventSendTimeoutMs: 1000,
+    });
+    await h.layer.start();
+    h.transport.connect('c1');
+    // The event backlog close fails, so input keeps arriving on a connection
+    // the layer is already closing, and any later close attempt is logged.
+    h.transport.failClose('c1', new Error('socket already gone'));
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await tick();
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    await tick();
+    h.controlled.emit(connectionEvent('e:0'));
+    h.controlled.emit(connectionEvent('e:1'));
+    await tick();
+    expect(eventBacklogDisconnects(h.logs())).toHaveLength(1);
+    const held: HeldSends[] = [];
+    const replies: Promise<void>[] = [running, queued];
+
+    try {
+      await holdRefusals(
+        h.transport,
+        'c1',
+        MAX_REFUSALS_IN_FLIGHT,
+        held,
+        replies,
+      );
+      replies.push(h.transport.receive('c1', '{"id":"over","method":"work"}'));
+      await tick();
+
+      expect(h.transport.sentTo('c1')).toHaveLength(MAX_REFUSALS_IN_FLIGHT);
+      expect(refusalDisconnects(h.logs())).toEqual([]);
+      expect(refusalCloseFailures(h.logs())).toEqual([]);
+      expect(refusalDrops(h.logs())).toMatchObject([
+        {
+          level: 'warn',
+          connectionId: 'c1',
+          requestId: expect.any(String),
+          clientRequestId: 'over',
+          refusal: 'FRAMEWORK_QUEUE_FULL',
+          refusalsInFlight: MAX_REFUSALS_IN_FLIGHT,
+          maxRefusalsInFlight: MAX_REFUSALS_IN_FLIGHT,
+          reason: BACKLOG_CLOSED_REASON,
+        },
+      ]);
+    } finally {
+      for (const hold of held) {
+        hold.release();
+      }
+      h.controlled.release();
+      await Promise.all(replies);
+    }
+    await h.layer.stop();
+  });
+
+  test('after a refusal backlog close, drops a refusal over the bound without closing again and still writes those within it', async () => {
+    const h = sessionHarness({
+      maxQueuedPerConnection: 1,
+      eventSendTimeoutMs: 1000,
+    });
+    await h.layer.start();
+    h.transport.connect('c1');
+    // The close fails, so input keeps arriving after the bound closed the
+    // connection, and a second close attempt would be logged.
+    h.transport.failClose('c1', new Error('socket already gone'));
+    const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
+    await tick();
+    const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
+    await tick();
+    const held: HeldSends[] = [];
+    const refusals: Promise<void>[] = [];
+
+    try {
+      await holdRefusals(
+        h.transport,
+        'c1',
+        MAX_REFUSALS_IN_FLIGHT,
+        held,
+        refusals,
+      );
+      refusals.push(
+        h.transport.receive('c1', '{"id":"over-1","method":"work"}'),
+        h.transport.receive('c1', '{"id":"over-2","method":"work"}'),
+      );
+      await tick();
+
+      const disconnects = refusalDisconnects(h.logs());
+      expect(disconnects).toHaveLength(1);
+      expect(disconnects[0]).toMatchObject({ clientRequestId: 'over-1' });
+      expect(refusalCloseFailures(h.logs())).toHaveLength(1);
+      expect(refusalDrops(h.logs())).toMatchObject([
+        {
+          level: 'warn',
+          connectionId: 'c1',
+          clientRequestId: 'over-2',
+          refusal: 'FRAMEWORK_QUEUE_FULL',
+          refusalsInFlight: MAX_REFUSALS_IN_FLIGHT,
+          reason: REFUSAL_BACKLOG_CLOSED_REASON,
+        },
+      ]);
+      expect(h.layer.health().eventBacklog.backlogDisconnects).toBe(0);
+
+      for (const hold of held) {
+        hold.release();
+      }
+      await Promise.all(refusals);
+      await h.transport.receive('c1', '{"id":"after","method":"work"}');
+
+      expect(h.transport.sentTo('c1')).toHaveLength(MAX_REFUSALS_IN_FLIGHT + 1);
+      expect(lastFrame(h.transport, 'c1')).toMatchObject({
+        id: 'after',
+        ok: false,
+        error: { code: 'FRAMEWORK_QUEUE_FULL' },
+      });
+    } finally {
+      for (const hold of held) {
+        hold.release();
+      }
+      h.controlled.release();
+      await Promise.all([running, queued, ...refusals]);
+    }
+    await h.layer.stop();
+  });
+
+  test('does not close a connection again after shutdown cleared the table', async () => {
+    const transport = new FakeTransport();
+    const controlled = controlledExecutor();
+    const closing = Promise.withResolvers<void>();
+    const closeGate = Promise.withResolvers<void>();
+    const lines: string[] = [];
+    const layer = new ConnectionLayer({
+      transport,
+      executor: {
+        ...controlled.executor,
+        // The table is cleared before the executor closes and the transport
+        // only stops after it, so holding the close keeps that window open.
+        close: () => {
+          closing.resolve();
+          return closeGate.promise;
+        },
+      },
+      logger: createJsonLogger({ sink: (line) => lines.push(line) }),
+      maxQueuedEvents: 1,
+      eventSendTimeoutMs: 1000,
+    });
+    const logs = (): Record<string, unknown>[] => lines.map(parseFrame);
+    await layer.start();
+    transport.connect('c1');
+    // The event backlog close fails, so input keeps arriving after the table is
+    // cleared, and a second close attempt would be logged.
+    transport.failClose('c1', new Error('socket already gone'));
+    controlled.emit(connectionEvent('e:0'));
+    controlled.emit(connectionEvent('e:1'));
+    await tick();
+    expect(eventBacklogDisconnects(logs())).toHaveLength(1);
+
+    const stopping = layer.stop();
+    await closing.promise;
+    expect(layer.health().connections).toBe(0);
+    const held: HeldSends[] = [];
+    const replies: Promise<void>[] = [];
+
+    try {
+      await holdRefusals(
+        transport,
+        'c1',
+        MAX_REFUSALS_IN_FLIGHT,
+        held,
+        replies,
+      );
+      replies.push(transport.receive('c1', '{"id":"over","method":"work"}'));
+      await tick();
+
+      expect(refusalDisconnects(logs())).toEqual([]);
+      expect(refusalCloseFailures(logs())).toEqual([]);
+      expect(refusalDrops(logs())).toMatchObject([
+        {
+          connectionId: 'c1',
+          clientRequestId: 'over',
+          refusal: 'FRAMEWORK_SHUTDOWN',
+          reason: BACKLOG_CLOSED_REASON,
+        },
+      ]);
+    } finally {
+      for (const hold of held) {
+        hold.release();
+      }
+      closeGate.resolve();
+      await Promise.all(replies);
+      await stopping;
+    }
   });
 });
