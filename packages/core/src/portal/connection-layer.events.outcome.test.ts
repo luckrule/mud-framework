@@ -1,13 +1,44 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 
 import type { Codec } from '../shared/codec.ts';
 import { JsonCodec } from '../shared/codec.ts';
 import type { BufferedServerEvent } from '../shared/events.ts';
 import type { ExecutorOutcome, RequestExecutor } from '../shared/executor.ts';
-import { parseFrame, sleep, tick } from '../testing/common.ts';
+import { parseFrame } from '../testing/common.ts';
 import { harness, sessionHarness } from '../testing/connection-layer.ts';
+import type { SessionHarness } from '../testing/connection-layer.ts';
 import { FakeTransport } from '../testing/fake-transport.ts';
 import { ConnectionLayer } from './connection-layer.ts';
+import type { EventDeliveryHost } from './event-frame.ts';
+
+function eventsSettled(layer: ConnectionLayer): Promise<void> {
+  if (layer.health().eventBacklog.frames === 0) return Promise.resolve();
+  const { host } = layer as unknown as { readonly host: EventDeliveryHost };
+  const settled = Promise.withResolvers<void>();
+  const removed = host.backlog.connectionFrameRemoved.bind(host.backlog);
+  const observe = spyOn(
+    host.backlog,
+    'connectionFrameRemoved',
+  ).mockImplementation((...args) => {
+    removed(...args);
+    if (layer.health().eventBacklog.frames === 0) {
+      observe.mockRestore();
+      settled.resolve();
+    }
+  });
+  return settled.promise;
+}
+
+function executionEntered(h: SessionHarness): Promise<void> {
+  const entered = Promise.withResolvers<void>();
+  const execute = h.controlled.executor.execute.bind(h.controlled.executor);
+  spyOn(h.controlled.executor, 'execute').mockImplementationOnce((request) => {
+    const outcome = execute(request);
+    entered.resolve();
+    return outcome;
+  });
+  return entered.promise;
+}
 
 /** Request ids in arrival order, so event ids can be asserted exactly. */
 function sequentialIds(): () => string {
@@ -81,7 +112,7 @@ describe('ConnectionLayer events carried by the outcome', () => {
     h.transport.connect('c1');
 
     await h.transport.receive('c1', '{"id":"l1","method":"login"}');
-    await tick();
+    await eventsSettled(h.layer);
 
     expect(framesOf(h.transport, 'c1')).toEqual([
       { id: 'l1', ok: true, result: 'login' },
@@ -107,14 +138,13 @@ describe('ConnectionLayer events carried by the outcome', () => {
     const held = h.transport.holdSends('c1');
     const handled = h.transport.receive('c1', '{"id":"k1","method":"look"}');
     await held.entered;
-    await tick();
     expect(framesOf(h.transport, 'c1')).toEqual([
       { id: 'k1', ok: true, result: 'look' },
     ]);
 
     held.release();
     await handled;
-    await tick();
+    await eventsSettled(h.layer);
     expect(framesOf(h.transport, 'c1')).toEqual([
       { id: 'k1', ok: true, result: 'look' },
       {
@@ -148,7 +178,7 @@ describe('ConnectionLayer events carried by the outcome', () => {
     const held = h.transport.holdSends('c1');
     const handled = h.transport.receive('c1', '{"id":"s1","method":"say"}');
     await held.entered;
-    await tick();
+    await eventsSettled(h.layer);
     expect(framesOf(h.transport, 'c1')).toEqual([
       { id: 's1', ok: true, result: 'say' },
     ]);
@@ -192,7 +222,7 @@ describe('ConnectionLayer events carried by the outcome', () => {
     await h.transport.disconnect('c1');
     held.release();
     await handled;
-    await tick();
+    await eventsSettled(h.layer);
 
     expect(eventFrames(h.transport, 'c2')).toEqual([
       { kind: 'event', eventId: 'req-2:0', event: 'room.say', payload: 'hi' },
@@ -218,13 +248,14 @@ describe('ConnectionLayer events carried by the outcome', () => {
     h.transport.connect('c1');
     h.transport.connect('c2');
 
+    const executing = executionEntered(h);
     const handled = h.transport.receive('c1', '{"id":"h1","method":"hang"}');
-    await tick();
+    await executing;
     await h.transport.disconnect('c1');
     expect(h.controlled.cancelled).toEqual(['req-1']);
     h.controlled.release();
     await handled;
-    await tick();
+    await eventsSettled(h.layer);
 
     expect(eventFrames(h.transport, 'c2')).toEqual([
       { kind: 'event', eventId: 'req-1:0', event: 'room.say', payload: 'hi' },
@@ -248,8 +279,9 @@ describe('ConnectionLayer events carried by the outcome', () => {
     h.transport.connect('c1');
     h.transport.connect('c2');
     await h.transport.receive('c2', '{"id":"b1","method":"bind"}');
+    const executing = executionEntered(h);
     const handled = h.transport.receive('c1', '{"id":"h1","method":"hang"}');
-    await tick();
+    await executing;
 
     // A held response keeps the drain, and with it the transport, open
     // while the frames are read.
@@ -257,7 +289,6 @@ describe('ConnectionLayer events carried by the outcome', () => {
     const stopped = h.layer.stop();
     h.controlled.release();
     await held.entered;
-    await tick();
     expect(eventFrames(h.transport, 'c1')).toEqual([]);
     expect(eventFrames(h.transport, 'c2')).toEqual([]);
 
@@ -290,7 +321,7 @@ describe('ConnectionLayer events carried by the outcome', () => {
     await h.transport.receive('c2', '{"id":"b1","method":"bind"}');
 
     await h.transport.receive('c1', '{"id":"s1","method":"say"}');
-    await tick();
+    await eventsSettled(h.layer);
 
     expect(framesOf(h.transport, 'c1')).toEqual([
       {
@@ -334,7 +365,7 @@ describe('ConnectionLayer events carried by the outcome', () => {
 
     await h.transport.receive('c1', '{"id":"l1","method":"login"}');
     await h.transport.receive('c2', '{"id":"y1","method":"say"}');
-    await tick();
+    await eventsSettled(h.layer);
 
     expect(framesOf(h.transport, 'c1')).toEqual([
       {
@@ -378,7 +409,6 @@ describe('ConnectionLayer events carried by the outcome', () => {
 
       // Resolves only once the request work has settled; a rejection fails here.
       await h.transport.receive('c1', '{"id":"s1","method":"say"}');
-      await sleep(20);
 
       expect(h.transport.sentTo('c1')).toEqual([]);
       expect(
@@ -422,7 +452,7 @@ describe('ConnectionLayer events carried by the outcome', () => {
     transport.connect('c1');
 
     await transport.receive('c1', '{"id":"l1","method":"login"}');
-    await tick();
+    await eventsSettled(layer);
 
     const [response, ...events] = framesOf(transport, 'c1');
     expect(response).toEqual({ id: 'l1', ok: true, result: 'ok' });
@@ -484,7 +514,6 @@ describe('ConnectionLayer events carried by the outcome', () => {
       transport.connect('c1');
 
       await transport.receive('c1', '{"id":"r1","method":"say"}');
-      await tick();
 
       expect(framesOf(transport, 'c1')).toEqual([
         {

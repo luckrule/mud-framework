@@ -1,10 +1,11 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 
 import { withDeadline } from 'mud-framework-test-support';
 
 import type { IpcChannel } from '../ipc/channel.ts';
 import type { StorageBackend } from '../storage/types.ts';
-import { rejectionOf, tick } from '../testing/common.ts';
+import { rejectionOf } from '../testing/common.ts';
+import { flushMicrotasks } from '../testing/ipc-executor.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import { fieldsOf, startupFailure } from '../testing/server-process.ts';
 import type { Extension, ExtensionRegistrar } from './extension.ts';
@@ -121,7 +122,7 @@ describe('stop requests while the start is running', () => {
     });
     hello(h);
     activate(h);
-    await tick();
+    await flushMicrotasks();
     expect(h.created()).toBe(1);
 
     h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
@@ -136,7 +137,7 @@ describe('stop requests while the start is running', () => {
 
     // A registration that returns after the stop must not reopen the barrier.
     stalled.finish();
-    await tick();
+    await flushMicrotasks();
     expect(types(h)).toEqual(['prepared', 'closed']);
     expect(storage.closes()).toBe(1);
     // Stopped, not failed: the abandoned start reports nothing of its own.
@@ -155,7 +156,7 @@ describe('stop requests while the start is running', () => {
     });
     hello(h);
     activate(h);
-    await tick();
+    await flushMicrotasks();
 
     h.portal.close('portal gone');
 
@@ -183,7 +184,7 @@ describe('stop requests while the start is running', () => {
     });
     hello(h);
     activate(h);
-    await tick();
+    await flushMicrotasks();
 
     parentPid = 2000;
 
@@ -209,24 +210,43 @@ describe('stop requests while the start is running', () => {
     });
     hello(h);
     activate(h);
-    await tick();
+    await flushMicrotasks();
 
-    h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
+    jest.useFakeTimers();
+    try {
+      let settled = false;
+      void h.done.then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+      h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
+      await flushMicrotasks();
 
-    await withDeadline(
-      h.done,
-      SETTLE_WITHIN_MS,
-      'runServerProcess did not resolve within the shutdown budget',
-    );
-    expect(types(h)).toEqual(['prepared', 'closed']);
-    expect(storage.closes()).toBe(1);
-    const timeouts = h
-      .logs()
-      .filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT');
-    expect(timeouts).toHaveLength(1);
-    expect(timeouts[0]).toMatchObject({ level: 'error', timeoutMs: BUDGET_MS });
-    // A start accepted no request, so the line has none to name.
-    expect(fieldsOf(timeouts[0])).toEqual(['code', 'timeoutMs']);
+      jest.advanceTimersByTime(BUDGET_MS - 1);
+      await flushMicrotasks();
+      expect(settled).toBe(false);
+
+      jest.advanceTimersByTime(1);
+      await flushMicrotasks();
+      expect(settled).toBe(true);
+      await h.done;
+
+      expect(types(h)).toEqual(['prepared', 'closed']);
+      expect(storage.closes()).toBe(1);
+      const timeouts = h
+        .logs()
+        .filter((line) => line.code === 'STORAGE_CLOSE_TIMEOUT');
+      expect(timeouts).toHaveLength(1);
+      expect(timeouts[0]).toMatchObject({
+        level: 'error',
+        timeoutMs: BUDGET_MS,
+      });
+      // A start accepted no request, so the line has none to name.
+      expect(fieldsOf(timeouts[0])).toEqual(['code', 'timeoutMs']);
+    } finally {
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
   });
 
   test('a failed start stops waiting for a backend close that never settles', async () => {
@@ -278,7 +298,7 @@ describe('stop requests while the start is running', () => {
     });
     hello(h);
     activate(h);
-    await tick();
+    await flushMicrotasks();
     expect(storage.closes()).toBe(1);
 
     h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
@@ -300,7 +320,7 @@ describe('stop requests while the start is running', () => {
     const h = activationHarness({ createBackend: () => creating.promise });
     hello(h);
     activate(h);
-    await tick();
+    await flushMicrotasks();
 
     h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
 
@@ -329,7 +349,7 @@ describe('stop requests while the start is running', () => {
     const h = activationHarness({ createBackend: () => creating.promise });
     hello(h);
     activate(h);
-    await tick();
+    await flushMicrotasks();
 
     h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
     creating.resolve(storage.backend);
@@ -368,7 +388,7 @@ describe('stop requests while the start is running', () => {
     });
     hello(h);
     activate(h);
-    await tick();
+    await flushMicrotasks();
 
     h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
 
@@ -382,7 +402,7 @@ describe('stop requests while the start is running', () => {
     expect(storage.closes()).toBe(0);
 
     creating.resolve(storage.backend);
-    await tick();
+    await flushMicrotasks();
     expect(storage.closes()).toBe(1);
     // The abandoned start takes no further step and reports no failure.
     expect(registered).toEqual([]);
@@ -401,7 +421,7 @@ describe('stop requests while the start is running', () => {
     const h = activationHarness({ createBackend: () => creating.promise });
     hello(h);
     activate(h);
-    await tick();
+    await flushMicrotasks();
     h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
     await withDeadline(
       h.done,
@@ -410,7 +430,7 @@ describe('stop requests while the start is running', () => {
     );
 
     creating.resolve(storage.backend);
-    await tick();
+    await flushMicrotasks();
 
     expect(storage.closes()).toBe(1);
     const failures = h
@@ -433,7 +453,7 @@ describe('stop requests while the start is running', () => {
     const h = activationHarness({ createBackend: () => creating.promise });
     hello(h);
     activate(h);
-    await tick();
+    await flushMicrotasks();
     h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
     creating.resolve(storage.backend);
 
@@ -442,7 +462,7 @@ describe('stop requests while the start is running', () => {
       SETTLE_WITHIN_MS,
       'runServerProcess did not resolve within the shutdown budget',
     );
-    await tick();
+    await flushMicrotasks();
 
     expect(
       h.logs().filter((line) => line.code === 'STORAGE_CLOSE_FAILED'),
@@ -494,7 +514,7 @@ describe('stop requests while the start is running', () => {
     const h = activationHarness({ extensions: [stalled.extension] });
     hello(h);
     activate(h);
-    await tick();
+    await flushMicrotasks();
     const registrar = stalled.registrar();
 
     h.portal.send({ type: 'shutdown', timeoutMs: BUDGET_MS });
@@ -519,7 +539,7 @@ describe('stop requests while the start is running', () => {
     });
     hello(h);
     activate(h);
-    await tick();
+    await flushMicrotasks();
     const registrar = stalled.registrar();
 
     h.portal.close('portal gone');

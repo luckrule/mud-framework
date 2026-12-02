@@ -1,14 +1,14 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 
 import { createJsonLogger } from '../logging/json-logger.ts';
 import type { ServerEvent } from '../shared/events.ts';
-import { isRecord, parseFrame, sleep, tick } from '../testing/common.ts';
+import { isRecord, parseFrame } from '../testing/common.ts';
 import {
   controlledExecutor,
   deliverEvent,
   harness,
   lastFrame,
-  sessionHarness,
+  sessionHarness as createSessionHarness,
 } from '../testing/connection-layer.ts';
 import { FakeTransport } from '../testing/fake-transport.ts';
 import type { HeldSends } from '../testing/fake-transport.ts';
@@ -18,6 +18,39 @@ import {
   BACKLOG_CLOSED_REASON,
   REFUSAL_BACKLOG_CLOSED_REASON,
 } from './connection-state.ts';
+import type { SessionRouter } from './session-router.ts';
+
+function sessionHarness(
+  options: Parameters<typeof createSessionHarness>[0] = {},
+) {
+  const h = createSessionHarness(options);
+  const executing = Promise.withResolvers<void>();
+  const execute = h.controlled.executor.execute.bind(h.controlled.executor);
+  h.controlled.executor.execute = (request) => {
+    const outcome = execute(request);
+    if (request.method === 'hang') executing.resolve();
+    return outcome;
+  };
+  return { ...h, executing: executing.promise };
+}
+
+function sessionWaitEntered(
+  layer: ConnectionLayer,
+  connectionId: string,
+): Promise<void> {
+  const { router } = layer as unknown as { readonly router: SessionRouter };
+  const entered = Promise.withResolvers<void>();
+  const run = router.run.bind(router);
+  router.run = (...args) => {
+    const pending = run(...args);
+    if (args[0] === connectionId) {
+      router.run = run;
+      entered.resolve();
+    }
+    return pending;
+  };
+  return entered.promise;
+}
 
 describe('ConnectionLayer bounded input queue', () => {
   test('malformed frames consume the same bounded backlog without changing reply order or session binding', async () => {
@@ -50,7 +83,7 @@ describe('ConnectionLayer bounded input queue', () => {
     );
 
     try {
-      await sleep(0);
+      await refused;
       expect(transport.sentTo('c1').map(parseFrame)).toEqual([
         {
           id: '',
@@ -114,7 +147,7 @@ describe('ConnectionLayer bounded input queue', () => {
 
   test('a queue-full refusal carries the request id minted on entry', async () => {
     const created: string[] = [];
-    const { transport, layer, controlled, logs } = sessionHarness({
+    const { transport, layer, controlled, logs, executing } = sessionHarness({
       maxQueuedPerConnection: 1,
       createRequestId: () => {
         const id = `req-${created.length + 1}`;
@@ -126,7 +159,7 @@ describe('ConnectionLayer bounded input queue', () => {
     transport.connect('c1');
 
     const first = transport.receive('c1', '{"id":"r0","method":"hang"}');
-    await sleep(0);
+    await executing;
     const second = transport.receive('c1', '{"id":"r1","method":"next"}');
     const refused = transport.receive('c1', '{"id":"r2","method":"next"}');
     await refused;
@@ -356,17 +389,19 @@ describe('ConnectionLayer bounded input queue', () => {
     }
     // The seat is free again, so one request may still wait behind the running
     // one instead of being refused at a cap that leaked down to zero.
+    const entered = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
     dispatcher.register(
       'hold',
       async () => {
+        entered.resolve();
         await gate.promise;
         return null;
       },
       { access: 'public' },
     );
     const running = transport.receive('c1', '{"id":"a","method":"hold"}');
-    await sleep(0);
+    await entered.promise;
     const waiting = transport.receive('c1', '{"id":"b","method":"work"}');
     gate.resolve();
     await Promise.all([running, waiting]);
@@ -385,39 +420,47 @@ describe('ConnectionLayer bounded input queue', () => {
     // Shutdown discards queued work without running it, so the seat is released
     // by the drop hook instead of the work itself. A double release here would
     // make the counter negative and silently widen the bound.
-    const h = sessionHarness({ shutdownTimeoutMs: 20 });
-    await h.layer.start();
-    h.transport.connect('c1');
-    const state = (
-      h.layer as unknown as {
-        connections: Map<string, { queued: number }>;
-      }
-    ).connections.get('c1');
+    jest.useFakeTimers();
+    try {
+      const h = sessionHarness({ shutdownTimeoutMs: 20 });
+      await h.layer.start();
+      h.transport.connect('c1');
+      const state = (
+        h.layer as unknown as {
+          connections: Map<string, { queued: number }>;
+        }
+      ).connections.get('c1');
 
-    const held = h.transport.holdSends('c1');
-    h.deliver({
-      eventId: 'e:0',
-      event: 'note',
-      payload: 'x',
-      targets: [{ kind: 'connection', connectionId: 'c1' }],
-    });
-    await held.entered;
-    const bad = h.transport.receive('c1', 'not json');
-    await sleep(0);
-    expect(state?.queued).toBe(1);
+      const held = h.transport.holdSends('c1');
+      h.deliver({
+        eventId: 'e:0',
+        event: 'note',
+        payload: 'x',
+        targets: [{ kind: 'connection', connectionId: 'c1' }],
+      });
+      await held.entered;
+      const bad = h.transport.receive('c1', 'not json');
+      expect(state?.queued).toBe(1);
 
-    const stopping = h.layer.stop();
-    await sleep(40);
-    expect(state?.queued).toBe(0);
-    held.release();
-    await stopping;
-    await bad;
+      const stopping = h.layer.stop();
+      jest.advanceTimersByTime(19);
+      expect(state?.queued).toBe(1);
+      jest.advanceTimersByTime(1);
+      await bad;
+      expect(state?.queued).toBe(0);
+      held.release();
+      await stopping;
 
-    // Released once, not twice: the count is back to its starting value.
-    expect(state?.queued).toBe(0);
-    expect(
-      h.logs().filter((entry) => entry.code === 'REQUEST_DROPPED_AT_SHUTDOWN'),
-    ).toEqual([]);
+      // Released once, not twice: the count is back to its starting value.
+      expect(state?.queued).toBe(0);
+      expect(
+        h
+          .logs()
+          .filter((entry) => entry.code === 'REQUEST_DROPPED_AT_SHUTDOWN'),
+      ).toEqual([]);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('a request abandoned at the Session barrier releases its seat', async () => {
@@ -437,17 +480,17 @@ describe('ConnectionLayer bounded input queue', () => {
     // c1 binds s1 and holds its barrier with a request that never finishes.
     await h.transport.receive('c1', '{"id":"1","method":"bind"}');
     const holding = h.transport.receive('c1', '{"id":"2","method":"hang"}');
-    await sleep(0);
+    await h.executing;
     // c2 takes s1 over; its next request must wait for c1's unfinished work.
     await h.transport.receive('c2', '{"id":"3","method":"bind"}');
+    const entered = sessionWaitEntered(h.layer, 'c2');
     const waiting = h.transport.receive('c2', '{"id":"4","method":"next"}');
-    await sleep(0);
+    await entered;
     expect(c2?.queued).toBe(1);
 
     await h.transport.disconnect('c2', 'client left');
     h.controlled.release();
     await Promise.all([holding, waiting]);
-    await sleep(0);
 
     expect(c2?.queued).toBe(0);
     expect(h.controlled.started).not.toContain('next');
@@ -522,9 +565,8 @@ describe('ConnectionLayer refusal writes', () => {
     await h.layer.start();
     h.transport.connect('c1');
     const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
-    await tick();
+    await h.executing;
     const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
-    await tick();
 
     for (let i = 0; i <= MAX_REFUSALS_IN_FLIGHT; i += 1) {
       await h.transport.receive('c1', `{"id":"r${i}","method":"work"}`);
@@ -554,9 +596,8 @@ describe('ConnectionLayer refusal writes', () => {
         h.transport.deferCloseReport('c1');
       }
       const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
-      await tick();
+      await h.executing;
       const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
-      await tick();
       const held: HeldSends[] = [];
       const replies: Promise<void>[] = [running, queued];
 
@@ -570,10 +611,12 @@ describe('ConnectionLayer refusal writes', () => {
         );
         expect(h.transport.closedWith('c1')).toBeUndefined();
 
-        replies.push(
-          h.transport.receive('c1', '{"id":"over","method":"work"}'),
+        const overflow = h.transport.receive(
+          'c1',
+          '{"id":"over","method":"work"}',
         );
-        await tick();
+        replies.push(overflow);
+        await overflow;
 
         expect(h.transport.closedWith('c1')).toEqual({
           reason: 'refusal-backlog',
@@ -620,7 +663,7 @@ describe('ConnectionLayer refusal writes', () => {
     await h.layer.start();
     h.transport.connect('c0');
     const running = h.transport.receive('c0', '{"id":"run","method":"hang"}');
-    await tick();
+    await h.executing;
     const stopping = h.layer.stop();
     // Connected once shutdown began, so the layer never tracks it.
     h.transport.connect('c1');
@@ -637,8 +680,12 @@ describe('ConnectionLayer refusal writes', () => {
       );
       expect(h.transport.closedWith('c1')).toBeUndefined();
 
-      replies.push(h.transport.receive('c1', '{"id":"over","method":"work"}'));
-      await tick();
+      const overflow = h.transport.receive(
+        'c1',
+        '{"id":"over","method":"work"}',
+      );
+      replies.push(overflow);
+      await overflow;
 
       expect(h.transport.closedWith('c1')).toEqual({
         reason: 'refusal-backlog',
@@ -676,12 +723,10 @@ describe('ConnectionLayer refusal writes', () => {
     // the layer is already closing, and any later close attempt is logged.
     h.transport.failClose('c1', new Error('socket already gone'));
     const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
-    await tick();
+    await h.executing;
     const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
-    await tick();
     h.deliver(connectionEvent('e:0'));
     h.deliver(connectionEvent('e:1'));
-    await tick();
     expect(eventBacklogDisconnects(h.logs())).toHaveLength(1);
     const held: HeldSends[] = [];
     const replies: Promise<void>[] = [running, queued];
@@ -694,8 +739,12 @@ describe('ConnectionLayer refusal writes', () => {
         held,
         replies,
       );
-      replies.push(h.transport.receive('c1', '{"id":"over","method":"work"}'));
-      await tick();
+      const overflow = h.transport.receive(
+        'c1',
+        '{"id":"over","method":"work"}',
+      );
+      replies.push(overflow);
+      await overflow;
 
       expect(h.transport.sentTo('c1')).toHaveLength(MAX_REFUSALS_IN_FLIGHT);
       expect(refusalDisconnects(h.logs())).toEqual([]);
@@ -733,9 +782,8 @@ describe('ConnectionLayer refusal writes', () => {
     // connection, and a second close attempt would be logged.
     h.transport.failClose('c1', new Error('socket already gone'));
     const running = h.transport.receive('c1', '{"id":"run","method":"hang"}');
-    await tick();
+    await h.executing;
     const queued = h.transport.receive('c1', '{"id":"wait","method":"work"}');
-    await tick();
     const held: HeldSends[] = [];
     const refusals: Promise<void>[] = [];
 
@@ -747,11 +795,12 @@ describe('ConnectionLayer refusal writes', () => {
         held,
         refusals,
       );
-      refusals.push(
+      const overflows = [
         h.transport.receive('c1', '{"id":"over-1","method":"work"}'),
         h.transport.receive('c1', '{"id":"over-2","method":"work"}'),
-      );
-      await tick();
+      ];
+      refusals.push(...overflows);
+      await Promise.all(overflows);
 
       const disconnects = refusalDisconnects(h.logs());
       expect(disconnects).toHaveLength(1);
@@ -820,7 +869,6 @@ describe('ConnectionLayer refusal writes', () => {
     transport.failClose('c1', new Error('socket already gone'));
     deliverEvent(layer, connectionEvent('e:0'));
     deliverEvent(layer, connectionEvent('e:1'));
-    await tick();
     expect(eventBacklogDisconnects(logs())).toHaveLength(1);
 
     const stopping = layer.stop();
@@ -837,8 +885,9 @@ describe('ConnectionLayer refusal writes', () => {
         held,
         replies,
       );
-      replies.push(transport.receive('c1', '{"id":"over","method":"work"}'));
-      await tick();
+      const overflow = transport.receive('c1', '{"id":"over","method":"work"}');
+      replies.push(overflow);
+      await overflow;
 
       expect(refusalDisconnects(logs())).toEqual([]);
       expect(refusalCloseFailures(logs())).toEqual([]);

@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import {
   closeSync,
   constants,
@@ -7,6 +7,7 @@ import {
   openSync,
   readFileSync,
   rmSync,
+  watch,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +16,6 @@ import {
   isProcessAlive,
   LineReader,
   parseJsonLine,
-  sleep,
   withDeadline,
 } from 'mud-framework-test-support';
 
@@ -35,49 +35,34 @@ function writer(lines: number): string {
   ].join(' ');
 }
 
-/**
- * Writes its pid, then one more line on SIGUSR2 and exits, so a line arrives
- * after the test has read the tail. The timer bounds how long a failed test
- * can leak it.
- */
+/** Writes a second line only after the test has taken its early snapshot. */
 const SIGNALLED_WRITER = [
   "const { writeSync } = require('node:fs');",
+  "process.on('message', () => {});",
   "process.on('SIGUSR2', () => { writeSync(2, 'second\\n'); process.exit(0); });",
   "writeSync(2, 'pid ' + process.pid + '\\n');",
-  'setTimeout(() => process.exit(1), 10_000);',
 ].join('\n');
 
 /** Long enough for the failing runs below to report their own deadline. */
 const LIFECYCLE_TEST_TIMEOUT_MS = 30_000;
 const PORTAL_TIMEOUT_MS = 10_000;
-const POLL_MS = 20;
-
 /**
- * How long a write below keeps retrying until its pipe's read end is closed:
- * that close can trail the cancel that caused it (see `pumpStderr`). This
- * stays under the deadlines that wait for the outcome.
- */
-const PIPE_CLOSE_WINDOW_MS = 3000;
-
-/**
- * Keeps the Server's stderr pipe open after the Server exits, as a daemonised
- * helper would. On SIGUSR2 it writes to stderr until a write fails, for at most
- * PIPE_CLOSE_WINDOW_MS, and records the outcome in the file named by its
- * argument; the timer bounds how long a failed test can leak it.
+ * A directory watcher keeps the descendant alive independently of its parent.
+ * Its buffered write completes only when the inherited pipe drains or breaks.
  */
 const GRANDCHILD = [
-  "const { appendFileSync, writeSync } = require('node:fs');",
+  "const { appendFileSync, existsSync, watch, writeFileSync, writeSync } = require('node:fs');",
+  "const directory = require('node:path').dirname(process.argv[1]);",
+  "writeFileSync(process.argv[1] + '.pid', String(process.pid));",
+  'const keepalive = watch(directory, () => { if (!existsSync(directory)) process.exit(0); });',
+  "process.stderr.on('error', () => {});",
   "process.on('SIGUSR2', async () => {",
-  `  const deadline = Date.now() + ${String(PIPE_CLOSE_WINDOW_MS)};`,
-  "  let outcome = 'written';",
-  "  while (outcome === 'written' && Date.now() < deadline) {",
-  "    try { writeSync(2, 'late line\\n'); } catch (error) { outcome = error.code; }",
-  '    await Bun.sleep(5);',
-  '  }',
+  '  const outcome = await new Promise((resolve) => {',
+  "    process.stderr.write('late line\\n'.repeat(1 << 17), (error) => resolve(error?.code ?? 'written'));",
+  '  });',
   '  appendFileSync(process.argv[1], outcome);',
   '  process.exit(0);',
   '});',
-  'setTimeout(() => process.exit(0), 60_000);',
   "writeSync(1, 'ready\\n');",
 ].join('\n');
 
@@ -100,16 +85,8 @@ function serverWithGrandchild(report: string): string {
 }
 
 /**
- * A Portal in a process of its own, because how that process ends is what the
- * cases below observe. It starts the Server once stdin closes, so a test can
- * arrange the Portal's stderr first, and `probe` records whether that stderr
- * still accepted a write at that point. With `until-broken` the probe retries
- * until a write fails, for at most PIPE_CLOSE_WINDOW_MS, so a stderr the test
- * closed is closed before the Server starts. With `announce-flood` it prints
- * `flooded` once the Server's line of that name is in the tail: by then the
- * mirror has been handed everything the Server wrote before it. Once `exited`
- * resolves the mirror has closed, and the Portal writes STDERR_MARKER: only a
- * stderr that closing left open shows it.
+ * A separate Portal makes process exit observable. Stdin gates startup; a
+ * buffered write observes a broken stderr, and mirror writes announce a flood.
  */
 const STDERR_MARKER = 'portal stderr still open';
 const PORTAL = [
@@ -118,17 +95,34 @@ const PORTAL = [
   'await Bun.stdin.text();',
   "let probe = 'written';",
   "try { writeSync(2, '\\n'); } catch (error) { probe = error.code; }",
-  `const probeUntil = Date.now() + ${String(PIPE_CLOSE_WINDOW_MS)};`,
-  "while (probe === 'written' && process.argv[3] === 'until-broken' && Date.now() < probeUntil) {",
-  '  await Bun.sleep(5);',
-  "  try { writeSync(2, '\\n'); } catch (error) { probe = error.code; }",
+  "if (probe === 'written' && process.argv[3] === 'until-broken') {",
+  "  process.stderr.on('error', () => {});",
+  '  probe = await new Promise((resolve) => {',
+  "    process.stderr.write('\\n'.repeat(1 << 20), (error) => resolve(error?.code ?? 'written'));",
+  '  });',
   '}',
-  'const server = spawnBunServer({',
+  'let server;',
+  'const flooded = Promise.withResolvers();',
+  "if (process.argv[3] === 'announce-flood') {",
+  "  const { spyOn } = await import('bun:test');",
+  "  const stderr = await import(new URL('./bun-spawn-stderr.ts', process.argv[1]).href);",
+  '  const createMirror = stderr.portalStderrMirror;',
+  "  spyOn(stderr, 'portalStderrMirror').mockImplementation(() => {",
+  '    const mirror = createMirror();',
+  '    const write = mirror.write;',
+  '    mirror.write = (chunk) => {',
+  '      write(chunk);',
+  "      queueMicrotask(() => { if (server.stderrTail().includes('flooded')) flooded.resolve(); });",
+  '    };',
+  '    return mirror;',
+  '  });',
+  '}',
+  'server = spawnBunServer({',
   "  command: [process.execPath, '-e', process.argv[2]],",
   '  stderrTailLines: 10,',
   '});',
   "if (process.argv[3] === 'announce-flood') {",
-  "  while (!server.stderrTail().includes('flooded')) await Bun.sleep(5);",
+  '  await flooded.promise;',
   "  writeSync(1, 'flooded\\n');",
   '}',
   'const exit = await server.exited;',
@@ -148,17 +142,13 @@ function spawnPortal(server: string, probe: 'once' | 'until-broken' = 'once') {
   });
 }
 
-/**
- * Prints its pid, then writes far more stderr than a pipe holds and ends with
- * a `flooded` line. It exits on SIGUSR2; the timer bounds how long a failed
- * test can leak it.
- */
+/** Floods stderr while the IPC channel keeps the Server alive until signalled. */
 const FLOODING_SERVER = [
   "const { writeSync } = require('node:fs');",
   "process.on('SIGUSR2', () => process.exit(0));",
   "writeSync(1, 'server ' + process.pid + '\\n');",
   "writeSync(2, 'x\\n'.repeat(1 << 19) + 'flooded\\n');",
-  'setTimeout(() => process.exit(1), 10_000);',
+  "process.on('message', () => {});",
 ].join('\n');
 
 function spawnFloodingPortal(stderr: number) {
@@ -185,6 +175,11 @@ function grandchildPid(tail: readonly string[] | undefined): number {
   return Number(line.slice('grandchild '.length));
 }
 
+function recordedGrandchildPid(report: string): number | undefined {
+  const path = `${report}.pid`;
+  return existsSync(path) ? Number(readFileSync(path, 'utf8')) : undefined;
+}
+
 function killQuietly(pid: number | undefined): void {
   if (pid === undefined) {
     return;
@@ -196,14 +191,34 @@ function killQuietly(pid: number | undefined): void {
   }
 }
 
-async function until(check: () => boolean, what: string): Promise<void> {
-  const deadline = Date.now() + EXIT_TIMEOUT_MS;
-  while (!check()) {
-    if (Date.now() >= deadline) {
-      throw new Error(`${what} did not happen within ${EXIT_TIMEOUT_MS}ms`);
-    }
-    await sleep(POLL_MS);
-  }
+function mirroredWhen(check: () => boolean): {
+  readonly observed: Promise<void>;
+  readonly restore: () => void;
+} {
+  const observed = Promise.withResolvers<void>();
+  const restores: (() => void)[] = [];
+  const createWriter = Bun.stderr.writer.bind(Bun.stderr);
+  const factory = spyOn(Bun.stderr, 'writer').mockImplementation((...args) => {
+    const sink = createWriter(...args);
+    const write = sink.write.bind(sink);
+    const writes = spyOn(sink, 'write').mockImplementation((chunk) => {
+      const result = write(chunk);
+      // The pump updates the tail after handing this chunk to the mirror.
+      queueMicrotask(() => {
+        if (check()) observed.resolve();
+      });
+      return result;
+    });
+    restores.push(() => writes.mockRestore());
+    return sink;
+  });
+  return {
+    observed: observed.promise,
+    restore: () => {
+      factory.mockRestore();
+      for (const restore of restores) restore();
+    },
+  };
 }
 
 describe('spawnBunServer stderr capture', () => {
@@ -282,14 +297,18 @@ describe('spawnBunServer stderr capture', () => {
   });
 
   test('never rewrites a tail it has already handed out', async () => {
+    const mirrored = mirroredWhen(
+      () => server.stderrTail?.()?.[0]?.startsWith('pid ') === true,
+    );
     const server = spawnBunServer({
       command: [process.execPath, '-e', SIGNALLED_WRITER],
       stderrTailLines: 10,
     });
     try {
-      await until(
-        () => server.stderrTail?.()?.[0]?.startsWith('pid ') === true,
-        'the pid line',
+      await withDeadline(
+        mirrored.observed,
+        EXIT_TIMEOUT_MS,
+        'the pid line was not mirrored',
       );
       const early = server.stderrTail?.() ?? [];
       const read = [...early];
@@ -309,6 +328,7 @@ describe('spawnBunServer stderr capture', () => {
       expect(Object.isFrozen(early)).toBe(true);
       expect(Object.isFrozen(final)).toBe(true);
     } finally {
+      mirrored.restore();
       server.kill();
     }
   });
@@ -332,6 +352,7 @@ describe('spawnBunServer stderr capture after the Server exits', () => {
       const directory = mkdtempSync(join(tmpdir(), 'mud-stderr-capture-'));
       const report = join(directory, 'late-write');
       let grandchild: number | undefined;
+      let reportWatcher: ReturnType<typeof watch> | undefined;
       try {
         const server = spawnBunServer({
           command: [process.execPath, '-e', serverWithGrandchild(report)],
@@ -345,10 +366,17 @@ describe('spawnBunServer stderr capture after the Server exits', () => {
         const settled = server.stderrTail?.();
         grandchild = grandchildPid(settled);
 
+        const reported = Promise.withResolvers<void>();
+        reportWatcher = watch(directory, () => {
+          if (existsSync(report) && readFileSync(report, 'utf8') !== '') {
+            reported.resolve();
+          }
+        });
         process.kill(grandchild, 'SIGUSR2');
-        await until(
-          () => existsSync(report) && readFileSync(report, 'utf8') !== '',
-          'the late write',
+        await withDeadline(
+          reported.promise,
+          EXIT_TIMEOUT_MS,
+          'the late write was not reported',
         );
         expect({
           lateWrite: readFileSync(report, 'utf8'),
@@ -363,7 +391,8 @@ describe('spawnBunServer stderr capture after the Server exits', () => {
           'unterminated',
         ]);
       } finally {
-        killQuietly(grandchild);
+        reportWatcher?.close();
+        killQuietly(grandchild ?? recordedGrandchildPid(report));
         rmSync(directory, { recursive: true, force: true });
       }
     },
@@ -373,7 +402,9 @@ describe('spawnBunServer stderr capture after the Server exits', () => {
   test(
     'a descendant holding the pipe does not keep the Portal alive',
     async () => {
-      const portal = spawnPortal(serverWithGrandchild(''));
+      const directory = mkdtempSync(join(tmpdir(), 'mud-stderr-capture-'));
+      const report = join(directory, 'late-write');
+      const portal = spawnPortal(serverWithGrandchild(report));
       const portalStderr = new Response(portal.stderr).text();
       let grandchild: number | undefined;
       try {
@@ -402,8 +433,9 @@ describe('spawnBunServer stderr capture after the Server exits', () => {
         // `FileSink.end()` is documented to close its fd; on fd 2 it must not.
         expect(stderr).toContain(STDERR_MARKER);
       } finally {
-        killQuietly(grandchild);
+        killQuietly(grandchild ?? recordedGrandchildPid(report));
         portal.kill();
+        rmSync(directory, { recursive: true, force: true });
       }
     },
     LIFECYCLE_TEST_TIMEOUT_MS,
