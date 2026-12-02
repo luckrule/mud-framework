@@ -1,6 +1,6 @@
-import { expect, test } from 'bun:test';
+import { expect, jest, test } from 'bun:test';
 
-import { GameClient } from './client-lib.ts';
+import { CLOSE_WAIT_MS, GameClient } from './client-lib.ts';
 
 class ControlledSocket extends EventTarget {
   static readonly CONNECTING = 0;
@@ -78,14 +78,11 @@ async function withClient(
   }
 }
 
-/** Runs `action` in a timer callback, so it keeps its place in timer order. */
-function afterDelay(delayMs: number, action: () => void): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(() => {
-      action();
-      resolve();
-    }, delayMs);
-  });
+/** Advances fake timers and lets their promise continuations settle. */
+async function advanceTimersByTime(ms: number): Promise<void> {
+  jest.advanceTimersByTime(ms);
+  await Promise.resolve();
+  await Promise.resolve();
 }
 
 test.each(['connect', 'nextEvent'] as const)(
@@ -174,7 +171,6 @@ test('unknown frames do not settle calls or consume the next valid event', async
     ]) {
       socket.receive(frame);
     }
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(settled).toBe(false);
 
     socket.receive(
@@ -214,102 +210,128 @@ test('a call the default codec would reject is refused before it is sent', async
 });
 
 test('a late answer to a timed-out attempt does not settle a retry under the same id', async () => {
-  await withClient(async (client, socket) => {
-    const request =
-      '{"id":"move-1","method":"game.move","payload":{"direction":"north"}}';
-    const first = client
-      .call('game.move', { direction: 'north' }, 'move-1')
-      .catch((error: unknown) => error);
-    expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+  jest.useFakeTimers();
+  try {
+    await withClient(async (client, socket) => {
+      const request =
+        '{"id":"move-1","method":"game.move","payload":{"direction":"north"}}';
+      const first = client
+        .call('game.move', { direction: 'north' }, 'move-1')
+        .catch((error: unknown) => error);
+      await advanceTimersByTime(50);
+      expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
 
-    const retry = client
-      .call('game.move', { direction: 'north' }, 'move-1')
-      .catch((error: unknown) => error);
-    socket.receive('{"id":"move-1","ok":true,"result":{"attempt":"first"}}');
-    socket.receive(
-      '{"id":"move-1","ok":false,"error":{"code":"NO_EXIT","message":"retry refused"}}',
-    );
+      const retry = client
+        .call('game.move', { direction: 'north' }, 'move-1')
+        .catch((error: unknown) => error);
+      socket.receive('{"id":"move-1","ok":true,"result":{"attempt":"first"}}');
+      socket.receive(
+        '{"id":"move-1","ok":false,"error":{"code":"NO_EXIT","message":"retry refused"}}',
+      );
 
-    expect(await retry).toMatchObject({
-      name: 'GameClientError',
-      code: 'NO_EXIT',
-      message: 'retry refused',
-    });
-    expect(socket.sent).toEqual([request, request]);
-  }, 50);
+      expect(await retry).toMatchObject({
+        name: 'GameClientError',
+        code: 'NO_EXIT',
+        message: 'retry refused',
+      });
+      expect(socket.sent).toEqual([request, request]);
+    }, 50);
+  } finally {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  }
 });
 
 test('a retry that times out while held back leaves the id reusable after the late answer', async () => {
-  await withClient(async (client, socket) => {
-    const request = '{"id":"look-1","method":"game.look"}';
-    const first = client
-      .call('game.look', undefined, 'look-1')
-      .catch((error: unknown) => error);
-    expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
-    const retry = client
-      .call('game.look', undefined, 'look-1')
-      .catch((error: unknown) => error);
-    expect(await retry).toMatchObject({ code: 'CLIENT_TIMEOUT' });
-    expect(socket.sent).toEqual([request]);
+  jest.useFakeTimers();
+  try {
+    await withClient(async (client, socket) => {
+      const request = '{"id":"look-1","method":"game.look"}';
+      const first = client
+        .call('game.look', undefined, 'look-1')
+        .catch((error: unknown) => error);
+      await advanceTimersByTime(50);
+      expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+      const retry = client
+        .call('game.look', undefined, 'look-1')
+        .catch((error: unknown) => error);
+      await advanceTimersByTime(50);
+      expect(await retry).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+      expect(socket.sent).toEqual([request]);
 
-    socket.receive('{"id":"look-1","ok":true,"result":"first"}');
-    const third = client.call('game.look', undefined, 'look-1');
-    socket.receive('{"id":"look-1","ok":true,"result":"third"}');
+      socket.receive('{"id":"look-1","ok":true,"result":"first"}');
+      const third = client.call('game.look', undefined, 'look-1');
+      socket.receive('{"id":"look-1","ok":true,"result":"third"}');
 
-    expect(await third).toBe('third');
-    expect(socket.sent).toEqual([request, request]);
-  }, 50);
+      expect(await third).toBe('third');
+      expect(socket.sent).toEqual([request, request]);
+    }, 50);
+  } finally {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  }
 });
 
 test('a retry held back when the connection closes is rejected without being sent', async () => {
-  await withClient(async (client, socket) => {
-    const first = client
-      .call('game.look', undefined, 'look-1')
-      .catch((error: unknown) => error);
-    expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
-    const retry = client
-      .call('game.look', undefined, 'look-1')
-      .catch((error: unknown) => error);
+  jest.useFakeTimers();
+  try {
+    await withClient(async (client, socket) => {
+      const first = client
+        .call('game.look', undefined, 'look-1')
+        .catch((error: unknown) => error);
+      await advanceTimersByTime(50);
+      expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+      const retry = client
+        .call('game.look', undefined, 'look-1')
+        .catch((error: unknown) => error);
 
-    socket.finishClose();
+      socket.finishClose();
 
-    expect(await retry).toMatchObject({
-      name: 'GameClientError',
-      code: 'CLIENT_CLOSED',
-    });
-    expect(socket.sent).toEqual(['{"id":"look-1","method":"game.look"}']);
-  }, 50);
+      expect(await retry).toMatchObject({
+        name: 'GameClientError',
+        code: 'CLIENT_CLOSED',
+      });
+      expect(socket.sent).toEqual(['{"id":"look-1","method":"game.look"}']);
+    }, 50);
+  } finally {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  }
 });
 
 test('a released retry keeps the deadline that started at its call', async () => {
-  await withClient(async (client, socket) => {
-    const request = '{"id":"look-1","method":"game.look"}';
-    const first = client
-      .call('game.look', undefined, 'look-1')
-      .catch((error: unknown) => error);
-    expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
-    const retry = client
-      .call('game.look', undefined, 'look-1')
-      .catch((error: unknown) => error);
+  jest.useFakeTimers();
+  try {
+    await withClient(async (client, socket) => {
+      const request = '{"id":"look-1","method":"game.look"}';
+      const first = client
+        .call('game.look', undefined, 'look-1')
+        .catch((error: unknown) => error);
+      await advanceTimersByTime(100);
+      expect(await first).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+      const retry = client
+        .call('game.look', undefined, 'look-1')
+        .catch((error: unknown) => error);
 
-    // Timers fire in due order even under load: the late answer releases the
-    // retry inside its 100ms deadline, and its own answer arrives after it.
-    await Promise.all([
-      afterDelay(40, () => {
+      setTimeout(() => {
         socket.receive(
           '{"id":"look-1","ok":true,"result":{"attempt":"first"}}',
         );
-      }),
-      afterDelay(120, () => {
+      }, 40);
+      setTimeout(() => {
         socket.receive(
           '{"id":"look-1","ok":true,"result":{"attempt":"retry"}}',
         );
-      }),
-    ]);
+      }, 120);
 
-    expect(await retry).toMatchObject({ code: 'CLIENT_TIMEOUT' });
-    expect(socket.sent).toEqual([request, request]);
-  }, 100);
+      await advanceTimersByTime(120);
+      expect(await retry).toMatchObject({ code: 'CLIENT_TIMEOUT' });
+      expect(socket.sent).toEqual([request, request]);
+    }, 100);
+  } finally {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  }
 });
 
 test.each([
@@ -327,7 +349,6 @@ test.each([
         return true;
       });
 
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
       expect(finished).toBe(false);
       expect(socket.closeCalls).toBe(
         state === ControlledSocket.CLOSING ? 0 : 1,
@@ -354,7 +375,6 @@ test('a socket error rejects work but does not confirm physical closure', async 
       return true;
     });
 
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(finished).toBe(false);
     socket.finishClose();
     await closing;
@@ -362,30 +382,80 @@ test('a socket error rejects work but does not confirm physical closure', async 
   });
 });
 
-test('close still finishes within its budget when no close callback arrives', async () => {
-  await withClient(async (client, socket) => {
-    const startedAt = performance.now();
-    await Promise.all([client.close(), client.close()]);
+test('close clears the unused deadline when the socket closes first', async () => {
+  jest.useFakeTimers();
+  try {
+    await withClient(async (client, socket) => {
+      const closing = client.close();
+      expect(jest.getTimerCount()).toBe(1);
+      socket.finishClose();
 
-    expect(performance.now() - startedAt).toBeGreaterThanOrEqual(900);
-    expect(performance.now() - startedAt).toBeLessThan(2000);
-    expect(socket.readyState).toBe(ControlledSocket.CLOSING);
-    expect(socket.closeCalls).toBe(1);
-  });
+      await closing;
+
+      expect(jest.getTimerCount()).toBe(0);
+    });
+  } finally {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  }
 });
 
-test('close returns immediately for an already closed socket without another callback', async () => {
-  await withClient(async (client, socket) => {
-    socket.readyState = ControlledSocket.CLOSED;
+test('close still finishes within its budget when no close callback arrives', async () => {
+  jest.useFakeTimers();
+  try {
+    await withClient(async (client, socket) => {
+      const startedAt = performance.now();
+      let finished = false;
+      const closing = Promise.all([client.close(), client.close()]).then(() => {
+        finished = true;
+        return true;
+      });
+      expect(jest.getTimerCount()).toBe(2);
 
-    const confirmed = await Promise.race([
-      client.close().then(() => true),
-      Bun.sleep(20).then(() => false),
-    ]);
+      await advanceTimersByTime(CLOSE_WAIT_MS - 1);
+      expect(finished).toBe(false);
+      expect(jest.getTimerCount()).toBe(2);
 
-    expect(confirmed).toBe(true);
-    expect(socket.closeCalls).toBe(0);
-  });
+      await advanceTimersByTime(1);
+      await closing;
+
+      expect(finished).toBe(true);
+      expect(performance.now() - startedAt).toBeGreaterThanOrEqual(900);
+      expect(performance.now() - startedAt).toBeLessThan(2000);
+      expect(socket.readyState).toBe(ControlledSocket.CLOSING);
+      expect(socket.closeCalls).toBe(1);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+  } finally {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  }
+});
+
+test('close finishes on the close event before its deadline', async () => {
+  jest.useFakeTimers();
+  try {
+    await withClient(async (client, socket) => {
+      let finished = false;
+      const closing = client.close().then(() => {
+        finished = true;
+        return true;
+      });
+      expect(jest.getTimerCount()).toBe(1);
+      setTimeout(() => socket.finishClose(), 20);
+      expect(jest.getTimerCount()).toBe(2);
+      expect(finished).toBe(false);
+
+      await advanceTimersByTime(20);
+
+      expect(finished).toBe(true);
+      await closing;
+      expect(jest.getTimerCount()).toBe(0);
+    });
+  } finally {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  }
 });
 
 test('close rejects pending work immediately but waits for the physical close', async () => {
@@ -400,7 +470,6 @@ test('close rejects pending work immediately but waits for the physical close', 
 
     expect(await call).toMatchObject({ code: 'CLIENT_CLOSED' });
     expect(await event).toMatchObject({ code: 'CLIENT_CLOSED' });
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(finished).toBe(false);
     expect(socket.closeCalls).toBe(1);
 

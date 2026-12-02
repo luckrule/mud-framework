@@ -310,7 +310,19 @@ export class GameClient {
     ) {
       this.socket.close(1000, 'client closed');
     }
-    await Promise.race([this.closed.promise, Bun.sleep(CLOSE_WAIT_MS)]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.closed.promise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, CLOSE_WAIT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   private handleFrame(raw: unknown): void {
