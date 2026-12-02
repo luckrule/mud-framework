@@ -1,10 +1,18 @@
-import { describe, expect, test } from 'bun:test';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  jest,
+  spyOn,
+  test,
+} from 'bun:test';
 
 import type { IpcMessage } from '../../ipc/protocol.ts';
-import { sleep } from '../../testing/common.ts';
+import { createJsonLogger } from '../../logging/json-logger.ts';
+import { parseFrame } from '../../testing/common.ts';
 import {
   failureOf,
-  flushTicks,
   harness,
   messagesOf,
   readyMessage,
@@ -41,13 +49,33 @@ const resultsPastDeadline: [string, IpcMessage][] = [
 ];
 
 describe('IpcExecutor timeout', () => {
+  let monotonic = 0;
+  beforeEach(() => {
+    jest.useFakeTimers();
+    monotonic = 0;
+    spyOn(performance, 'now').mockImplementation(() => monotonic);
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  });
+  const advance = (ms: number): void => {
+    monotonic += ms;
+    jest.advanceTimersByTime(ms);
+  };
+  const elapseWithoutRunningTimers = (ms: number): void => {
+    monotonic += ms;
+  };
+
   test('times out, cancels, and discards the late result', async () => {
     const h = harness({ timeoutMs: 30 });
     const server = await started(h);
 
-    const outcome = await h.executor.execute(
+    const pending = h.executor.execute(
       request({ requestId: 'req-1', sessionId: 's1' }),
     );
+    advance(30);
+    const outcome = await pending;
 
     expect(failureOf(outcome).code).toBe('FRAMEWORK_TIMEOUT');
     expect(failureOf(outcome).message).toContain('timed out');
@@ -78,7 +106,6 @@ describe('IpcExecutor timeout', () => {
       result: 'too late',
       sessionChange: { type: 'bind', sessionId: 's-late' },
     });
-    await flushTicks();
     expect(h.logs().some((line) => line.msg === 'late result discarded')).toBe(
       true,
     );
@@ -100,16 +127,17 @@ describe('IpcExecutor timeout', () => {
     const server = await started(h);
     let settles = 0;
 
-    const outcome = await h.executor
+    const pending = h.executor
       .execute(request({ requestId: 'req-1' }))
       .then((value) => {
         settles += 1;
         return value;
       });
+    advance(30);
+    const outcome = await pending;
 
     expect(failureOf(outcome).code).toBe('FRAMEWORK_TIMEOUT');
     server.send(successMessage('req-1', 'too late'));
-    await flushTicks();
 
     expect(settles).toBe(1);
     // Still the timeout: the late result must not replace the settled outcome.
@@ -126,7 +154,9 @@ describe('IpcExecutor timeout', () => {
     const h = harness({ timeoutMs: 1000 });
     const server = await started(h, 30);
 
-    const outcome = await h.executor.execute(request({ requestId: 'req-1' }));
+    const pending = h.executor.execute(request({ requestId: 'req-1' }));
+    advance(30);
+    const outcome = await pending;
 
     expect(failureOf(outcome).code).toBe('FRAMEWORK_TIMEOUT');
     const timeoutMs = requestMessages(server)[0]?.timeoutMs;
@@ -139,7 +169,9 @@ describe('IpcExecutor timeout', () => {
     const h = harness({ timeoutMs: 25 });
     const server = await started(h, 60_000);
 
-    const outcome = await h.executor.execute(request({ requestId: 'req-1' }));
+    const pending = h.executor.execute(request({ requestId: 'req-1' }));
+    advance(25);
+    const outcome = await pending;
 
     expect(failureOf(outcome).code).toBe('FRAMEWORK_TIMEOUT');
     const timeoutMs = requestMessages(server)[0]?.timeoutMs;
@@ -149,7 +181,16 @@ describe('IpcExecutor timeout', () => {
   });
 
   test('a later server cannot extend an existing deadline', async () => {
-    const h = harness({ timeoutMs: 5000 });
+    const lost = Promise.withResolvers<void>();
+    const h = harness({
+      timeoutMs: 5000,
+      restartBackoffMs: 1,
+      logger: createJsonLogger({
+        sink: (line) => {
+          if (parseFrame(line).msg === 'server process lost') lost.resolve();
+        },
+      }),
+    });
     const first = await started(h, 100);
 
     const outcomePromise = h.executor.execute(request({ requestId: 'req-1' }));
@@ -158,12 +199,13 @@ describe('IpcExecutor timeout', () => {
     expect(firstTimeout).toBeLessThanOrEqual(100);
 
     first.crash();
-    await flushTicks();
+    await first.handle.exited;
+    await lost.promise;
+    advance(1);
     const second = serverAt(h, 1);
     // A longer ceiling must not reopen the budget the Portal already promised:
     // the replay still gets what is left of the original deadline.
     second.send(readyMessage(60_000));
-    await flushTicks();
 
     const replay = requestMessages(second)[0];
     expect(replay?.replayCount).toBe(1);
@@ -182,7 +224,7 @@ describe('IpcExecutor timeout', () => {
 
     const outcomePromise = h.executor.execute(request({ requestId: 'req-1' }));
     // Long enough that the 10ms ceiling below is already in the past.
-    await sleep(60);
+    elapseWithoutRunningTimers(60);
 
     // The Server declares a ceiling far below the time this request already
     // spent buffered, so tightening the deadline leaves nothing to send.
@@ -212,16 +254,15 @@ describe('IpcExecutor timeout', () => {
         request({ requestId: 'req-1', sessionId: 's1' }),
       );
       expect(requestIds(server)).toEqual(['req-1']);
-      // A blocked event loop: the deadline passes while its timer cannot run,
-      // so the result is handled first.
-      Bun.sleepSync(40);
+      // Advance the clock without firing the overdue timer to model a blocked loop.
+      elapseWithoutRunningTimers(40);
       server.send(message);
 
       // Only the timeout reaches the caller: no result, no Session change.
       const outcome = await outcomePromise;
       expect(failureOf(outcome).code).toBe('FRAMEWORK_TIMEOUT');
       // If the overdue timer still fires, it must not end the request again.
-      await flushTicks();
+      advance(15);
       const timedOut = h
         .logs()
         .filter((line) => line.msg === 'request timed out');
@@ -254,9 +295,11 @@ describe('IpcExecutor timeout', () => {
 
     // Smaller than the ceiling: the caller's deadline wins, and the Server is
     // given the same budget so it rolls back at the same instant.
-    const outcome = await h.executor.execute(
+    const pending = h.executor.execute(
       request({ requestId: 'req-1', timeoutMs: 20 }),
     );
+    advance(20);
+    const outcome = await pending;
     expect(failureOf(outcome).code).toBe('FRAMEWORK_TIMEOUT');
     const sent = requestMessages(server)[0]?.timeoutMs;
     expect(sent).toBeGreaterThan(0);

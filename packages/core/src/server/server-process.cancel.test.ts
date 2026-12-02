@@ -1,14 +1,69 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
 
-import { sleep, tick } from '../testing/common.ts';
+import { createJsonLogger } from '../logging/json-logger.ts';
+import type { StorageTransaction } from '../storage/types.ts';
+import { isRecord, parseFrame } from '../testing/common.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import {
   requestMessage,
   results,
-  startServer,
+  startServer as createServer,
 } from '../testing/server-process.ts';
 
+function startServer(options: Parameters<typeof createServer>[0] = {}) {
+  const ready = Promise.withResolvers<void>();
+  const replied = Promise.withResolvers<void>();
+  const entries: Record<string, unknown>[] = [];
+  const waits = new Map<string, () => void>();
+  const transactions: Promise<unknown>[] = [];
+  const backend = options.backend ?? new MemoryStorageBackend();
+  const transaction = backend.transaction.bind(backend);
+  backend.transaction = <T>(
+    run: (tx: StorageTransaction) => Promise<T>,
+  ): Promise<T> => {
+    const pending = transaction(run);
+    transactions.push(
+      pending.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return pending;
+  };
+  const h = createServer({
+    ...options,
+    backend,
+    logger: createJsonLogger({
+      sink: (line) => {
+        const entry = parseFrame(line);
+        entries.push(entry);
+        if (typeof entry.msg === 'string') waits.get(entry.msg)?.();
+      },
+    }),
+    onPortalMessage: (raw) => {
+      options.onPortalMessage?.(raw);
+      if (!isRecord(raw)) return;
+      if (raw.type === 'ready') ready.resolve();
+      if (raw.type === 'result') replied.resolve();
+    },
+  });
+  return {
+    ...h,
+    ready: ready.promise,
+    replied: replied.promise,
+    logs: () => [...entries],
+    logged: (message: string): Promise<void> =>
+      entries.some((entry) => entry.msg === message)
+        ? Promise.resolve()
+        : new Promise((resolve) => waits.set(message, resolve)),
+    transactionsSettled: (): Promise<unknown[]> => Promise.all(transactions),
+  };
+}
+
 describe('runServerProcess cancel', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
   test('skips a handler when the cancel arrives in the same delivery batch', async () => {
     let calls = 0;
     const harness = startServer({
@@ -28,7 +83,7 @@ describe('runServerProcess cancel', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage());
     harness.portal.send({
@@ -36,7 +91,7 @@ describe('runServerProcess cancel', () => {
       requestId: 'req-1',
       code: 'FRAMEWORK_TIMEOUT',
     });
-    await tick();
+    await harness.logged('cancelled request skipped');
 
     expect(calls).toBe(0);
     expect(results(harness.messages)).toEqual([]);
@@ -45,6 +100,7 @@ describe('runServerProcess cancel', () => {
 
   test('does not answer a request cancelled while it runs', async () => {
     let calls = 0;
+    const entered = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
     const harness = startServer({
       extensions: [
@@ -55,6 +111,7 @@ describe('runServerProcess cancel', () => {
               'slow',
               async () => {
                 calls += 1;
+                entered.resolve();
                 await gate.promise;
                 return 'done';
               },
@@ -64,17 +121,18 @@ describe('runServerProcess cancel', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'slow' }));
-    await tick();
+    await entered.promise;
     harness.portal.send({
       type: 'cancel',
       requestId: 'req-1',
       code: 'FRAMEWORK_TIMEOUT',
     });
+    await harness.logged('cancel applied to a running handler');
     gate.resolve();
-    await tick();
+    await harness.transactionsSettled();
 
     // Portal already settled the id when it sent the cancel; a late result
     // could be mistaken for the answer to a replay of the same id.
@@ -117,7 +175,7 @@ describe('runServerProcess cancel', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'slow' }));
     await entered.promise;
@@ -126,8 +184,9 @@ describe('runServerProcess cancel', () => {
       requestId: 'req-1',
       code: 'FRAMEWORK_TIMEOUT',
     });
+    await harness.logged('cancel applied to a running handler');
     gate.resolve();
-    await tick();
+    await harness.transactionsSettled();
 
     const stats = backend.stats();
     expect(stats.committed).toBe(0);
@@ -151,6 +210,8 @@ describe('runServerProcess cancel', () => {
     // for 60ms and committed, so the player saw a failure for a state change
     // that happened.
     const backend = new MemoryStorageBackend();
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
     const harness = startServer({
       backend,
       timeoutMs: 5000,
@@ -162,7 +223,8 @@ describe('runServerProcess cancel', () => {
               'slow',
               async (ctx) => {
                 await ctx.storage.execute('INSERT 1');
-                await sleep(60);
+                entered.resolve();
+                await gate.promise;
                 return 'late';
               },
               { access: 'public' },
@@ -171,10 +233,12 @@ describe('runServerProcess cancel', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'slow', timeoutMs: 10 }));
-    await sleep(30);
+    await entered.promise;
+    jest.advanceTimersByTime(10);
+    await harness.replied;
 
     const [outcome] = results(harness.messages);
     expect(outcome).toMatchObject({
@@ -182,7 +246,8 @@ describe('runServerProcess cancel', () => {
       error: { code: 'FRAMEWORK_TIMEOUT' },
     });
     // Let the abandoned handler settle so the rollback is observable.
-    await sleep(60);
+    gate.resolve();
+    await harness.transactionsSettled();
     const stats = backend.stats();
     expect(stats.committed).toBe(0);
     expect(stats.rolledBack).toBeGreaterThanOrEqual(1);
@@ -190,6 +255,8 @@ describe('runServerProcess cancel', () => {
   });
 
   test('a request timeoutMs larger than the configuration does not extend it', async () => {
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
     const harness = startServer({
       timeoutMs: 10,
       extensions: [
@@ -199,7 +266,8 @@ describe('runServerProcess cancel', () => {
             dispatcher.register(
               'slow',
               async () => {
-                await sleep(60);
+                entered.resolve();
+                await gate.promise;
                 return 'late';
               },
               { access: 'public' },
@@ -208,18 +276,21 @@ describe('runServerProcess cancel', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     // 5000ms on the wire, 10ms configured: the Server's own ceiling wins.
     harness.portal.send(requestMessage({ method: 'slow', timeoutMs: 5000 }));
-    await sleep(30);
+    await entered.promise;
+    jest.advanceTimersByTime(10);
+    await harness.replied;
 
     const [outcome] = results(harness.messages);
     expect(outcome).toMatchObject({
       ok: false,
       error: { code: 'FRAMEWORK_TIMEOUT' },
     });
-    await sleep(60);
+    gate.resolve();
+    await harness.transactionsSettled();
     await harness.stop();
   });
 });

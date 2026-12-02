@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { createJsonLogger } from '../logging/json-logger.ts';
 import { DispatcherExecutor } from '../server/dispatcher-executor.ts';
 import { Dispatcher } from '../server/dispatcher.ts';
-import { parseFrame, sleep } from '../testing/common.ts';
+import { parseFrame } from '../testing/common.ts';
 import {
   fakeConnection,
   harness,
@@ -13,6 +13,25 @@ import {
 } from '../testing/connection-layer.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import { ConnectionLayer } from './connection-layer.ts';
+import type { SessionRouter } from './session-router.ts';
+
+function sessionWaitEntered(
+  layer: ConnectionLayer,
+  connectionId: string,
+): Promise<void> {
+  const { router } = layer as unknown as { readonly router: SessionRouter };
+  const entered = Promise.withResolvers<void>();
+  const run = router.run.bind(router);
+  router.run = (...args) => {
+    const pending = run(...args);
+    if (args[0] === connectionId) {
+      router.run = run;
+      entered.resolve();
+    }
+    return pending;
+  };
+  return entered.promise;
+}
 
 describe('ConnectionLayer session routing', () => {
   test('passes the bound session to the executor on the next request', async () => {
@@ -143,8 +162,9 @@ describe('ConnectionLayer session routing', () => {
     await entered.promise;
     transport.connect('c2');
     await transport.receive('c2', '{"id":"3","method":"bind"}');
+    const waiting = sessionWaitEntered(layer, 'c2');
     const next = transport.receive('c2', '{"id":"4","method":"next"}');
-    await sleep(0);
+    await waiting;
     const stopping = layer.stop();
 
     try {
@@ -324,8 +344,9 @@ describe('ConnectionLayer session routing', () => {
 
     transport.connect('c2');
     await transport.receive('c2', '{"id":"3","method":"bind"}');
+    const waiting = sessionWaitEntered(layer, 'c2');
     const other = transport.receive('c2', '{"id":"4","method":"bind-other"}');
-    await sleep(0);
+    await waiting;
     const stopping = layer.stop();
 
     try {

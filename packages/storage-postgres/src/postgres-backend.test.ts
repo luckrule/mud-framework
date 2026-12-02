@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { SQL } from 'bun';
+import type { TransactionSQL } from 'bun';
 
 import { createJsonLogger } from 'mud-framework-core';
 import type { StorageTransaction } from 'mud-framework-core';
@@ -7,7 +8,6 @@ import {
   deferred,
   parseJsonLine,
   rejectionOf,
-  sleep,
   storageBackendContract,
   withDeadline,
 } from 'mud-framework-test-support';
@@ -66,23 +66,97 @@ function captureLogger(): {
   };
 }
 
-async function waitForSleep(
+function pendingCopy(backend: PostgresBackend, table: string) {
+  const { sql } = backend as unknown as { readonly sql: SQL };
+  const descriptor = Object.getOwnPropertyDescriptor(sql, 'begin');
+  if (descriptor === undefined) throw new Error('SQL.begin must be observable');
+  const begin = sql.begin.bind(sql);
+  const restore = (): void => {
+    Object.defineProperty(sql, 'begin', descriptor);
+  };
+  let scope: TransactionSQL | undefined;
+  // COPY needs the driver's stream, but transaction admission and close stay public.
+  Object.defineProperty(sql, 'begin', {
+    ...descriptor,
+    value: <T>(run: SQL.TransactionContextCallback<T>) =>
+      begin((tx) => {
+        restore();
+        scope = tx;
+        return run(tx);
+      }),
+  });
+  const release = deferred<void>();
+  // Do not implicitly await COPY startup before the database-state barrier.
+  const running = Promise.resolve().then(() =>
+    backend.transaction(async () => {
+      if (scope === undefined) {
+        throw new Error('the transaction scope was not captured');
+      }
+      const writer = scope
+        .unsafe(`COPY ${table} (id) FROM STDIN`)
+        .writable()
+        .getWriter();
+      void writer.closed.catch(() => undefined);
+      const aborting = release.promise
+        .then(() => writer.abort())
+        .catch(() => undefined);
+      try {
+        await writer.write('1\n');
+        // Withhold CopyDone until the test aborts or close terminates the stream.
+        await writer.closed;
+      } finally {
+        release.resolve();
+        await aborting;
+      }
+    }),
+  );
+  void running.then(restore, restore);
+  const settled = Promise.allSettled([running]);
+  return {
+    running,
+    settled,
+    release: async (): Promise<void> => {
+      release.resolve();
+      await settled;
+    },
+  };
+}
+
+async function copyActivity(monitor: PostgresBackend, table: string) {
+  const [activity] = await monitor.transaction((tx) =>
+    tx.query<{
+      pid: number;
+      state: string;
+      query: string;
+      wait_event: string | null;
+    }>(
+      'SELECT pid, state, query, wait_event FROM pg_stat_activity WHERE datname = current_database() AND query = $1',
+      [`COPY ${table} (id) FROM STDIN`],
+    ),
+  );
+  return activity;
+}
+
+async function waitForActiveCopy(
   monitor: PostgresBackend,
-  pid: number,
+  table: string,
 ): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt++) {
-    const [activity] = await monitor.transaction((tx) =>
-      tx.query<{ state: string; wait_event: string | null }>(
-        'SELECT state, wait_event FROM pg_stat_activity WHERE pid = $1',
-        [pid],
-      ),
-    );
-    if (activity?.state === 'active' && activity.wait_event === 'PgSleep') {
-      return;
-    }
-    await sleep(10);
-  }
-  throw new Error('the test query did not enter pg_sleep');
+  await withDeadline(
+    (async () => {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const activity = await copyActivity(monitor, table);
+        if (
+          activity?.state === 'active' &&
+          activity.wait_event === 'ClientRead'
+        ) {
+          return;
+        }
+      }
+      throw new Error(`the writer did not pause in active COPY for ${table}`);
+    })(),
+    2000,
+    `the writer did not pause in active COPY for ${table}`,
+  );
 }
 
 /** Accepts connections and never answers, so a connect stays pending. */
@@ -144,23 +218,6 @@ async function connectOutcome(
   }
   await backend.close();
   return { status: 'resolved' };
-}
-
-/**
- * Settles like `promise`, or with `'pending'` once `ms` passed without it
- * settling, so a wait that never ends fails on the value instead of the
- * runner's timeout.
- */
-function within<T>(promise: Promise<T>, ms: number): Promise<T | 'pending'> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<'pending'>((resolve) => {
-    timer = setTimeout(() => resolve('pending'), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
-  });
 }
 
 describe('PostgresBackend without a database', () => {
@@ -260,13 +317,19 @@ describe('PostgresBackend without a database', () => {
       const reason = new Error('stopped while connecting');
       controller.abort(reason);
 
-      const outcome = await within(connecting, 1000);
-      if (outcome === 'pending' || outcome.status !== 'rejected') {
+      const outcome = await withDeadline(
+        connecting,
+        1000,
+        'connect did not settle after abort',
+      );
+      if (outcome.status !== 'rejected') {
         throw new Error('connect did not reject after abort');
       }
       expect(outcome.error).toBe(reason);
       const poolClosed = server.allClosed().then(() => 'closed' as const);
-      expect(await within(poolClosed, 1000)).toBe('closed');
+      expect(
+        await withDeadline(poolClosed, 1000, 'pool did not close after abort'),
+      ).toBe('closed');
     } finally {
       server.stop();
     }
@@ -588,36 +651,39 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
 
     test('close respects its timeout while a PostgreSQL query is running', async () => {
       await withTable(
-        async (backend) => {
-          const started = deferred<number>();
-          const running = backend.transaction(async (tx) => {
-            const [row] = await tx.query<{ pid: number }>(
-              'SELECT pg_backend_pid() AS pid',
-            );
-            started.resolve(row.pid);
-            await tx.query('SELECT pg_sleep(2)');
-          });
-          const settled = Promise.allSettled([running]);
+        async (backend, table) => {
+          const copy = pendingCopy(backend, table);
+          const settled = copy.settled;
           const monitor = PostgresBackend.open({ url: postgresUrl });
+          let closeSettled = false;
+          const noteCloseSettled = () => {
+            closeSettled = true;
+          };
           try {
-            const pid = await withDeadline(
-              started.promise,
-              2000,
-              'the transaction must start',
-            );
-            await waitForSleep(monitor, pid);
+            await waitForActiveCopy(monitor, table);
             const before = performance.now();
+            const closing = backend.close();
+            void closing.then(noteCloseSettled, noteCloseSettled);
+            expect(await copyActivity(monitor, table)).toMatchObject({
+              state: 'active',
+              query: `COPY ${table} (id) FROM STDIN`,
+              wait_event: 'ClientRead',
+            });
+            expect(closeSettled).toBe(false);
             expect(
-              await withDeadline(
-                backend.close(),
-                750,
-                'close must honor its timeout',
-              ),
+              await withDeadline(closing, 750, 'close must honor its timeout'),
             ).toBeUndefined();
             expect(performance.now() - before).toBeLessThan(750);
             const [outcome] = await settled;
             expect(outcome.status).toBe('rejected');
+            expect(await copyActivity(monitor, table)).toBeUndefined();
+            expect(
+              await monitor.transaction((tx) =>
+                tx.query(`SELECT id FROM ${table}`),
+              ),
+            ).toEqual([]);
           } finally {
+            await copy.release();
             await settled;
             await monitor.close();
           }
@@ -681,18 +747,10 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
     });
 
     test('rejects new operations during confirmed closing and after close completes', async () => {
-      await withTable(async (backend) => {
-        const started = deferred<number>();
-        const running = backend.transaction(async (tx) => {
-          const [row] = await tx.query<{ pid: number }>(
-            'SELECT pg_backend_pid() AS pid',
-          );
-          started.resolve(row.pid);
-          await tx.query('SELECT pg_sleep(30)');
-        });
-        const settled = Promise.allSettled([running]);
+      await withTable(async (backend, table) => {
+        const copy = pendingCopy(backend, table);
+        const settled = copy.settled;
         const monitor = PostgresBackend.open({ url: postgresUrl });
-        let pid: number | undefined;
         let closeSettled = false;
         const noteCloseSettled = () => {
           closeSettled = true;
@@ -713,47 +771,43 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
           expect(invoked).toBe(false);
         };
         try {
-          pid = await withDeadline(
-            started.promise,
-            2000,
-            'the transaction must start',
-          );
-          await waitForSleep(monitor, pid);
+          await waitForActiveCopy(monitor, table);
           const closing = backend.close();
           void closing.then(noteCloseSettled, noteCloseSettled);
-          await waitForSleep(monitor, pid);
+          expect(await copyActivity(monitor, table)).toMatchObject({
+            state: 'active',
+            query: `COPY ${table} (id) FROM STDIN`,
+            wait_event: 'ClientRead',
+          });
           expect(closeSettled).toBe(false);
           expect(backend.close()).toBe(closing);
           await expectNewOperationsRejected();
           expect(closeSettled).toBe(false);
-          expect(
-            await monitor.transaction((tx) =>
-              tx.query('SELECT pg_cancel_backend($1) AS cancelled', [pid]),
-            ),
-          ).toEqual([{ cancelled: true }]);
-          pid = undefined;
+          await copy.release();
           await withDeadline(
             closing,
             2000,
-            'close must finish after cancellation',
+            'close must finish after COPY abort',
           );
           expect(closeSettled).toBe(true);
           await expectNewOperationsRejected();
           const [outcome] = await withDeadline(
             settled,
             2000,
-            'the cancelled transaction must settle',
+            'the aborted COPY transaction must settle',
           );
           expect(outcome.status).toBe('rejected');
+          expect(await copyActivity(monitor, table)).toBeUndefined();
+          expect(
+            await monitor.transaction((tx) =>
+              tx.query(`SELECT id FROM ${table}`),
+            ),
+          ).toEqual([]);
         } finally {
           try {
-            if (pid !== undefined) {
-              await monitor.transaction((tx) =>
-                tx.query('SELECT pg_cancel_backend($1)', [pid]),
-              );
-            }
+            await copy.release();
           } finally {
-            await Promise.allSettled([backend.close(), running]);
+            await Promise.allSettled([backend.close(), copy.running]);
             await monitor.close();
           }
         }

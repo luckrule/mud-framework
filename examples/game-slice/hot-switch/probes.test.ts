@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
 
 import { GameClientError } from '../src/client-lib.ts';
 import type { GameClient, GameEvent } from '../src/client-lib.ts';
@@ -11,7 +11,7 @@ import {
   settleCrossProbe,
   startCrossSwitchProbe,
 } from './probes.ts';
-import { SerialQueue, sleep } from './support.ts';
+import { SerialQueue } from './support.ts';
 import type { DrillClient, Run } from './types.ts';
 
 /** Shorter than the say, as `PROBE_TIMEOUT_MS` is against `REQUEST_TIMEOUT_MS`. */
@@ -90,6 +90,9 @@ async function unhandledDuring(task: () => Promise<void>): Promise<unknown[]> {
 }
 
 describe('hot-switch probes', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
   test('a version probe returns the say text its watcher observed', async () => {
     const run = probeRun();
     const anchor = drillClient('anchor', {
@@ -112,18 +115,30 @@ describe('hot-switch probes', () => {
 
   test('a version probe whose event wait times out before its say does leaves no unhandled rejection', async () => {
     const run = probeRun();
+    const saying = Promise.withResolvers<void>();
+    const retrying = Promise.withResolvers<void>();
+    let calls = 0;
     const anchor = drillClient('anchor', {
-      call: () =>
-        rejectAfter(
+      call: () => {
+        const outcome = rejectAfter(
           SAY_TIMEOUT_MS,
           new GameClientError('CLIENT_TIMEOUT', 'game.say timed out'),
-        ),
+        );
+        calls += 1;
+        (calls === 1 ? saying : retrying).resolve();
+        return outcome;
+      },
     });
     const watcher = drillClient('watcher', { nextEvent: eventWaitTimesOut });
     let text: string | undefined;
 
     const unhandled = await unhandledDuring(async () => {
-      text = await probeVersion(run, anchor, watcher, 'v1', 'version probe');
+      const probing = probeVersion(run, anchor, watcher, 'v1', 'version probe');
+      await saying.promise;
+      jest.advanceTimersByTime(SAY_TIMEOUT_MS);
+      await retrying.promise;
+      jest.advanceTimersByTime(SAY_TIMEOUT_MS);
+      text = await probing;
     });
 
     expect(unhandled).toEqual([]);
@@ -140,7 +155,7 @@ describe('hot-switch probes', () => {
 
     const unhandled = await unhandledDuring(async () => {
       const cross = startCrossSwitchProbe(run, anchor, watcher);
-      await sleep(SWITCH_MS);
+      jest.advanceTimersByTime(SWITCH_MS);
       await settleCrossProbe(run, cross, 'switch 1', 0, Infinity, 'v2');
     });
 
@@ -162,7 +177,7 @@ describe('hot-switch probes', () => {
 
     const unhandled = await unhandledDuring(async () => {
       const cross = startCrossSwitchProbe(run, anchor, watcher);
-      await sleep(SWITCH_MS);
+      jest.advanceTimersByTime(SWITCH_MS);
       await drainCrossProbe(cross);
     });
 

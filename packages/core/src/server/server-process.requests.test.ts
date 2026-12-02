@@ -1,24 +1,106 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
 
+import { createJsonLogger } from '../logging/json-logger.ts';
 import { BusinessError } from '../shared/wire-codes.ts';
-import { isRecord, sleep, tick } from '../testing/common.ts';
+import type { StorageTransaction } from '../storage/types.ts';
+import { isRecord, parseFrame } from '../testing/common.ts';
+import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import {
   echoRegistration,
   requestMessage,
   results,
-  startServer,
+  startServer as createServer,
 } from '../testing/server-process.ts';
 
+function startServer(options: Parameters<typeof createServer>[0] = {}) {
+  const ready = Promise.withResolvers<void>();
+  const waits = new Map<number, () => void>();
+  const logWaits = new Set<{
+    readonly code: string;
+    readonly count: number;
+    readonly resolve: () => void;
+  }>();
+  const entries: Record<string, unknown>[] = [];
+  const logCounts = new Map<string, number>();
+  let resultCount = 0;
+  const transactions: Promise<unknown>[] = [];
+  const backend = options.backend ?? new MemoryStorageBackend();
+  const transaction = backend.transaction.bind(backend);
+  backend.transaction = <T>(
+    run: (tx: StorageTransaction) => Promise<T>,
+  ): Promise<T> => {
+    const pending = transaction(run);
+    transactions.push(
+      pending.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return pending;
+  };
+  const logger = createJsonLogger({
+    sink: (line) => {
+      const entry = parseFrame(line);
+      entries.push(entry);
+      if (typeof entry.code !== 'string') return;
+      const count = (logCounts.get(entry.code) ?? 0) + 1;
+      logCounts.set(entry.code, count);
+      for (const wait of logWaits) {
+        if (wait.code === entry.code && count >= wait.count) {
+          logWaits.delete(wait);
+          wait.resolve();
+        }
+      }
+    },
+  });
+  const h = createServer({
+    ...options,
+    backend,
+    logger,
+    onPortalMessage: (raw) => {
+      options.onPortalMessage?.(raw);
+      if (!isRecord(raw)) return;
+      if (raw.type === 'ready') ready.resolve();
+      if (raw.type === 'result') {
+        resultCount += 1;
+        for (const [count, resolve] of waits) {
+          if (resultCount >= count) {
+            waits.delete(count);
+            resolve();
+          }
+        }
+      }
+    },
+  });
+  return {
+    ...h,
+    ready: ready.promise,
+    logs: () => [...entries],
+    logged: (code: string, count = 1): Promise<void> =>
+      (logCounts.get(code) ?? 0) >= count
+        ? Promise.resolve()
+        : new Promise((resolve) => logWaits.add({ code, count, resolve })),
+    received: (count = 1): Promise<void> =>
+      resultCount >= count
+        ? Promise.resolve()
+        : new Promise((resolve) => waits.set(count, resolve)),
+    transactionsSettled: (): Promise<unknown[]> => Promise.all(transactions),
+  };
+}
+
 describe('runServerProcess requests', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
   test('executes a request and answers with a result', async () => {
     const harness = startServer({
       extensions: [{ name: 'echo', register: echoRegistration }],
     });
     // `startServer` already drove the handshake, so the Server is ready here.
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ payload: 'ping' }));
-    await tick();
+    await harness.received();
 
     expect(results(harness.messages)).toEqual([
       { type: 'result', requestId: 'req-1', ok: true, result: 'ping' },
@@ -49,13 +131,13 @@ describe('runServerProcess requests', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'explode' }));
     harness.portal.send(
       requestMessage({ requestId: 'req-2', method: 'denied' }),
     );
-    await tick();
+    await harness.received(2);
 
     expect(results(harness.messages)).toEqual([
       {
@@ -95,10 +177,10 @@ describe('runServerProcess requests', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'spam' }));
-    await tick();
+    await harness.received();
 
     const [outcome] = results(harness.messages);
     expect(outcome).toMatchObject({
@@ -118,10 +200,10 @@ describe('runServerProcess requests', () => {
     const harness = startServer({
       extensions: [{ name: 'echo', register: echoRegistration }],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'missing' }));
-    await tick();
+    await harness.received();
 
     const [outcome] = results(harness.messages);
     expect(outcome).toMatchObject({
@@ -149,10 +231,10 @@ describe('runServerProcess requests', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'login' }));
-    await tick();
+    await harness.received();
 
     expect(results(harness.messages)).toEqual([
       {
@@ -170,10 +252,10 @@ describe('runServerProcess requests', () => {
     const harness = startServer({
       extensions: [{ name: 'echo', register: echoRegistration }],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage());
-    await tick();
+    await harness.received();
 
     expect(results(harness.messages)).toEqual([
       {
@@ -199,6 +281,8 @@ describe('runServerProcess requests', () => {
   });
 
   test('maps a request timeout to FRAMEWORK_TIMEOUT', async () => {
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
     const harness = startServer({
       timeoutMs: 10,
       extensions: [
@@ -208,7 +292,8 @@ describe('runServerProcess requests', () => {
             dispatcher.register(
               'slow',
               async () => {
-                await sleep(40);
+                entered.resolve();
+                await gate.promise;
                 return 'late';
               },
               { access: 'public' },
@@ -217,10 +302,12 @@ describe('runServerProcess requests', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'slow' }));
-    await sleep(20);
+    await entered.promise;
+    jest.advanceTimersByTime(10);
+    await harness.received();
 
     const [outcome] = results(harness.messages);
     expect(outcome).toMatchObject({
@@ -228,7 +315,8 @@ describe('runServerProcess requests', () => {
       error: { code: 'FRAMEWORK_TIMEOUT' },
     });
     // Let the abandoned handler settle before closing the backend.
-    await sleep(40);
+    gate.resolve();
+    await harness.transactionsSettled();
     await harness.stop();
   });
 
@@ -242,7 +330,7 @@ describe('runServerProcess requests', () => {
     });
 
     harness.portal.send(requestMessage());
-    await tick();
+    await harness.logged('REQUEST_BEFORE_READY');
 
     expect(results(harness.messages)).toEqual([]);
     const warnings = harness
@@ -263,7 +351,7 @@ describe('runServerProcess requests', () => {
     for (let index = 0; index < 5; index += 1) {
       harness.portal.send(requestMessage({ requestId: `req-${index}` }));
     }
-    await tick();
+    await harness.logged('REQUEST_BEFORE_READY');
 
     expect(results(harness.messages)).toEqual([]);
     const warnings = harness
@@ -280,12 +368,12 @@ describe('runServerProcess requests', () => {
     });
 
     harness.portal.send(requestMessage({ requestId: 'req-1' }));
-    await tick();
+    await harness.logged('REQUEST_BEFORE_READY');
     harness.portal.send({ type: 'hello' });
     harness.portal.send({ type: 'activate' });
-    await tick();
+    await harness.ready;
     harness.portal.send(requestMessage({ requestId: 'req-2' }));
-    await tick();
+    await harness.received();
 
     expect(results(harness.messages)).toEqual([
       { type: 'result', requestId: 'req-2', ok: true, result: 'hi' },
@@ -299,6 +387,7 @@ describe('runServerProcess requests', () => {
 
   test('runs a duplicated request id only once', async () => {
     let calls = 0;
+    const entered = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
     const harness = startServer({
       extensions: [
@@ -309,6 +398,7 @@ describe('runServerProcess requests', () => {
               'slow',
               async () => {
                 calls += 1;
+                entered.resolve();
                 await gate.promise;
                 return 'done';
               },
@@ -318,12 +408,14 @@ describe('runServerProcess requests', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'slow', replayCount: 0 }));
+    await entered.promise;
     harness.portal.send(requestMessage({ method: 'slow', replayCount: 1 }));
+    await harness.logged('DUPLICATE_REQUEST');
     gate.resolve();
-    await tick();
+    await harness.received();
 
     expect(calls).toBe(1);
     expect(results(harness.messages)).toHaveLength(1);
@@ -336,6 +428,7 @@ describe('runServerProcess requests', () => {
   });
 
   test('logs DUPLICATE_REQUEST once per request id, not once per replay', async () => {
+    const entered = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
     const harness = startServer({
       extensions: [
@@ -345,6 +438,7 @@ describe('runServerProcess requests', () => {
             dispatcher.register(
               'slow',
               async () => {
+                entered.resolve();
                 await gate.promise;
                 return 'done';
               },
@@ -354,14 +448,16 @@ describe('runServerProcess requests', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'slow', replayCount: 0 }));
+    await entered.promise;
     for (let replayCount = 1; replayCount <= 5; replayCount += 1) {
       harness.portal.send(requestMessage({ method: 'slow', replayCount }));
     }
+    await harness.logged('DUPLICATE_REQUEST');
     gate.resolve();
-    await tick();
+    await harness.received();
 
     const duplicates = harness
       .logs()
@@ -376,6 +472,7 @@ describe('runServerProcess requests', () => {
       (_, index) => `req-${index}`,
     );
     const calls: string[] = [];
+    const allEntered = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
     const harness = startServer({
       extensions: [
@@ -386,6 +483,7 @@ describe('runServerProcess requests', () => {
               'slow',
               async (ctx) => {
                 calls.push(ctx.requestId);
+                if (calls.length === requestIds.length) allEntered.resolve();
                 await gate.promise;
                 return 'done';
               },
@@ -395,7 +493,7 @@ describe('runServerProcess requests', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     for (const requestId of requestIds) {
       harness.portal.send(
@@ -406,7 +504,7 @@ describe('runServerProcess requests', () => {
         }),
       );
     }
-    await tick();
+    await allEntered.promise;
     for (const replayCount of [1, 2]) {
       for (const requestId of requestIds) {
         harness.portal.send(
@@ -419,8 +517,10 @@ describe('runServerProcess requests', () => {
         );
       }
     }
+    await harness.logged('DUPLICATE_REQUEST', requestIds.length);
     gate.resolve();
-    await tick();
+    await harness.received(requestIds.length);
+    await harness.transactionsSettled();
     await harness.stop();
 
     const duplicates = harness
@@ -450,6 +550,7 @@ describe('runServerProcess requests', () => {
 
   test('logs DUPLICATE_REQUEST again after the id went terminal', async () => {
     let calls = 0;
+    let entered = Promise.withResolvers<void>();
     let gate = Promise.withResolvers<void>();
     const harness = startServer({
       extensions: [
@@ -460,6 +561,7 @@ describe('runServerProcess requests', () => {
               'slow',
               async () => {
                 calls += 1;
+                entered.resolve();
                 await gate.promise;
                 return 'done';
               },
@@ -469,18 +571,23 @@ describe('runServerProcess requests', () => {
         },
       ],
     });
-    await tick();
+    await harness.ready;
 
     harness.portal.send(requestMessage({ method: 'slow', replayCount: 0 }));
+    await entered.promise;
     harness.portal.send(requestMessage({ method: 'slow', replayCount: 1 }));
+    await harness.logged('DUPLICATE_REQUEST');
     gate.resolve();
-    await tick();
+    await harness.received();
 
+    entered = Promise.withResolvers<void>();
     gate = Promise.withResolvers<void>();
     harness.portal.send(requestMessage({ method: 'slow', replayCount: 2 }));
+    await entered.promise;
     harness.portal.send(requestMessage({ method: 'slow', replayCount: 3 }));
+    await harness.logged('DUPLICATE_REQUEST', 2);
     gate.resolve();
-    await tick();
+    await harness.received(2);
 
     const duplicates = harness
       .logs()
