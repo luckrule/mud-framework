@@ -1,9 +1,9 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 
 import { createJsonLogger } from '../logging/json-logger.ts';
 import type { Logger } from '../logging/types.ts';
 import type { ExecutorOutcome, RequestExecutor } from '../shared/executor.ts';
-import { parseFrame, sleep } from '../testing/common.ts';
+import { parseFrame } from '../testing/common.ts';
 import { harness, lastFrame } from '../testing/connection-layer.ts';
 import { FakeTransport } from '../testing/fake-transport.ts';
 import { ConnectionLayer } from './connection-layer.ts';
@@ -34,12 +34,17 @@ describe('ConnectionLayer request', () => {
   test('processes requests on one connection strictly in order', async () => {
     const { transport, dispatcher } = await harness();
     const log: string[] = [];
+    const firstStarted = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
     dispatcher.register(
       'work',
       async (_ctx, payload) => {
         const label = String(payload);
         log.push(`${label}:start`);
-        await sleep(25);
+        if (label === 'a') {
+          firstStarted.resolve();
+          await releaseFirst.promise;
+        }
         log.push(`${label}:end`);
         return label;
       },
@@ -51,10 +56,13 @@ describe('ConnectionLayer request', () => {
       'c1',
       '{"id":"1","method":"work","payload":"a"}',
     );
+    await firstStarted.promise;
     const second = transport.receive(
       'c1',
       '{"id":"2","method":"work","payload":"b"}',
     );
+    expect(log).toEqual(['a:start']);
+    releaseFirst.resolve();
     await Promise.all([first, second]);
 
     // The second request must not even start before the first has finished:
@@ -340,26 +348,37 @@ describe('ConnectionLayer request', () => {
   });
 
   test('maps a timeout to FRAMEWORK_TIMEOUT', async () => {
-    const { transport, dispatcher } = await harness({ timeoutMs: 15 });
-    dispatcher.register(
-      'slow',
-      async () => {
-        await sleep(60);
-        return 'late';
-      },
-      { access: 'public' },
-    );
-    transport.connect('c1');
+    jest.useFakeTimers();
+    try {
+      const { transport, dispatcher } = await harness({ timeoutMs: 15 });
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      dispatcher.register(
+        'slow',
+        async () => {
+          entered.resolve();
+          await release.promise;
+          return 'late';
+        },
+        { access: 'public' },
+      );
+      transport.connect('c1');
 
-    await transport.receive('c1', '{"id":"r1","method":"slow"}');
+      const request = transport.receive('c1', '{"id":"r1","method":"slow"}');
+      await entered.promise;
+      jest.advanceTimersByTime(15);
+      await request;
+      const frame = lastFrame(transport, 'c1');
+      expect(frame.id).toBe('r1');
+      expect(frame.ok).toBe(false);
+      expect(frame.error).toMatchObject({ code: 'FRAMEWORK_TIMEOUT' });
+      expect(frame.result).toBeUndefined();
 
-    const frame = lastFrame(transport, 'c1');
-    expect(frame.id).toBe('r1');
-    expect(frame.ok).toBe(false);
-    expect(frame.error).toMatchObject({ code: 'FRAMEWORK_TIMEOUT' });
-    expect(frame.result).toBeUndefined();
-    // Let the abandoned handler settle before the next test starts.
-    await sleep(60);
+      release.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('answers a session-gated handler with AUTH_REQUIRED', async () => {

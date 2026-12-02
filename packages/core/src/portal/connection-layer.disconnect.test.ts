@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { createJsonLogger } from '../logging/json-logger.ts';
 import type { Logger } from '../logging/types.ts';
 import type { ExecutorRequest, RequestExecutor } from '../shared/executor.ts';
-import { parseFrame, sleep } from '../testing/common.ts';
+import { parseFrame } from '../testing/common.ts';
 import {
   fakeConnection,
   harness,
@@ -11,6 +11,10 @@ import {
 } from '../testing/connection-layer.ts';
 import { FakeTransport } from '../testing/fake-transport.ts';
 import { ConnectionLayer } from './connection-layer.ts';
+
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
 describe('ConnectionLayer disconnect', () => {
   test('records a send failure when a successful result reaches a closed connection', async () => {
@@ -22,11 +26,13 @@ describe('ConnectionLayer disconnect', () => {
       },
     });
     const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
     const executor: RequestExecutor = {
       start: () => Promise.resolve(),
       // An executor that ignores the cancel and still reports success: the
       // layer must not throw, and the failed write must still be recorded.
       execute: async () => {
+        entered.resolve();
         await gate.promise;
         return { ok: true, result: 'done' };
       },
@@ -39,7 +45,7 @@ describe('ConnectionLayer disconnect', () => {
     transport.connect('c1');
 
     const inFlight = transport.receive('c1', '{"id":"r1","method":"pending"}');
-    await sleep(0);
+    await entered.promise;
     await transport.disconnect('c1', 'client left');
     gate.resolve();
     await inFlight;
@@ -78,7 +84,7 @@ describe('ConnectionLayer disconnect', () => {
     await transport.disconnect('c1', 'client left');
     gate.resolve();
     await inFlight;
-    await sleep(5);
+    await nextTurn();
 
     const entries = logs();
     expect(entries.filter((entry) => entry.level === 'error')).toHaveLength(0);
@@ -187,7 +193,7 @@ describe('ConnectionLayer disconnect', () => {
     await transport.disconnect('c1', 'client left');
     gate.resolve();
     await inFlight;
-    await sleep(5);
+    await nextTurn();
 
     // A new transport connection reuses the id. If the late success had been
     // applied, this request would enter with the Session bound to that id.
@@ -276,7 +282,7 @@ describe('ConnectionLayer disconnect', () => {
     await transport.disconnect('c1', 'client left');
     gate.resolve();
     await inFlight;
-    await sleep(5);
+    await nextTurn();
 
     expect(writeError).toMatch(/expired/);
     expect(transport.sentTo('c1')).toHaveLength(0);
@@ -335,7 +341,7 @@ describe('ConnectionLayer disconnect', () => {
     transport.connect('c1');
 
     const inFlight = transport.receive('c1', '{"id":"r1","method":"echo"}');
-    await sleep(0);
+    await nextTurn();
     await transport.disconnect('c1', 'client left');
     gate.resolve();
     await inFlight;
@@ -374,9 +380,9 @@ describe('ConnectionLayer disconnect', () => {
     transport.connect('c1');
 
     const first = transport.receive('c1', '{"id":"r1","method":"hang"}');
-    await sleep(0);
+    await nextTurn();
     const queued = transport.receive('c1', '{"id":"r2","method":"bind"}');
-    await sleep(0);
+    await nextTurn();
     expect(controlled.started).toEqual(['hang']);
 
     await transport.disconnect('c1', 'client left');
@@ -388,7 +394,7 @@ describe('ConnectionLayer disconnect', () => {
 
     controlled.release();
     await Promise.all([first, queued]);
-    await sleep(5);
+    await nextTurn();
 
     // The old login never reached a handler and left no route behind.
     expect(controlled.started).not.toContain('bind');

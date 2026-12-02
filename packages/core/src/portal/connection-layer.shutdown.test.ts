@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
 
 import { createJsonLogger } from '../logging/json-logger.ts';
 import { closeBudget } from '../shared/budget.ts';
@@ -7,7 +7,7 @@ import { JsonCodec } from '../shared/codec.ts';
 import type { ServerEvent } from '../shared/events.ts';
 import type { RequestExecutor } from '../shared/executor.ts';
 import { MAX_TIMER_DELAY_MS } from '../shared/validation.ts';
-import { parseFrame, rejectionOf, sleep } from '../testing/common.ts';
+import { parseFrame, rejectionOf } from '../testing/common.ts';
 import {
   fakeConnection,
   scriptedExecutor,
@@ -15,6 +15,19 @@ import {
   sessionHarness,
 } from '../testing/connection-layer.ts';
 import { ConnectionLayer } from './connection-layer.ts';
+
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+beforeEach(() => {
+  jest.useFakeTimers();
+});
+
+afterEach(() => {
+  jest.clearAllTimers();
+  jest.useRealTimers();
+});
 
 function connectionEvent(eventId: string, connectionId = 'c1'): ServerEvent {
   return {
@@ -242,10 +255,15 @@ describe('ConnectionLayer shutdown', () => {
   test('settles after shutdownTimeoutMs when a handler never returns (2c)', async () => {
     const order: string[] = [];
     const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
     const lines: string[] = [];
     const executor: RequestExecutor = {
       start: () => Promise.resolve(),
-      execute: () => gate.promise.then(() => ({ ok: true, result: null })),
+      execute: async () => {
+        entered.resolve();
+        await gate.promise;
+        return { ok: true, result: null };
+      },
       cancel: () => Promise.resolve(),
       close: () => {
         order.push('executor.close');
@@ -269,7 +287,10 @@ describe('ConnectionLayer shutdown', () => {
     await layer.onConnect(connection);
 
     const request = layer.onMessage(connection, '{"id":"r1","method":"work"}');
-    await layer.stop();
+    await entered.promise;
+    const stopping = layer.stop();
+    jest.advanceTimersByTime(20);
+    await stopping;
 
     // The wait is bounded, and the log names what held it up.
     const timedOut = lines
@@ -288,13 +309,10 @@ describe('ConnectionLayer shutdown', () => {
   });
 
   test('closes within a shutdown timeout at the timer ceiling', async () => {
-    // `closeBudgetMs` grows with the shutdown timeout, so at the ceiling the
-    // derived budget would exceed it and Bun would clamp the wait to 1ms: the
-    // executor would be abandoned on the tick `stop()` started waiting and the
-    // call would reject with a timeout that never happened. The derived value is
-    // truncated instead, so a close that finishes inside its own budget still
-    // settles and the shutdown succeeds.
+    // An overflowing derived budget would clamp to 1ms and abandon the close.
     const order: string[] = [];
+    const closeEntered = Promise.withResolvers<void>();
+    const closeGate = Promise.withResolvers<void>();
     const executor: RequestExecutor = {
       start: () => Promise.resolve(),
       execute: () => Promise.resolve({ ok: true, result: null }),
@@ -302,7 +320,8 @@ describe('ConnectionLayer shutdown', () => {
       closeBudgetMs: closeBudget(MAX_TIMER_DELAY_MS),
       close: async () => {
         order.push('executor.close');
-        await sleep(20);
+        closeEntered.resolve();
+        await closeGate.promise;
       },
       health: () => ({ state: 'ready', ready: true }),
     };
@@ -316,7 +335,13 @@ describe('ConnectionLayer shutdown', () => {
     });
     await layer.start();
 
-    await layer.stop();
+    const stopping = layer.stop();
+    await closeEntered.promise;
+    jest.advanceTimersByTime(20);
+    await nextTurn();
+    expect(order).toEqual(['transport.start', 'executor.close']);
+    closeGate.resolve();
+    await stopping;
 
     expect(order).toEqual([
       'transport.start',
@@ -337,11 +362,11 @@ describe('ConnectionLayer shutdown', () => {
   });
 
   test('gives the executor at least its declared close budget', async () => {
-    // The bug this covers: `shutdownTimeoutMs` here (20ms) and the remote
-    // executor's own worst case (200ms) were unrelated, so `stop()` returned
-    // while the Server process was still draining and writing.
+    // The layer's 20ms budget must not cut off an executor declaring 200ms.
     const order: string[] = [];
     const serverStopped: string[] = [];
+    const closeEntered = Promise.withResolvers<void>();
+    const closeGate = Promise.withResolvers<void>();
     const executor: RequestExecutor = {
       start: () => Promise.resolve(),
       execute: () => Promise.resolve({ ok: true, result: null }),
@@ -349,9 +374,8 @@ describe('ConnectionLayer shutdown', () => {
       closeBudgetMs: 200,
       close: async () => {
         order.push('executor.close.start');
-        await sleep(120);
-        // Stands in for the executor's own Server termination: it must have
-        // happened before `stop()` resolves.
+        closeEntered.resolve();
+        await closeGate.promise;
         serverStopped.push('terminated');
         order.push('executor.close.end');
       },
@@ -363,15 +387,29 @@ describe('ConnectionLayer shutdown', () => {
       transport: scripted.transport,
       executor,
       shutdownTimeoutMs: 20,
-      logger: createJsonLogger({
-        sink: (line) => {
-          lines.push(line);
-        },
-      }),
+      logger: createJsonLogger({ sink: (line) => lines.push(line) }),
     });
     await layer.start();
 
-    await layer.stop();
+    const stopping = layer.stop();
+    try {
+      await closeEntered.promise;
+      jest.advanceTimersByTime(120);
+      await nextTurn();
+      expect(order).toEqual(['transport.start', 'executor.close.start']);
+      expect(
+        lines
+          .map(parseFrame)
+          .filter(
+            (entry) =>
+              entry.msg ===
+              'executor close did not settle before the shutdown timeout',
+          ),
+      ).toEqual([]);
+    } finally {
+      closeGate.resolve();
+      await stopping;
+    }
 
     expect(serverStopped).toEqual(['terminated']);
     expect(order).toEqual([
@@ -380,7 +418,6 @@ describe('ConnectionLayer shutdown', () => {
       'executor.close.end',
       'transport.stop',
     ]);
-    // The layer's own 20ms ceiling did not cut the executor off.
     expect(
       lines
         .map(parseFrame)
@@ -416,7 +453,10 @@ describe('ConnectionLayer shutdown', () => {
     await layer.start();
 
     try {
-      const failure = await rejectionOf(layer.stop());
+      const pending = rejectionOf(layer.stop());
+      await nextTurn();
+      jest.advanceTimersByTime(10);
+      const failure = await pending;
       expect(failure.message).toMatch(/executor close.*shutdown timeout/);
       expect(scripted.stopCalls()).toBe(1);
       expect(closes).toBe(1);
@@ -431,7 +471,7 @@ describe('ConnectionLayer shutdown', () => {
       ).toMatchObject([{ timeoutMs: 10 }]);
 
       closing.reject(new Error('late executor close failed'));
-      await sleep(0);
+      await nextTurn();
       expect(await rejectionOf(layer.stop())).toBe(failure);
       expect(scripted.stopCalls()).toBe(1);
       expect(closes).toBe(1);
@@ -529,7 +569,10 @@ describe('ConnectionLayer shutdown', () => {
     });
     await layer.start();
 
-    const failure = await rejectionOf(layer.stop());
+    const pending = rejectionOf(layer.stop());
+    await nextTurn();
+    jest.advanceTimersByTime(5);
+    const failure = await pending;
     expect(failure.message).toMatch(/transport stop.*shutdown timeout/);
     expect(stops).toBe(1);
     // The state still reflects the sequence reaching its end, but the caller
@@ -575,7 +618,10 @@ describe('ConnectionLayer shutdown', () => {
     });
     await layer.start();
 
-    const failure = await rejectionOf(layer.stop());
+    const pending = rejectionOf(layer.stop());
+    await nextTurn();
+    jest.advanceTimersByTime(5);
+    const failure = await pending;
     expect(failure).toBeInstanceOf(AggregateError);
     const errors = (failure as AggregateError).errors;
     expect(errors).toHaveLength(2);
@@ -635,19 +681,20 @@ describe('ConnectionLayer shutdown drops requests that never started', () => {
     h.deliver(connectionEvent('e:0'));
     await held.entered;
     const request = h.transport.receive('c1', '{"id":"r1","method":"work"}');
-    await sleep(0);
+    await nextTurn();
     // Read before `stop()`: a stopped transport cannot be inspected, and the
     // held frame is the only one on the wire at this point.
     const beforeStop = h.transport.sentTo('c1').map(parseFrame);
 
     const stopping = h.layer.stop();
-    await sleep(40);
+    jest.advanceTimersByTime(40);
+    await nextTurn();
     // The request was dropped, not left waiting on the writer; releasing the
     // frame lets the transport's own stop finish.
     held.release();
     await stopping;
     await request;
-    await sleep(0);
+    await nextTurn();
 
     const dropped = h
       .logs()
@@ -712,16 +759,17 @@ describe('ConnectionLayer shutdown drops requests that never started', () => {
     h.deliver(connectionEvent('e:0', 'c2'));
     await held.entered;
     const waiting = h.transport.receive('c2', '{"id":"b1","method":"work"}');
-    await sleep(0);
+    await nextTurn();
 
     const stopping = h.layer.stop();
     await started;
     const c1Frames = h.transport.sentTo('c1').map(parseFrame);
-    await sleep(40);
+    jest.advanceTimersByTime(40);
+    await nextTurn();
     held.release();
     await stopping;
     await waiting;
-    await sleep(0);
+    await nextTurn();
 
     // The started request ran to completion and was answered; it is not a
     // shutdown casualty.
@@ -750,13 +798,13 @@ describe('ConnectionLayer shutdown drops requests that never started', () => {
     // so the drain budget covers both: this is the normal close, and dropping
     // the waiting one would turn a graceful shutdown into an abrupt one.
     const running = h.transport.receive('c1', '{"id":"a1","method":"hang"}');
-    await sleep(0);
+    await nextTurn();
     const queued = h.transport.receive('c1', '{"id":"b1","method":"work"}');
-    await sleep(0);
+    await nextTurn();
     expect(h.controlled.started).toEqual(['hang']);
 
     const stopping = h.layer.stop();
-    await sleep(0);
+    await nextTurn();
     h.controlled.release();
     await Promise.all([running, queued]);
     // Behaviour first: a premature drop shows up here rather than as a read on

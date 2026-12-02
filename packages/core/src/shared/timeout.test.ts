@@ -63,10 +63,16 @@ describe('settleWithin', () => {
   });
 
   test('reports a timeout when the promise outlives the budget', async () => {
-    // Never settles: the only outcome is the timer.
-    const result = await settleWithin(new Promise<never>(() => undefined), 10);
+    jest.useFakeTimers();
+    try {
+      // Never settles: the only outcome is the timer.
+      const pending = settleWithin(new Promise<never>(() => undefined), 10);
+      jest.advanceTimersByTime(10);
 
-    expect(result).toEqual({ status: 'timeout' });
+      expect(await pending).toEqual({ status: 'timeout' });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('a rejection after the timeout is consumed, not left unhandled', async () => {
@@ -75,17 +81,20 @@ describe('settleWithin', () => {
       unhandled.push(reason);
     };
     process.on('unhandledRejection', onUnhandled);
+    jest.useFakeTimers();
     try {
       const late = Promise.withResolvers<void>();
-      const result = await settleWithin(late.promise, 5);
-      expect(result).toEqual({ status: 'timeout' });
+      const pending = settleWithin(late.promise, 5);
+      jest.advanceTimersByTime(5);
+      expect(await pending).toEqual({ status: 'timeout' });
 
       late.reject(new Error('rejected after the race was lost'));
-      // The rejection surfaces on the next turn if nothing consumed it.
+      // An event-loop turn is the boundary at which Node reports unhandled rejections.
       await new Promise<void>((resolve) => {
-        setTimeout(resolve, 20);
+        setImmediate(resolve);
       });
     } finally {
+      jest.useRealTimers();
       process.off('unhandledRejection', onUnhandled);
     }
 

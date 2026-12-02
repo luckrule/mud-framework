@@ -1,8 +1,8 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 
 import type { BufferedServerEvent } from '../shared/events.ts';
 import type { StorageBackend } from '../storage/types.ts';
-import { rejectionOf, sleep } from '../testing/common.ts';
+import { rejectionOf } from '../testing/common.ts';
 import { quietDispatcher } from '../testing/dispatcher.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import { EXPIRED_MESSAGE } from './dispatcher-scope.ts';
@@ -385,28 +385,40 @@ describe('Dispatcher server events', () => {
   });
 
   test('rejects a post-timeout emit and keeps the request failed', async () => {
-    const backend = new MemoryStorageBackend();
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
-    let lateError = '';
+    jest.useFakeTimers();
+    try {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let lateError = '';
 
-    dispatcher.register(
-      'slow',
-      async (ctx) => {
-        await sleep(40);
-        try {
-          ctx.emit('late', null);
-        } catch (error) {
-          lateError = error instanceof Error ? error.message : String(error);
-        }
-        return 'late result';
-      },
-      { access: 'public' },
-    );
+      dispatcher.register(
+        'slow',
+        async (ctx) => {
+          entered.resolve();
+          await release.promise;
+          try {
+            ctx.emit('late', null);
+          } catch (error) {
+            lateError = error instanceof Error ? error.message : String(error);
+          }
+          return 'late result';
+        },
+        { access: 'public' },
+      );
 
-    await rejectionOf(dispatcher.dispatch('slow', null));
-    await sleep(60);
+      const pending = dispatcher.dispatch('slow', null);
+      await entered.promise;
+      jest.advanceTimersByTime(10);
+      await rejectionOf(pending);
+      release.resolve();
+      await Promise.resolve();
 
-    expect(lateError).toBe(EXPIRED_MESSAGE);
+      expect(lateError).toBe(EXPIRED_MESSAGE);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('rejects a post-cancel emit', async () => {

@@ -66,18 +66,40 @@ describe('MemoryStorageBackend', () => {
     });
     let active = 0;
     let peak = 0;
-    const body = async (): Promise<void> => {
+    const gates = [
+      Promise.withResolvers<void>(),
+      Promise.withResolvers<void>(),
+      Promise.withResolvers<void>(),
+    ] as const;
+    const started = [
+      Promise.withResolvers<void>(),
+      Promise.withResolvers<void>(),
+      Promise.withResolvers<void>(),
+    ] as const;
+    const body = async (index: 0 | 1 | 2): Promise<void> => {
       active += 1;
       peak = Math.max(peak, active);
-      await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      started[index].resolve();
+      await gates[index].promise;
       active -= 1;
     };
 
-    await Promise.all([
-      backend.transaction(body),
-      backend.transaction(body),
-      backend.transaction(body),
-    ]);
+    const transactions = [
+      backend.transaction(() => body(0)),
+      backend.transaction(() => body(1)),
+      backend.transaction(() => body(2)),
+    ];
+
+    await started[0].promise;
+    expect(active).toBe(1);
+    gates[0].resolve();
+    await started[1].promise;
+    expect(active).toBe(1);
+    gates[1].resolve();
+    await started[2].promise;
+    expect(active).toBe(1);
+    gates[2].resolve();
+    await Promise.all(transactions);
 
     expect(peak).toBe(1);
     expect(backend.stats().committed).toBe(3);

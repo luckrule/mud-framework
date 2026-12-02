@@ -7,7 +7,7 @@ import {
   RequestCancelledError,
 } from '../shared/wire-codes.ts';
 import type { StorageBackend } from '../storage/types.ts';
-import { rejectionOf, sleep } from '../testing/common.ts';
+import { rejectionOf } from '../testing/common.ts';
 import {
   HookedCommitBackend,
   deferred,
@@ -22,6 +22,20 @@ const DEADLINE_START_MS = 1_000;
 const DEADLINE_TIMEOUT_MS = 1_000;
 const DISCARDED_FAILURE_MSG =
   'transaction failed but the request ended as a timeout or cancel';
+
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function withFakeTimers(run: () => Promise<void>): Promise<void> {
+  jest.useFakeTimers();
+  try {
+    await run();
+  } finally {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  }
+}
 
 async function withDeadlineClock(
   run: (clock: { now: number }) => Promise<void>,
@@ -234,127 +248,137 @@ describe('Dispatcher.timeout', () => {
   );
 
   test('fails the request at the timeout and invalidates later writes', async () => {
-    const backend = new MemoryStorageBackend();
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
-    const handlerDone = deferred<void>();
-    let lateWriteError = '';
+    await withFakeTimers(async () => {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      const handlerDone = deferred<void>();
+      let lateWriteError = '';
 
-    dispatcher.register(
-      'slow',
-      async (ctx) => {
-        await sleep(40);
-        try {
-          await ctx.storage.execute('INSERT 1');
-          lateWriteError = 'write was accepted';
-        } catch (error) {
-          lateWriteError =
-            error instanceof Error ? error.message : String(error);
-        }
-        handlerDone.resolve();
-        return 'late result';
-      },
-      { access: 'public' },
-    );
+      dispatcher.register(
+        'slow',
+        async (ctx) => {
+          entered.resolve();
+          await release.promise;
+          try {
+            await ctx.storage.execute('INSERT 1');
+            lateWriteError = 'write was accepted';
+          } catch (error) {
+            lateWriteError =
+              error instanceof Error ? error.message : String(error);
+          }
+          handlerDone.resolve();
+          return 'late result';
+        },
+        { access: 'public' },
+      );
 
-    const error = await rejectionOf(dispatcher.dispatch('slow', null));
-    await handlerDone.promise;
-    // The backend rolls back only after the abandoned handler returns.
-    await sleep(5);
+      const pending = dispatcher.dispatch('slow', null);
+      await entered.promise;
+      jest.advanceTimersByTime(10);
+      const error = await rejectionOf(pending);
+      release.resolve();
+      await handlerDone.promise;
+      await nextTurn();
 
-    expect(error).toBeInstanceOf(FrameworkTimeoutError);
-    expect(lateWriteError).toMatch(/expired/);
-    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      expect(lateWriteError).toMatch(/expired/);
+      expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+    });
   });
 
   test.each(['timed out', 'cancelled'] as const)(
     'does not start a queued handler after the request was %s',
     async (terminal) => {
-      const writes: string[] = [];
-      const backend = new MemoryStorageBackend({
-        capabilities: { concurrency: 'single' },
-        handler: (sql) => {
-          writes.push(sql);
-          return [];
-        },
-      });
-      const { dispatcher, lines } = quietDispatcher({
-        backend,
-        timeoutMs: 1000,
-      });
-      const entered = deferred<void>();
-      const release = deferred<void>();
-      const calls: string[] = [];
-
-      dispatcher.register(
-        'first',
-        async (ctx) => {
-          calls.push('first');
-          await ctx.storage.execute('first write');
-          entered.resolve();
-          await release.promise;
-          return 'first result';
-        },
-        { access: 'public' },
-      );
-      dispatcher.register(
-        'second',
-        async (ctx) => {
-          calls.push('second');
-          await ctx.storage.execute('second write');
-          return 'second result';
-        },
-        { access: 'public' },
-      );
-
-      const first = dispatcher.dispatch('first', null);
-      await entered.promise;
-      // Accepted while the backend slot is held; its terminal state is reached
-      // before the slot frees up.
-      const second = rejectionOf(
-        terminal === 'timed out'
-          ? dispatcher.dispatch('second', null, { timeoutMs: 10 })
-          : dispatcher.dispatch('second', null, { requestId: 'queued' }),
-      );
-      if (terminal === 'timed out') {
-        await sleep(25);
-      } else {
-        // A disconnect for the queued request: its transaction callback has not
-        // run yet, so it must not start the handler when the slot frees up.
-        expect(dispatcher.cancel('queued', 'TRANSPORT_CLOSED')).toBe(true);
-      }
-      release.resolve();
-      expect(await first).toEqual({ result: 'first result' });
-      const error = await second;
-      if (terminal === 'cancelled') {
-        await sleep(0);
-      }
-
-      // The handler must not start after its terminal state; the queued
-      // transaction still rolls back instead of committing.
-      expect(calls).toEqual(['first']);
-      expect(writes).toEqual(['first write']);
-      expect(error).toBeInstanceOf(
-        terminal === 'timed out'
-          ? FrameworkTimeoutError
-          : RequestCancelledError,
-      );
-      expect(backend.stats()).toEqual({ committed: 1, rolledBack: 1 });
-      if (terminal === 'timed out') {
-        expect(
-          parseLines(lines).filter(
-            (entry) => entry.msg === 'request timed out',
-          ),
-        ).toHaveLength(1);
-
-        // The slot is free again and the dispatcher keeps working.
-        dispatcher.register('third', async () => 'third result', {
-          access: 'public',
+      await withFakeTimers(async () => {
+        const writes: string[] = [];
+        const backend = new MemoryStorageBackend({
+          capabilities: { concurrency: 'single' },
+          handler: (sql) => {
+            writes.push(sql);
+            return [];
+          },
         });
-        expect(await dispatcher.dispatch('third', null)).toEqual({
-          result: 'third result',
+        const { dispatcher, lines } = quietDispatcher({
+          backend,
+          timeoutMs: 1000,
         });
-        expect(backend.stats()).toEqual({ committed: 2, rolledBack: 1 });
-      }
+        const entered = deferred<void>();
+        const release = deferred<void>();
+        const calls: string[] = [];
+
+        dispatcher.register(
+          'first',
+          async (ctx) => {
+            calls.push('first');
+            await ctx.storage.execute('first write');
+            entered.resolve();
+            await release.promise;
+            return 'first result';
+          },
+          { access: 'public' },
+        );
+        dispatcher.register(
+          'second',
+          async (ctx) => {
+            calls.push('second');
+            await ctx.storage.execute('second write');
+            return 'second result';
+          },
+          { access: 'public' },
+        );
+
+        const first = dispatcher.dispatch('first', null);
+        await entered.promise;
+        // Accepted while the backend slot is held; its terminal state is reached
+        // before the slot frees up.
+        const second = rejectionOf(
+          terminal === 'timed out'
+            ? dispatcher.dispatch('second', null, { timeoutMs: 10 })
+            : dispatcher.dispatch('second', null, { requestId: 'queued' }),
+        );
+        if (terminal === 'timed out') {
+          jest.advanceTimersByTime(10);
+        } else {
+          // A disconnect for the queued request: its transaction callback has not
+          // run yet, so it must not start the handler when the slot frees up.
+          expect(dispatcher.cancel('queued', 'TRANSPORT_CLOSED')).toBe(true);
+        }
+        release.resolve();
+        expect(await first).toEqual({ result: 'first result' });
+        const error = await second;
+        if (terminal === 'cancelled') {
+          await nextTurn();
+        }
+
+        // The handler must not start after its terminal state; the queued
+        // transaction still rolls back instead of committing.
+        expect(calls).toEqual(['first']);
+        expect(writes).toEqual(['first write']);
+        expect(error).toBeInstanceOf(
+          terminal === 'timed out'
+            ? FrameworkTimeoutError
+            : RequestCancelledError,
+        );
+        expect(backend.stats()).toEqual({ committed: 1, rolledBack: 1 });
+        if (terminal === 'timed out') {
+          expect(
+            parseLines(lines).filter(
+              (entry) => entry.msg === 'request timed out',
+            ),
+          ).toHaveLength(1);
+
+          // The slot is free again and the dispatcher keeps working.
+          dispatcher.register('third', async () => 'third result', {
+            access: 'public',
+          });
+          expect(await dispatcher.dispatch('third', null)).toEqual({
+            result: 'third result',
+          });
+          expect(backend.stats()).toEqual({ committed: 2, rolledBack: 1 });
+        }
+      });
     },
   );
 
@@ -462,7 +486,7 @@ describe('Dispatcher.timeout', () => {
         const error = await rejectionOf(
           dispatcher.dispatch('cancel-first', null),
         );
-        await sleep(0);
+        await nextTurn();
 
         expect(accepted).toBe(true);
         expect(error).toBeInstanceOf(RequestCancelledError);
@@ -860,7 +884,7 @@ describe('Dispatcher.timeout', () => {
     expect(dispatcher.cancel('r-first', 'TRANSPORT_CLOSED')).toBe(true);
     const error = await rejectionOf(pending);
     release.resolve();
-    await sleep(0);
+    await nextTurn();
 
     // The transaction failed only after the cancel ended the request.
     expect(error).toBeInstanceOf(RequestCancelledError);
@@ -871,26 +895,36 @@ describe('Dispatcher.timeout', () => {
   });
 
   test('uses the smaller of the configured timeout and the backend ceiling', async () => {
-    const backend = new MemoryStorageBackend({
-      capabilities: { maxTransactionDurationMs: 5 },
+    await withFakeTimers(async () => {
+      const backend = new MemoryStorageBackend({
+        capabilities: { maxTransactionDurationMs: 5 },
+      });
+      const dispatcher = new Dispatcher({ backend, timeoutMs: 10_000 });
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      dispatcher.register(
+        'slow',
+        async () => {
+          entered.resolve();
+          await release.promise;
+          return 'late';
+        },
+        { access: 'public' },
+      );
+
+      const pending = dispatcher.dispatch('slow', null);
+      await entered.promise;
+      jest.advanceTimersByTime(5);
+      const error = await rejectionOf(pending);
+      release.resolve();
+      await nextTurn();
+
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      if (error instanceof FrameworkTimeoutError) {
+        expect(error.timeoutMs).toBe(5);
+        expect(error.code).toBe('FRAMEWORK_TIMEOUT');
+      }
     });
-    const dispatcher = new Dispatcher({ backend, timeoutMs: 10_000 });
-    dispatcher.register(
-      'slow',
-      async () => {
-        await sleep(50);
-        return 'late';
-      },
-      { access: 'public' },
-    );
-
-    const error = await rejectionOf(dispatcher.dispatch('slow', null));
-
-    expect(error).toBeInstanceOf(FrameworkTimeoutError);
-    if (error instanceof FrameworkTimeoutError) {
-      expect(error.timeoutMs).toBe(5);
-      expect(error.code).toBe('FRAMEWORK_TIMEOUT');
-    }
   });
 
   test('rejects a non-finite or non-positive timeout', () => {
@@ -937,130 +971,171 @@ describe('Dispatcher.timeout', () => {
   });
 
   test('logs a timeout at warn with the effective timeout', async () => {
-    const backend = new MemoryStorageBackend({
-      capabilities: { maxTransactionDurationMs: 5 },
-    });
-    const lines: string[] = [];
-    const { dispatcher } = quietDispatcher(
-      { backend, timeoutMs: 10_000 },
-      lines,
-    );
-    dispatcher.register(
-      'slow',
-      async () => {
-        await sleep(40);
-        return 'late';
-      },
-      { access: 'public' },
-    );
+    await withFakeTimers(async () => {
+      const backend = new MemoryStorageBackend({
+        capabilities: { maxTransactionDurationMs: 5 },
+      });
+      const lines: string[] = [];
+      const { dispatcher } = quietDispatcher(
+        { backend, timeoutMs: 10_000 },
+        lines,
+      );
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      dispatcher.register(
+        'slow',
+        async () => {
+          entered.resolve();
+          await release.promise;
+          return 'late';
+        },
+        { access: 'public' },
+      );
 
-    await rejectionOf(dispatcher.dispatch('slow', null, { requestId: 'r1' }));
+      const pending = dispatcher.dispatch('slow', null, { requestId: 'r1' });
+      await entered.promise;
+      jest.advanceTimersByTime(5);
+      await rejectionOf(pending);
+      release.resolve();
+      await nextTurn();
 
-    const timedOut = parseLines(lines).filter(
-      (entry) => entry.msg === 'request timed out',
-    );
-    expect(timedOut).toHaveLength(1);
-    expect(timedOut[0]).toMatchObject({
-      level: 'warn',
-      requestId: 'r1',
-      method: 'slow',
-      timeoutMs: 5,
+      const timedOut = parseLines(lines).filter(
+        (entry) => entry.msg === 'request timed out',
+      );
+      expect(timedOut).toHaveLength(1);
+      expect(timedOut[0]).toMatchObject({
+        level: 'warn',
+        requestId: 'r1',
+        method: 'slow',
+        timeoutMs: 5,
+      });
     });
   });
 
   test('FrameworkTimeoutError carries the id that was actually used', async () => {
-    const backend = new MemoryStorageBackend();
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
-    dispatcher.register(
-      'slow',
-      async () => {
-        await sleep(40);
-        return 'late';
-      },
-      { access: 'public' },
-    );
+    await withFakeTimers(async () => {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      dispatcher.register(
+        'slow',
+        async () => {
+          entered.resolve();
+          await release.promise;
+          return 'late';
+        },
+        { access: 'public' },
+      );
 
-    const error = await rejectionOf(
-      dispatcher.dispatch('slow', null, { requestId: 'given-id' }),
-    );
+      const pending = dispatcher.dispatch('slow', null, {
+        requestId: 'given-id',
+      });
+      await entered.promise;
+      jest.advanceTimersByTime(10);
+      const error = await rejectionOf(pending);
+      release.resolve();
+      await nextTurn();
 
-    expect(error).toBeInstanceOf(FrameworkTimeoutError);
-    if (error instanceof FrameworkTimeoutError) {
-      expect(error.requestId).toBe('given-id');
-    }
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      if (error instanceof FrameworkTimeoutError) {
+        expect(error.requestId).toBe('given-id');
+      }
+    });
   });
 
   test('meta.timeoutMs tightens the effective timeout', async () => {
-    const backend = new MemoryStorageBackend();
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10_000 });
-    dispatcher.register(
-      'slow',
-      async () => {
-        await sleep(60);
-        return 'late';
-      },
-      { access: 'public' },
-    );
+    await withFakeTimers(async () => {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10_000 });
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      dispatcher.register(
+        'slow',
+        async () => {
+          entered.resolve();
+          await release.promise;
+          return 'late';
+        },
+        { access: 'public' },
+      );
 
-    const error = await rejectionOf(
-      dispatcher.dispatch('slow', null, { timeoutMs: 10 }),
-    );
+      const pending = dispatcher.dispatch('slow', null, { timeoutMs: 10 });
+      await entered.promise;
+      jest.advanceTimersByTime(10);
+      const error = await rejectionOf(pending);
+      release.resolve();
+      await nextTurn();
 
-    expect(error).toBeInstanceOf(FrameworkTimeoutError);
-    if (error instanceof FrameworkTimeoutError) {
-      expect(error.timeoutMs).toBe(10);
-    }
-    await sleep(60);
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      if (error instanceof FrameworkTimeoutError) {
+        expect(error.timeoutMs).toBe(10);
+      }
+    });
   });
 
   test('meta.timeoutMs can never relax the configured ceiling', async () => {
-    const backend = new MemoryStorageBackend({
-      capabilities: { maxTransactionDurationMs: 10_000 },
+    await withFakeTimers(async () => {
+      const backend = new MemoryStorageBackend({
+        capabilities: { maxTransactionDurationMs: 10_000 },
+      });
+      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 15 });
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      dispatcher.register(
+        'slow',
+        async () => {
+          entered.resolve();
+          await release.promise;
+          return 'late';
+        },
+        { access: 'public' },
+      );
+
+      // The override is far above the configured ceiling; the smaller value wins.
+      const pending = dispatcher.dispatch('slow', null, { timeoutMs: 10_000 });
+      await entered.promise;
+      jest.advanceTimersByTime(15);
+      const error = await rejectionOf(pending);
+      release.resolve();
+      await nextTurn();
+
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      if (error instanceof FrameworkTimeoutError) {
+        expect(error.timeoutMs).toBe(15);
+      }
     });
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 15 });
-    dispatcher.register(
-      'slow',
-      async () => {
-        await sleep(60);
-        return 'late';
-      },
-      { access: 'public' },
-    );
-
-    // The override is far above the configured ceiling; the smaller value wins.
-    const error = await rejectionOf(
-      dispatcher.dispatch('slow', null, { timeoutMs: 10_000 }),
-    );
-
-    expect(error).toBeInstanceOf(FrameworkTimeoutError);
-    if (error instanceof FrameworkTimeoutError) {
-      expect(error.timeoutMs).toBe(15);
-    }
-    await sleep(60);
   });
 
   test('meta.timeoutMs is also bounded by the backend ceiling', async () => {
-    const backend = new MemoryStorageBackend({
-      capabilities: { maxTransactionDurationMs: 5 },
+    await withFakeTimers(async () => {
+      const backend = new MemoryStorageBackend({
+        capabilities: { maxTransactionDurationMs: 5 },
+      });
+      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10_000 });
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      dispatcher.register(
+        'slow',
+        async () => {
+          entered.resolve();
+          await release.promise;
+          return 'late';
+        },
+        { access: 'public' },
+      );
+
+      const pending = dispatcher.dispatch('slow', null, { timeoutMs: 500 });
+      await entered.promise;
+      jest.advanceTimersByTime(5);
+      const error = await rejectionOf(pending);
+      release.resolve();
+      await nextTurn();
+
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      if (error instanceof FrameworkTimeoutError) {
+        expect(error.timeoutMs).toBe(5);
+      }
     });
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10_000 });
-    dispatcher.register(
-      'slow',
-      async () => {
-        await sleep(40);
-        return 'late';
-      },
-      { access: 'public' },
-    );
-
-    const error = await rejectionOf(
-      dispatcher.dispatch('slow', null, { timeoutMs: 500 }),
-    );
-
-    expect(error).toBeInstanceOf(FrameworkTimeoutError);
-    if (error instanceof FrameworkTimeoutError) {
-      expect(error.timeoutMs).toBe(5);
-    }
-    await sleep(40);
   });
 });

@@ -1,7 +1,7 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 
 import { FrameworkTimeoutError } from '../shared/wire-codes.ts';
-import { rejectionOf, sleep } from '../testing/common.ts';
+import { rejectionOf } from '../testing/common.ts';
 import { deferred, quietDispatcher } from '../testing/dispatcher.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 
@@ -28,30 +28,42 @@ describe('Dispatcher.abortSignal', () => {
   });
 
   test('aborts with a timeout reason when the request times out', async () => {
-    const backend = new MemoryStorageBackend();
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
-    let aborted = false;
-    let reason: unknown;
-    const handlerDone = deferred<void>();
+    jest.useFakeTimers();
+    try {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      let aborted = false;
+      let reason: unknown;
+      const handlerDone = deferred<void>();
 
-    dispatcher.register(
-      'slow',
-      async (ctx) => {
-        await sleep(40);
-        aborted = ctx.signal.aborted;
-        reason = ctx.signal.reason;
-        handlerDone.resolve();
-        return 'late';
-      },
-      { access: 'public' },
-    );
+      dispatcher.register(
+        'slow',
+        async (ctx) => {
+          entered.resolve();
+          await release.promise;
+          aborted = ctx.signal.aborted;
+          reason = ctx.signal.reason;
+          handlerDone.resolve();
+          return 'late';
+        },
+        { access: 'public' },
+      );
 
-    const error = await rejectionOf(dispatcher.dispatch('slow', null));
-    await handlerDone.promise;
+      const pending = dispatcher.dispatch('slow', null);
+      await entered.promise;
+      jest.advanceTimersByTime(10);
+      const error = await rejectionOf(pending);
+      release.resolve();
+      await handlerDone.promise;
 
-    expect(error).toBeInstanceOf(FrameworkTimeoutError);
-    expect(aborted).toBe(true);
-    expect(reason).toBe('timeout');
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      expect(aborted).toBe(true);
+      expect(reason).toBe('timeout');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('aborts with the caller code as the reason on cancel', async () => {
@@ -59,6 +71,7 @@ describe('Dispatcher.abortSignal', () => {
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
     const entered = deferred<void>();
     const release = deferred<void>();
+    const handlerDone = deferred<void>();
     let aborted = false;
     let reason: unknown;
 
@@ -69,6 +82,7 @@ describe('Dispatcher.abortSignal', () => {
         await release.promise;
         aborted = ctx.signal.aborted;
         reason = ctx.signal.reason;
+        handlerDone.resolve();
         return 'late';
       },
       { access: 'public' },
@@ -79,7 +93,7 @@ describe('Dispatcher.abortSignal', () => {
     expect(dispatcher.cancel('r1', 'TRANSPORT_CLOSED')).toBe(true);
     await rejectionOf(pending);
     release.resolve();
-    await sleep(5);
+    await handlerDone.promise;
 
     expect(aborted).toBe(true);
     expect(reason).toBe('TRANSPORT_CLOSED');

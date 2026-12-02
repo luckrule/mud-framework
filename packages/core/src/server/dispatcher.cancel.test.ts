@@ -1,12 +1,12 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 
 import {
   FrameworkTimeoutError,
   RequestCancelledError,
 } from '../shared/wire-codes.ts';
-import { rejectionOf, sleep, tick } from '../testing/common.ts';
+import { rejectionOf } from '../testing/common.ts';
 import {
-  SlowCommitBackend,
+  HookedCommitBackend,
   afterMicrotasks,
   deferred,
   parseLines,
@@ -14,6 +14,10 @@ import {
 } from '../testing/dispatcher.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import type { DispatchResult } from './dispatcher.ts';
+
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
 /** A dispatch's settlement as one comparable value. */
 async function settlementOf(
@@ -34,6 +38,7 @@ describe('Dispatcher.cancel', () => {
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
     const entered = deferred<void>();
     const release = deferred<void>();
+    const handlerDone = deferred<void>();
     let writeError = '';
 
     dispatcher.register(
@@ -47,6 +52,7 @@ describe('Dispatcher.cancel', () => {
         } catch (error) {
           writeError = error instanceof Error ? error.message : String(error);
         }
+        handlerDone.resolve();
         return 'late result';
       },
       { access: 'public' },
@@ -58,7 +64,8 @@ describe('Dispatcher.cancel', () => {
     const error = await rejectionOf(pending);
     release.resolve();
     // The rollback happens only when the abandoned handler returns.
-    await sleep(5);
+    await handlerDone.promise;
+    await nextTurn();
 
     expect(error).toBeInstanceOf(RequestCancelledError);
     if (error instanceof RequestCancelledError) {
@@ -75,12 +82,14 @@ describe('Dispatcher.cancel', () => {
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 }, lines);
     const entered = deferred<void>();
     const release = deferred<void>();
+    const handlerDone = deferred<void>();
 
     dispatcher.register(
       'slow',
       async () => {
         entered.resolve();
         await release.promise;
+        handlerDone.resolve();
         return 'late';
       },
       { access: 'public' },
@@ -92,7 +101,7 @@ describe('Dispatcher.cancel', () => {
 
     const error = await rejectionOf(pending);
     release.resolve();
-    await sleep(5);
+    await handlerDone.promise;
 
     expect(error).toBeInstanceOf(RequestCancelledError);
     const cancelled = parseLines(lines).filter(
@@ -128,6 +137,7 @@ describe('Dispatcher.cancel', () => {
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
     const entered = deferred<void>();
     const release = deferred<void>();
+    const handlerDone = deferred<void>();
 
     dispatcher.register(
       'write-then-return',
@@ -135,6 +145,7 @@ describe('Dispatcher.cancel', () => {
         await ctx.storage.execute('INSERT 1');
         entered.resolve();
         await release.promise;
+        handlerDone.resolve();
         return 'looks successful';
       },
       { access: 'public' },
@@ -148,7 +159,8 @@ describe('Dispatcher.cancel', () => {
     release.resolve();
 
     const error = await rejectionOf(pending);
-    await sleep(5);
+    await handlerDone.promise;
+    await nextTurn();
 
     expect(error).toBeInstanceOf(RequestCancelledError);
     // The write happened before the cancel, but the commit must not.
@@ -156,33 +168,22 @@ describe('Dispatcher.cancel', () => {
   });
 
   test('logs CANCEL_LOST_TO_COMMIT when the cancel lands after the handler returned', async () => {
-    const backend = new SlowCommitBackend();
+    let accepted: boolean | undefined;
+    const backend = new HookedCommitBackend(() => {
+      accepted = dispatcher.cancel('r-commit', 'FRAMEWORK_TIMEOUT');
+    });
     const lines: string[] = [];
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 }, lines);
-    let accepted: boolean | undefined;
-
-    dispatcher.register(
-      'quick',
-      async () => {
-        // Runs before the backend's COMMIT timer, so the cancel lands in the
-        // window where the handler is done but the transaction is not.
-        setTimeout(() => {
-          accepted = dispatcher.cancel('r-commit', 'FRAMEWORK_TIMEOUT');
-        }, 0);
-        return 'ok';
-      },
-      { access: 'public' },
-    );
+    dispatcher.register('quick', async () => 'ok', { access: 'public' });
 
     const error = await rejectionOf(
       dispatcher.dispatch('quick', null, { requestId: 'r-commit' }),
     );
-    await sleep(10);
+    await nextTurn();
 
     expect(error).toBeInstanceOf(RequestCancelledError);
     expect(accepted).toBe(true);
-    // The commit is real, and the log must say so: a rollback and a commit used
-    // to be indistinguishable from the log alone.
+    // The commit is real, and the log must distinguish it from a rollback.
     expect(backend.stats()).toEqual({ committed: 1, rolledBack: 0 });
     const lost = parseLines(lines).filter(
       (entry) => entry.code === 'CANCEL_LOST_TO_COMMIT',
@@ -230,7 +231,7 @@ describe('Dispatcher.cancel', () => {
           connectionId: 'conn-1',
         }),
       );
-      await tick();
+      await nextTurn();
       if (accepted === undefined) {
         throw new Error(`the cancel at hop ${hops} never ran`);
       }
@@ -275,7 +276,7 @@ describe('Dispatcher.cancel', () => {
   });
 
   test('logs nothing when the transaction commits before any cancel', async () => {
-    const backend = new SlowCommitBackend();
+    const backend = new HookedCommitBackend(() => undefined);
     const lines: string[] = [];
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 }, lines);
 
@@ -284,7 +285,7 @@ describe('Dispatcher.cancel', () => {
     });
 
     await dispatcher.dispatch('quick', null, { requestId: 'r-plain' });
-    await sleep(10);
+    await nextTurn();
 
     expect(backend.stats()).toEqual({ committed: 1, rolledBack: 0 });
     expect(
@@ -295,43 +296,49 @@ describe('Dispatcher.cancel', () => {
   });
 
   test('a timeout from an earlier dispatch of the same id cannot evict the later one', async () => {
-    const backend = new MemoryStorageBackend();
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
-    const firstEntered = deferred<void>();
-    const secondEntered = deferred<void>();
-    const release = deferred<void>();
-    let calls = 0;
+    jest.useFakeTimers();
+    try {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
+      const firstEntered = deferred<void>();
+      const secondEntered = deferred<void>();
+      const release = deferred<void>();
+      let calls = 0;
 
-    dispatcher.register(
-      'slow',
-      async () => {
-        calls += 1;
-        (calls === 1 ? firstEntered : secondEntered).resolve();
-        await release.promise;
-        return calls;
-      },
-      { access: 'public' },
-    );
+      dispatcher.register(
+        'slow',
+        async () => {
+          calls += 1;
+          (calls === 1 ? firstEntered : secondEntered).resolve();
+          await release.promise;
+          return calls;
+        },
+        { access: 'public' },
+      );
 
-    // Same id twice: the second `set` overwrites the first's map entry.
-    const first = dispatcher.dispatch('slow', null, {
-      requestId: 'X',
-      timeoutMs: 15,
-    });
-    await firstEntered.promise;
-    const second = dispatcher.dispatch('slow', null, { requestId: 'X' });
-    await secondEntered.promise;
+      // Same id twice: the second `set` overwrites the first's map entry.
+      const first = dispatcher.dispatch('slow', null, {
+        requestId: 'X',
+        timeoutMs: 15,
+      });
+      await firstEntered.promise;
+      const second = dispatcher.dispatch('slow', null, { requestId: 'X' });
+      await secondEntered.promise;
 
-    // The first's timer fires while the second is still running. Deleting the
-    // entry unconditionally would leave the second uncancellable.
-    const firstError = await rejectionOf(first);
-    expect(firstError).toBeInstanceOf(FrameworkTimeoutError);
+      // The first's timer fires while the second is still running. Deleting the
+      // entry unconditionally would leave the second uncancellable.
+      jest.advanceTimersByTime(15);
+      const firstError = await rejectionOf(first);
+      expect(firstError).toBeInstanceOf(FrameworkTimeoutError);
 
-    expect(dispatcher.cancel('X', 'TRANSPORT_CLOSED')).toBe(true);
-    release.resolve();
-    const secondError = await rejectionOf(second);
+      expect(dispatcher.cancel('X', 'TRANSPORT_CLOSED')).toBe(true);
+      release.resolve();
+      const secondError = await rejectionOf(second);
 
-    expect(secondError).toBeInstanceOf(RequestCancelledError);
+      expect(secondError).toBeInstanceOf(RequestCancelledError);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('a second cancel is a no-op and does not throw', async () => {
@@ -339,12 +346,14 @@ describe('Dispatcher.cancel', () => {
     const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
     const entered = deferred<void>();
     const release = deferred<void>();
+    const handlerDone = deferred<void>();
 
     dispatcher.register(
       'slow',
       async () => {
         entered.resolve();
         await release.promise;
+        handlerDone.resolve();
         return 'late';
       },
       { access: 'public' },
@@ -358,6 +367,6 @@ describe('Dispatcher.cancel', () => {
 
     await rejectionOf(pending);
     release.resolve();
-    await sleep(5);
+    await handlerDone.promise;
   });
 });
