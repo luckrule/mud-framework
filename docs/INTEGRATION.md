@@ -7,7 +7,7 @@
 - Portal 组合 `Transport`、`IpcExecutor({spawn})` 与 `ConnectionLayer`；Server 调用 `runServerProcess({createBackend, extensions})`，每个 OS 进程只调用一次。
 - `spawnBunServer` 只兼容 Bun 子进程；使用裸命令名时，部署环境的 `PATH` 必须包含 Bun。
 - 目录、schema、迁移与种子在 Server 的 `createBackend` 中完成，不在 Portal 或 prepared 阶段执行；初始化失败时应用关闭已打开的后端。
-- `createBackend(context)` 与 Extension 的 `register(registrar, context)` 共用一个 `context.signal`。启动中的 `shutdown`、链路断开或父进程丢失在接管启动的同一轮 abort 它，`reason` 为 `ServerStartupAbortedError`（`code` 为 `SERVER_STARTUP_ABORTED`，`trigger` 为 `shutdown`、`channel-closed` 或 `parent-gone`）。signal 只覆盖启动：ready 之后的停止与启动失败都不 abort 它，运行期关闭由排空与 `backend.close()` 负责，绑在 signal 上的资源不会在排空中途被拆。应用在 signal 上注册的 abort 监听器不得抛错：抛出的异常不会到达 `abort()` 的调用方，而是按未捕获异常处理；未安装 `uncaughtException` 处理器时，Server 进程默认以退出码 1 退出，关闭流程走不完。
+- `createBackend(context)` 与 Extension 的 `register(registrar, context)` 共用一个 `context.signal`。启动中的 `shutdown`、链路断开或父进程丢失在接管启动的同一轮 abort 它，`reason` 为 `ServerStartupAbortedError`（`code` 为 `SERVER_STARTUP_ABORTED`，`trigger` 为 `shutdown`、`channel-closed` 或 `parent-gone`）。signal 只覆盖启动：ready 之后的停止与启动失败都不 abort 它，运行期关闭由排空与 `backend.close()` 负责，绑在 signal 上的资源不会在排空中途被拆。应用在 signal 上注册的 abort 监听器不得抛错：抛出的异常按未捕获异常处理；未安装 `uncaughtException` 处理器时，Server 进程以退出码 1 退出。该轮内关闭可能已发出 `closed`，也可能被截断；框架不保证抛错后的关闭完整，入口或父进程可能同时观察到 `closed` 与退出码 1。
 - `runServerProcess` 正常关闭时 resolve，启动失败或在进入关闭前发生 IPC 链路断开、IPC `onMessage` handler 同步抛错时 reject；关闭中的再次故障不覆盖原关闭结局。Server 入口在有界清理完成后将失败映射为退出码 1，不依赖未捕获异常退出。
 - 子进程 stdout、stderr 默认继承 Portal 对应流，框架默认日志写 stdout；要求纯结构化输出的装配须分离应用裸输出与日志流。
 - `stderrTailLines` 捕获并转发子进程 stderr 尾部，尾部只经 `SpawnedServer.stderrTail()` 与切换失败详情提供诊断，不参与退出确认；`exited` 与 `lastExit()` 只报告退出状态。每行只保留前 2000 个码点。转发尽力而为：Portal stderr 写失败只停止转发，不改变 Portal 的退出码与退出观测。
