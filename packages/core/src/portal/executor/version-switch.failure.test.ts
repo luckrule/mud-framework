@@ -4,14 +4,13 @@ import { EXIT_WAIT_TIMEOUT_MS } from '../../shared/budget.ts';
 import { rejectionOf } from '../../testing/common.ts';
 import {
   flushMicrotasks,
-  flushTicks,
   readyMessage,
   request,
   requestIds,
   serverAt,
   started,
   successMessage,
-  waitFor,
+  flushUntil,
 } from '../../testing/ipc-executor.ts';
 import { isServerSwitchError, ServerSwitchError } from './switch-failure.ts';
 import type { SwitchFailureDetails } from './switch-failure.ts';
@@ -33,35 +32,43 @@ async function failureDetails(
   return error.details;
 }
 
+async function advanceTimersByTime(ms: number): Promise<void> {
+  await flushMicrotasks();
+  jest.advanceTimersByTime(ms);
+  await flushMicrotasks();
+}
+
 describe('switchTo failure details', () => {
   test('reports the failure before the old server was touched as still serving', async () => {
+    jest.useFakeTimers();
     const h = switchable();
-    const old = await started(h);
-
-    const details = await failureDetails(
-      h.executor.switchTo({
+    try {
+      const old = await started(h);
+      const switching = h.executor.switchTo({
         spawn: () =>
           h.makeServer({
             silentOnHello: true,
             closeChannelOnExit: true,
           }),
-      }),
-    );
+      });
+      await flushMicrotasks();
+      await advanceTimersByTime(500);
+      const details = await failureDetails(switching);
 
-    // `startTimeoutMs` in `switchable` is 500ms; this path must not wait for it
-    // to distinguish anything, it just records where it stopped.
-    expect(details.stage).toBe('preparing');
-    expect(details.previousServing).toBe(true);
-    expect(details.rolledBack).toBe(false);
-    expect(details.promoted).toBe(false);
-    expect(details.pendingExits).toBe(1);
+      expect(details.stage).toBe('preparing');
+      expect(details.previousServing).toBe(true);
+      expect(details.rolledBack).toBe(false);
+      expect(details.promoted).toBe(false);
+      expect(details.pendingExits).toBe(1);
 
-    // The structured view matches the behaviour the tests already assert.
-    expect(old.killCount).toBe(0);
-    const outcome = h.executor.execute(request({ requestId: 'after' }));
-    old.send(successMessage('after', 'still-old'));
-    expect(await outcome).toEqual({ ok: true, result: 'still-old' });
-    await h.executor.close();
+      expect(old.killCount).toBe(0);
+      const outcome = h.executor.execute(request({ requestId: 'after' }));
+      old.send(successMessage('after', 'still-old'));
+      expect(await outcome).toEqual({ ok: true, result: 'still-old' });
+      await h.executor.close();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('counts an unactivated replacement with an unconfirmed exit when recovery becomes blocked', async () => {
@@ -110,6 +117,7 @@ describe('switchTo failure details', () => {
         }
         await h.executor.close();
       } finally {
+        jest.clearAllTimers();
         jest.useRealTimers();
       }
     }
@@ -163,41 +171,48 @@ describe('switchTo failure details', () => {
         }
         await h.executor.close();
       } finally {
+        jest.clearAllTimers();
         jest.useRealTimers();
       }
     }
   });
 
   test('reports the failure after the old server retired as rolled back', async () => {
-    const h = switchable({ startTimeoutMs: 40 });
-    await started(h);
-
-    const details = await failureDetails(
-      h.executor.switchTo({
+    jest.useFakeTimers();
+    const h = switchable({ startTimeoutMs: 40, restartBackoffMs: 1 });
+    try {
+      await started(h);
+      const switching = h.executor.switchTo({
         spawn: () =>
           h.makeServer({
             readyOnActivate: false,
             closeChannelOnExit: true,
           }),
-      }),
-    );
+      });
+      await flushMicrotasks();
+      await advanceTimersByTime(40);
+      const details = await failureDetails(switching);
 
-    expect(details.stage).toBe('activating');
-    expect(details.previousServing).toBe(false);
-    expect(details.rolledBack).toBe(true);
-    expect(details.promoted).toBe(false);
-    expect(details.pendingExits).toBe(0);
+      expect(details.stage).toBe('activating');
+      expect(details.previousServing).toBe(false);
+      expect(details.rolledBack).toBe(true);
+      expect(details.promoted).toBe(false);
+      expect(details.pendingExits).toBe(0);
 
-    // The rollback really happened: a third process takes over and serves.
-    await waitFor(() => h.servers.length === 3);
-    const restarted = serverAt(h, 2);
-    restarted.send(readyMessage());
-    const outcome = h.executor.execute(request({ requestId: 'after' }));
-    await flushTicks();
-    expect(requestIds(restarted)).toContain('after');
-    restarted.send(successMessage('after', 'rolled-back'));
-    expect(await outcome).toEqual({ ok: true, result: 'rolled-back' });
-    await h.executor.close();
+      await flushMicrotasks();
+      await advanceTimersByTime(1);
+      await flushUntil(() => h.servers.length === 3);
+      const restarted = serverAt(h, 2);
+      restarted.send(readyMessage());
+      const outcome = h.executor.execute(request({ requestId: 'after' }));
+      await flushMicrotasks();
+      expect(requestIds(restarted)).toContain('after');
+      restarted.send(successMessage('after', 'rolled-back'));
+      expect(await outcome).toEqual({ ok: true, result: 'rolled-back' });
+      await h.executor.close();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('reports the switch as neither serving nor rolled back when close() aborts it', async () => {
@@ -219,21 +234,24 @@ describe('switchTo failure details', () => {
   });
 
   test('keeps the message text the failure had before the fields existed', async () => {
-    // The structured fields are additive: a caller that matches the message
-    // must not have to change, and the error is still an Error.
+    jest.useFakeTimers();
     const h = switchable();
-    await started(h);
-
-    const error = await rejectionOf(
-      h.executor.switchTo({
+    try {
+      await started(h);
+      const switching = h.executor.switchTo({
         spawn: () => labelledServer(h, 'new', { silentOnHello: true }),
-      }),
-    );
+      });
+      await flushMicrotasks();
+      await advanceTimersByTime(500);
+      const error = await rejectionOf(switching);
 
-    expect(error).toBeInstanceOf(ServerSwitchError);
-    expect(error).toBeInstanceOf(Error);
-    expect(error.message).toMatch(/did not prepare/);
-    await h.executor.close();
+      expect(error).toBeInstanceOf(ServerSwitchError);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toMatch(/did not prepare/);
+      await h.executor.close();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('documents pendingExits as a settlement snapshot of the whole executor slot', async () => {
