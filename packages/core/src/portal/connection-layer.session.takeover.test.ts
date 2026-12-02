@@ -1,11 +1,18 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 
-import { sleep } from '../testing/common.ts';
 import {
   harness,
   lastFrame,
   sessionHarness,
 } from '../testing/connection-layer.ts';
+
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+afterEach(() => {
+  jest.useRealTimers();
+});
 
 describe('ConnectionLayer session routing', () => {
   test('a displaced connection sends new requests without the session held by its successor', async () => {
@@ -94,7 +101,7 @@ describe('ConnectionLayer session routing', () => {
     const next = transport.receive('c3', '{"id":"5","method":"identity"}');
 
     try {
-      await sleep(10);
+      await nextTurn();
       expect(started).toEqual([]);
     } finally {
       release.resolve();
@@ -194,7 +201,7 @@ describe('ConnectionLayer session routing', () => {
     transport.connect('c1');
     await transport.receive('c1', '{"id":"1","method":"bind"}');
     const hanging = transport.receive('c1', '{"id":"2","method":"hang"}');
-    await sleep(0);
+    await nextTurn();
     expect(controlled.started).toEqual(['bind', 'hang']);
 
     // The binding request itself is not delayed: it already executed, and its
@@ -208,7 +215,7 @@ describe('ConnectionLayer session routing', () => {
     });
 
     const next = transport.receive('c2', '{"id":"4","method":"next"}');
-    await sleep(10);
+    await nextTurn();
     // The new connection's next request must not start while the
     // old connection still has work without a terminal state.
     expect(controlled.started).toEqual(['bind', 'hang', 'bind']);
@@ -234,7 +241,7 @@ describe('ConnectionLayer session routing', () => {
     transport.connect('c2');
     await transport.receive('c2', '{"id":"2","method":"bind"}');
     const hanging = transport.receive('c2', '{"id":"3","method":"hang"}');
-    await sleep(0);
+    await nextTurn();
 
     // c1 binding s1 again is a reconnect from c1's side, not an idempotent
     // rebind of its own route: it must be gated on c2, which still has work.
@@ -246,7 +253,7 @@ describe('ConnectionLayer session routing', () => {
     ).toHaveLength(2);
 
     const next = transport.receive('c1', '{"id":"5","method":"next"}');
-    await sleep(10);
+    await nextTurn();
     expect(controlled.started).not.toContain('next');
 
     controlled.release();
@@ -256,6 +263,7 @@ describe('ConnectionLayer session routing', () => {
   });
 
   test('waits for framework timeout rather than an uncooperative handler return', async () => {
+    jest.useFakeTimers();
     const { transport, dispatcher, layer } = await harness({ timeoutMs: 60 });
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -289,7 +297,9 @@ describe('ConnectionLayer session routing', () => {
     await transport.receive('c2', '{"id":"3","method":"bind"}');
 
     try {
-      await transport.receive('c2', '{"id":"4","method":"next"}');
+      const next = transport.receive('c2', '{"id":"4","method":"next"}');
+      jest.advanceTimersByTime(60);
+      await next;
       await hanging;
       expect(lastFrame(transport, 'c1').error).toMatchObject({
         code: 'FRAMEWORK_TIMEOUT',
@@ -344,7 +354,7 @@ describe('ConnectionLayer session routing', () => {
     const next = transport.receive('c3', '{"id":"5","method":"next"}');
 
     try {
-      await sleep(10);
+      await nextTurn();
       expect(nextStarted).toBe(false);
       release.resolve();
       await Promise.all([holding, next]);
@@ -440,7 +450,7 @@ describe('ConnectionLayer session routing', () => {
     // The take-over changed only the route: c2's unfinished request still gates
     // the Session, so c1's next request must wait for it.
     const next = transport.receive('c1', '{"id":"4","method":"identity"}');
-    await sleep(10);
+    await nextTurn();
     expect(started).toEqual([]);
 
     releaseHold.resolve();

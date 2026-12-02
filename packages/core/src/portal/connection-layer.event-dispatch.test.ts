@@ -1,7 +1,7 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
 
 import type { ServerEvent } from '../shared/events.ts';
-import { parseFrame, sleep, tick } from '../testing/common.ts';
+import { parseFrame } from '../testing/common.ts';
 import {
   controlledExecutor,
   deliverEvent,
@@ -63,6 +63,19 @@ function sendFailures(
   return lines.filter((line) => line.code === 'TRANSPORT_SEND_FAILED');
 }
 
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+beforeEach(() => {
+  jest.useFakeTimers();
+});
+
+afterEach(() => {
+  jest.clearAllTimers();
+  jest.useRealTimers();
+});
+
 describe('ConnectionLayer event dispatch under load', () => {
   test('drops every queued frame when its connection closes and keeps the accounting exact', async () => {
     const h = sessionHarness();
@@ -76,13 +89,13 @@ describe('ConnectionLayer event dispatch under load', () => {
     h.deliver(event({ eventId: 'e:2' }));
     h.deliver(event({ eventId: 'e:3' }));
     await held.entered;
-    await tick();
+    await nextTurn();
     expect(h.layer.health().eventBacklog).toMatchObject({ frames: 4 });
 
     // The queued frames die with the connection; the writing frame is not
     // interrupted (it may already be on the wire).
     await h.transport.disconnect('c1');
-    await tick();
+    await nextTurn();
 
     expect(
       eventFrames(h.transport, 'c1').map((frame) => frame.eventId),
@@ -107,8 +120,8 @@ describe('ConnectionLayer event dispatch under load', () => {
     });
 
     held.release();
-    await tick();
-    await tick();
+    await nextTurn();
+    await nextTurn();
     // One frame accounted for exactly once, released exactly once.
     expect(h.layer.health().eventBacklog).toEqual({
       connections: 0,
@@ -125,7 +138,7 @@ describe('ConnectionLayer event dispatch under load', () => {
         targets: [{ kind: 'connection', connectionId: 'c2' }],
       }),
     );
-    await tick();
+    await nextTurn();
     expect(
       eventFrames(h.transport, 'c2').map((frame) => frame.eventId),
     ).toEqual(['e:9']);
@@ -137,17 +150,17 @@ describe('ConnectionLayer event dispatch under load', () => {
     h.transport.connect('c1');
     await h.transport.receive('c1', '{"id":"1","method":"bind"}');
     const hanging = h.transport.receive('c1', '{"id":"2","method":"hang"}');
-    await sleep(0);
+    await nextTurn();
 
     // se:0 parks in c1's connection queue behind the hung request and holds
     // the Session's serial slot; se:1 waits in the Session queue behind it.
     h.deliver(sessionEvent('se:0', 'first'));
     h.deliver(sessionEvent('se:1', 'second'));
-    await tick();
+    await nextTurn();
     expect(h.layer.health().eventBacklog).toMatchObject({ frames: 2 });
 
     await h.transport.disconnect('c1');
-    await tick();
+    await nextTurn();
 
     const drops = dropLines(h.logs());
     expect(drops).toHaveLength(2);
@@ -169,14 +182,14 @@ describe('ConnectionLayer event dispatch under load', () => {
     h.transport.connect('c2');
     await h.transport.receive('c2', '{"id":"3","method":"bind"}');
     h.deliver(sessionEvent('se:2', 'next'));
-    await tick();
+    await nextTurn();
     expect(
       eventFrames(h.transport, 'c2').map((frame) => frame.eventId),
     ).toEqual(['se:2']);
 
     h.controlled.release();
     await hanging;
-    await tick();
+    await nextTurn();
   });
 
   test('bounds each stuck write at its own deadline across an idle gap', async () => {
@@ -187,7 +200,8 @@ describe('ConnectionLayer event dispatch under load', () => {
     const first = h.transport.holdSends('c1');
     h.deliver(event({ eventId: 'e:0' }));
     await first.entered;
-    await sleep(45);
+    jest.advanceTimersByTime(45);
+    await nextTurn();
     // The writer drained after the verdict: an idle gap sits between the two
     // writes, so the second verdict cannot come from the first write's timer.
     expect(sendFailures(h.logs())).toHaveLength(1);
@@ -195,7 +209,8 @@ describe('ConnectionLayer event dispatch under load', () => {
     const second = h.transport.holdSends('c1');
     h.deliver(event({ eventId: 'e:1' }));
     await second.entered;
-    await sleep(45);
+    jest.advanceTimersByTime(45);
+    await nextTurn();
 
     const failures = sendFailures(h.logs());
     expect(failures).toHaveLength(2);
@@ -226,23 +241,26 @@ describe('ConnectionLayer event dispatch under load', () => {
     h.deliver(event({ eventId: 'e:1' }));
     await first.entered;
     const second = h.transport.holdSends('c1');
-    await sleep(50);
+    jest.advanceTimersByTime(50);
+    await nextTurn();
     first.release();
     await second.entered;
     h.deliver(event({ eventId: 'e:2' }));
-    await tick();
+    await nextTurn();
 
     // 40ms into e:1's own 80ms bound: no verdict yet, so e:2 must not have
     // started. An implementation that lets the stale deadline fire here ends
-    // e:1 early and writes e:2 within this window. The probe margin is wide
-    // (40ms) so a slow CI sleep overshoot cannot reach e:1's own verdict.
-    await sleep(40);
+    // e:1 early and writes e:2 within this window. The fake clock crosses
+    // e:0's stale deadline without reaching e:1's own verdict.
+    jest.advanceTimersByTime(40);
+    await nextTurn();
     expect(
       eventFrames(h.transport, 'c1').map((frame) => frame.eventId),
     ).toEqual(['e:0', 'e:1']);
     expect(sendFailures(h.logs())).toEqual([]);
 
-    await sleep(50);
+    jest.advanceTimersByTime(50);
+    await nextTurn();
     const failures = sendFailures(h.logs());
     expect(failures).toHaveLength(1);
     expect(failures[0]).toMatchObject({
@@ -263,19 +281,20 @@ describe('ConnectionLayer event dispatch under load', () => {
     const held = h.transport.holdSends('c1');
     h.deliver(event({ eventId: 'e:0' }));
     await held.entered;
-    await sleep(40);
+    jest.advanceTimersByTime(40);
+    await nextTurn();
     expect(sendFailures(h.logs())).toHaveLength(1);
 
     // The socket reports failure only after the layer already ended the write:
     // a late rejection belongs to a frame the layer stopped waiting for.
     held.fail(new Error('late socket death'));
-    await tick();
-    await tick();
+    await nextTurn();
+    await nextTurn();
     expect(sendFailures(h.logs())).toHaveLength(1);
 
     // The verdict released the slot, so the queue keeps moving.
     h.deliver(event({ eventId: 'e:1' }));
-    await tick();
+    await nextTurn();
     expect(
       eventFrames(h.transport, 'c1').map((frame) => frame.eventId),
     ).toEqual(['e:0', 'e:1']);
@@ -289,7 +308,8 @@ describe('ConnectionLayer event dispatch under load', () => {
     const held = h.transport.holdSends('c1');
     const first = h.transport.receive('c1', '{"id":"r1","method":"work"}');
     await held.entered;
-    await sleep(40);
+    jest.advanceTimersByTime(40);
+    await nextTurn();
 
     // The response write failed at the same bound an event frame uses; the
     // failure names no eventId because a response frame has none.
@@ -319,11 +339,11 @@ describe('ConnectionLayer event dispatch under load', () => {
     h.transport.connect('c1');
 
     h.deliver(event({ eventId: 'e:0' }));
-    await tick();
+    await nextTurn();
     h.deliver(event({ eventId: 'e:1' }));
-    await tick();
+    await nextTurn();
     h.deliver(event({ eventId: 'e:2' }));
-    await tick();
+    await nextTurn();
 
     expect(
       eventFrames(h.transport, 'c1').map((frame) => frame.eventId),
@@ -343,7 +363,7 @@ describe('ConnectionLayer event dispatch under load', () => {
 
     deliverEvent(layer, event({ eventId: 'e:0' }));
     expect(spy.sendCalls).toBe(0);
-    await tick();
+    await nextTurn();
     expect(spy.sendCalls).toBe(1);
 
     await layer.stop();

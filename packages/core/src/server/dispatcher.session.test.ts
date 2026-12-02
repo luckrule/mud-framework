@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 
 import { createJsonLogger } from '../logging/json-logger.ts';
 import type { Logger } from '../logging/types.ts';
@@ -6,7 +6,7 @@ import {
   FrameworkTimeoutError,
   RequestCancelledError,
 } from '../shared/wire-codes.ts';
-import { rejectionOf, sleep } from '../testing/common.ts';
+import { rejectionOf } from '../testing/common.ts';
 import {
   deferred,
   parseLines,
@@ -16,6 +16,10 @@ import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import { Dispatcher } from './dispatcher.ts';
 
 const LOGIN = { access: 'public', mayChangeSession: true } as const;
+
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
 describe('Dispatcher.session', () => {
   test('reports the session change the handler bound', async () => {
@@ -95,27 +99,39 @@ describe('Dispatcher.session', () => {
   );
 
   test('does not report the bind when the request times out', async () => {
-    const backend = new MemoryStorageBackend();
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
-    const handlerDone = deferred<void>();
-    dispatcher.register(
-      'slow-login',
-      async (ctx) => {
-        ctx.bindSession('too-late');
-        await sleep(40);
-        handlerDone.resolve();
-        return 'late';
-      },
-      LOGIN,
-    );
+    jest.useFakeTimers();
+    try {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      const handlerDone = deferred<void>();
+      dispatcher.register(
+        'slow-login',
+        async (ctx) => {
+          ctx.bindSession('too-late');
+          entered.resolve();
+          await release.promise;
+          handlerDone.resolve();
+          return 'late';
+        },
+        LOGIN,
+      );
 
-    const error = await rejectionOf(dispatcher.dispatch('slow-login', null));
-    // The backend rolls back only after the abandoned handler returns.
-    await handlerDone.promise;
-    await sleep(5);
+      const pending = dispatcher.dispatch('slow-login', null);
+      await entered.promise;
+      jest.advanceTimersByTime(10);
+      const error = await rejectionOf(pending);
+      // The backend rolls back only after the abandoned handler returns.
+      release.resolve();
+      await handlerDone.promise;
+      await nextTurn();
 
-    expect(error).toBeInstanceOf(FrameworkTimeoutError);
-    expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('rejects a non-string session id before committing the bind', async () => {
@@ -292,6 +308,7 @@ describe('Dispatcher.session', () => {
       const { dispatcher } = quietDispatcher({ backend, timeoutMs: 1000 });
       const entered = deferred<void>();
       const release = deferred<void>();
+      const handlerDone = deferred<void>();
       dispatcher.register(
         'change',
         async (ctx) => {
@@ -302,6 +319,7 @@ describe('Dispatcher.session', () => {
           }
           entered.resolve();
           await release.promise;
+          handlerDone.resolve();
           return 'late';
         },
         LOGIN,
@@ -318,7 +336,8 @@ describe('Dispatcher.session', () => {
       expect(dispatcher.cancel('r1', 'TRANSPORT_CLOSED')).toBe(true);
       const error = await rejectionOf(pending);
       release.resolve();
-      await sleep(5);
+      await handlerDone.promise;
+      await nextTurn();
 
       expect(error).toBeInstanceOf(RequestCancelledError);
       expect(backend.stats()).toEqual({ committed: 0, rolledBack: 1 });
@@ -326,30 +345,44 @@ describe('Dispatcher.session', () => {
   );
 
   test('rejects a bind after the request already timed out', async () => {
-    const backend = new MemoryStorageBackend();
-    const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
-    let bindError = '';
-    dispatcher.register(
-      'slow',
-      async (ctx) => {
-        await sleep(40);
-        try {
-          ctx.bindSession('late');
-          bindError = 'bind was accepted';
-        } catch (error) {
-          bindError = error instanceof Error ? error.message : String(error);
-        }
-        return 'late';
-      },
-      LOGIN,
-    );
+    jest.useFakeTimers();
+    try {
+      const backend = new MemoryStorageBackend();
+      const { dispatcher } = quietDispatcher({ backend, timeoutMs: 10 });
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      const handlerDone = deferred<void>();
+      let bindError = '';
+      dispatcher.register(
+        'slow',
+        async (ctx) => {
+          entered.resolve();
+          await release.promise;
+          try {
+            ctx.bindSession('late');
+            bindError = 'bind was accepted';
+          } catch (error) {
+            bindError = error instanceof Error ? error.message : String(error);
+          }
+          handlerDone.resolve();
+          return 'late';
+        },
+        LOGIN,
+      );
 
-    await rejectionOf(dispatcher.dispatch('slow', null));
-    await sleep(60);
+      const pending = dispatcher.dispatch('slow', null);
+      await entered.promise;
+      jest.advanceTimersByTime(10);
+      await rejectionOf(pending);
+      release.resolve();
+      await handlerDone.promise;
 
-    // The transaction is expired, so a binding made after the deadline is
-    // rejected like any other late write.
-    expect(bindError).toMatch(/expired/);
+      // The transaction is expired, so a binding made after the deadline is
+      // rejected like any other late write.
+      expect(bindError).toMatch(/expired/);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test.each(['bind', 'unbind'] as const)(

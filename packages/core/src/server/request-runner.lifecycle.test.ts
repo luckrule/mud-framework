@@ -1,16 +1,21 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 
-import { sleep, tick } from '../testing/common.ts';
 import { requestMessage } from '../testing/server-process.ts';
 import { startRunner } from './request-runner.support.ts';
+
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
 describe('RequestRunner', () => {
   test('drain waits for a running handler', async () => {
     const harness = startRunner();
     const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
     harness.register(
       'slow',
       async () => {
+        entered.resolve();
         await gate.promise;
         return 'done';
       },
@@ -18,14 +23,14 @@ describe('RequestRunner', () => {
     );
 
     harness.runner.accept(requestMessage({ method: 'slow' }));
-    await tick();
+    await entered.promise;
     let drained = false;
     const drain = harness.runner.drain(500).then(() => {
       drained = true;
       return undefined;
     });
 
-    await sleep(10);
+    await nextTurn();
     expect(drained).toBe(false);
     gate.resolve();
     await drain;
@@ -47,9 +52,16 @@ describe('RequestRunner', () => {
       { access: 'public' },
     );
 
-    harness.runner.accept(requestMessage({ method: 'stuck' }));
-    await tick();
-    await harness.runner.drain(10);
+    jest.useFakeTimers();
+    try {
+      harness.runner.accept(requestMessage({ method: 'stuck' }));
+      await nextTurn();
+      const draining = harness.runner.drain(10);
+      jest.advanceTimersByTime(10);
+      await draining;
+    } finally {
+      jest.useRealTimers();
+    }
 
     const timeouts = harness
       .logs()
@@ -62,7 +74,7 @@ describe('RequestRunner', () => {
       requestIds: ['req-1'],
     });
     gate.resolve();
-    await tick();
+    await nextTurn();
   });
 
   test('counts pending and running requests over a request lifecycle', async () => {
@@ -87,12 +99,12 @@ describe('RequestRunner', () => {
     expect(harness.runner.running).toBe(1);
     expect(harness.runner.pendingRequestIds).toEqual(['req-1']);
 
-    await tick();
+    await nextTurn();
     expect(harness.runner.pending).toBe(1);
     expect(harness.runner.running).toBe(1);
 
     gate.resolve();
-    await tick();
+    await nextTurn();
     expect(harness.runner.pending).toBe(0);
     expect(harness.runner.running).toBe(0);
     expect(harness.runner.pendingRequestIds).toEqual([]);

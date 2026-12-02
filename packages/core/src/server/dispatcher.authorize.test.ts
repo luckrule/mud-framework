@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from 'bun:test';
+import { describe, expect, jest, spyOn, test } from 'bun:test';
 
 import {
   AUTH_REQUIRED,
@@ -10,7 +10,7 @@ import {
   RequestCancelledError,
   UnknownHandlerError,
 } from '../shared/wire-codes.ts';
-import { rejectionOf, sleep } from '../testing/common.ts';
+import { rejectionOf } from '../testing/common.ts';
 import {
   CountingBackend,
   parseLines,
@@ -374,27 +374,34 @@ describe('Dispatcher access policy', () => {
   });
 
   test('a slow policy is bounded by the request deadline', async () => {
-    const { backend, dispatcher } = harness(
-      () => new Promise<boolean>(() => undefined),
-      10,
-    );
-    let calls = 0;
-    dispatcher.register(
-      'look',
-      async () => {
-        calls += 1;
-        return null;
-      },
-      { access: 'public' },
-    );
+    jest.useFakeTimers();
+    try {
+      const { backend, dispatcher } = harness(
+        () => new Promise<boolean>(() => undefined),
+        10,
+      );
+      let calls = 0;
+      dispatcher.register(
+        'look',
+        async () => {
+          calls += 1;
+          return null;
+        },
+        { access: 'public' },
+      );
 
-    const error = await rejectionOf(
-      dispatcher.dispatch('look', null, { requestId: 'r1' }),
-    );
+      const pending = rejectionOf(
+        dispatcher.dispatch('look', null, { requestId: 'r1' }),
+      );
+      jest.advanceTimersByTime(10);
+      const error = await pending;
 
-    expect(error).toBeInstanceOf(FrameworkTimeoutError);
-    expect(calls).toBe(0);
-    expect(backend.transactions).toBe(0);
+      expect(error).toBeInstanceOf(FrameworkTimeoutError);
+      expect(calls).toBe(0);
+      expect(backend.transactions).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('a cancel ends a pending policy decision', async () => {
@@ -420,22 +427,34 @@ describe('Dispatcher access policy', () => {
       unhandled.push(reason);
     };
     process.on('unhandledRejection', onUnhandled);
+    jest.useFakeTimers();
     try {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
       const { backend, dispatcher } = harness(async () => {
-        await sleep(30);
+        entered.resolve();
+        await release.promise;
         throw new Error('late policy failure');
       }, 5);
       dispatcher.register('look', async () => null, { access: 'public' });
 
-      const error = await rejectionOf(
+      const pending = rejectionOf(
         dispatcher.dispatch('look', null, { requestId: 'r1' }),
       );
+      await entered.promise;
+      jest.advanceTimersByTime(5);
+      const error = await pending;
       expect(error).toBeInstanceOf(FrameworkTimeoutError);
-      await sleep(60);
+      release.resolve();
+      await Promise.resolve();
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
 
       expect(unhandled).toEqual([]);
       expect(backend.transactions).toBe(0);
     } finally {
+      jest.useRealTimers();
       process.off('unhandledRejection', onUnhandled);
     }
   });
