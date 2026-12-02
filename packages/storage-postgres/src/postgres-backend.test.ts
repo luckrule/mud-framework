@@ -1,4 +1,5 @@
-import { describe, expect, test } from 'bun:test';
+import { drainMicrotasks } from 'bun:jsc';
+import { describe, expect, jest, spyOn, test } from 'bun:test';
 import { SQL } from 'bun';
 import type { TransactionSQL } from 'bun';
 
@@ -137,26 +138,33 @@ async function copyActivity(monitor: PostgresBackend, table: string) {
   return activity;
 }
 
-async function waitForActiveCopy(
+async function waitForCopyState(
   monitor: PostgresBackend,
   table: string,
+  state: 'active' | 'closed',
 ): Promise<void> {
-  await withDeadline(
-    (async () => {
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        const activity = await copyActivity(monitor, table);
-        if (
-          activity?.state === 'active' &&
-          activity.wait_event === 'ClientRead'
-        ) {
-          return;
+  const observer = new AbortController();
+  try {
+    await withDeadline(
+      (async () => {
+        while (!observer.signal.aborted) {
+          const activity = await copyActivity(monitor, table);
+          if (
+            state === 'closed'
+              ? activity === undefined
+              : activity?.state === 'active' &&
+                activity.wait_event === 'ClientRead'
+          ) {
+            return;
+          }
         }
-      }
-      throw new Error(`the writer did not pause in active COPY for ${table}`);
-    })(),
-    2000,
-    `the writer did not pause in active COPY for ${table}`,
-  );
+      })(),
+      2000,
+      `the COPY did not reach ${state} for ${table}`,
+    );
+  } finally {
+    observer.abort();
+  }
 }
 
 /** Accepts connections and never answers, so a connect stays pending. */
@@ -655,27 +663,48 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
           const copy = pendingCopy(backend, table);
           const settled = copy.settled;
           const monitor = PostgresBackend.open({ url: postgresUrl });
-          let closeSettled = false;
-          const noteCloseSettled = () => {
-            closeSettled = true;
-          };
+          const { sql } = backend as unknown as { readonly sql: SQL };
+          const close = spyOn(sql, 'close');
           try {
-            await waitForActiveCopy(monitor, table);
-            const before = performance.now();
-            const closing = backend.close();
-            void closing.then(noteCloseSettled, noteCloseSettled);
+            await waitForCopyState(monitor, table, 'active');
             expect(await copyActivity(monitor, table)).toMatchObject({
               state: 'active',
               query: `COPY ${table} (id) FROM STDIN`,
               wait_event: 'ClientRead',
             });
-            expect(closeSettled).toBe(false);
-            expect(
-              await withDeadline(closing, 750, 'close must honor its timeout'),
-            ).toBeUndefined();
-            expect(performance.now() - before).toBeLessThan(750);
+            const events: string[] = [];
+            jest.useFakeTimers();
+            try {
+              const closing = Promise.allSettled([backend.close()]).then(
+                (outcomes) => {
+                  events.push('close settled');
+                  return outcomes;
+                },
+              );
+              expect(close).toHaveBeenCalledTimes(1);
+              expect(close).toHaveBeenCalledWith({ timeout: 0.05 });
+              jest.advanceTimersByTime(49);
+              drainMicrotasks();
+              expect(events).toEqual([]);
+              jest.advanceTimersByTime(1);
+              drainMicrotasks();
+              expect(events).toEqual(['close settled']);
+              expect(await closing).toEqual([
+                { status: 'fulfilled', value: undefined },
+              ]);
+            } finally {
+              jest.runAllTimers();
+              jest.useRealTimers();
+            }
+            events.push('COPY released');
+            await copy.release();
+            expect(events).toEqual(['close settled', 'COPY released']);
             const [outcome] = await settled;
-            expect(outcome.status).toBe('rejected');
+            expect(outcome).toMatchObject({
+              status: 'rejected',
+              reason: { code: 'ERR_POSTGRES_CONNECTION_CLOSED' },
+            });
+            await waitForCopyState(monitor, table, 'closed');
             expect(await copyActivity(monitor, table)).toBeUndefined();
             expect(
               await monitor.transaction((tx) =>
@@ -683,6 +712,7 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
               ),
             ).toEqual([]);
           } finally {
+            close.mockRestore();
             await copy.release();
             await settled;
             await monitor.close();
@@ -771,7 +801,7 @@ describe.skipIf(postgresUrl === undefined || postgresUrl === '')(
           expect(invoked).toBe(false);
         };
         try {
-          await waitForActiveCopy(monitor, table);
+          await waitForCopyState(monitor, table, 'active');
           const closing = backend.close();
           void closing.then(noteCloseSettled, noteCloseSettled);
           expect(await copyActivity(monitor, table)).toMatchObject({

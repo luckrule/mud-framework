@@ -34,12 +34,12 @@ describe('real process handler faults', () => {
   test.each(['arrival', 'replay'])(
     'the Server endpoint handles a fault during %s, cleans up, and exits with failure',
     async (delivery) => {
-      let disconnected = false;
+      const disconnected = Promise.withResolvers<void>();
       const child = Bun.spawn({
         cmd: [process.execPath, '-e', SERVER_CHILD, delivery],
         ipc: () => undefined,
         onDisconnect: () => {
-          disconnected = true;
+          disconnected.resolve();
         },
         stdout: 'pipe',
         stderr: 'pipe',
@@ -50,19 +50,17 @@ describe('real process handler faults', () => {
       try {
         child.send({ type: 'hello' });
         child.send({ type: 'activate' });
-        const exitCode = await withDeadline(
-          child.exited,
+        const [exitCode, , out, err] = await withDeadline(
+          Promise.all([child.exited, disconnected.promise, stdout, stderr]),
           EXIT_TIMEOUT_MS,
-          'Server child did not exit after its handler fault',
+          'Server child did not exit, disconnect and finish its handler fault logs',
         );
-        const [out, err] = await Promise.all([stdout, stderr]);
         const lines = out
           .split('\n')
           .filter((line) => line.length > 0)
           .map((line) => parseJsonLine(line, 'Server child log'));
 
         expect(exitCode).toBe(1);
-        expect(disconnected).toBe(true);
         expect(err).toBe('');
         expect(
           lines.find((line) => line.code === 'IPC_HANDLER_FAILED'),
@@ -81,6 +79,7 @@ describe('real process handler faults', () => {
         if (child.exitCode === null) {
           child.kill();
         }
+        await child.exited;
       }
     },
   );

@@ -27,10 +27,15 @@ const OPEN_TIMEOUT_MS = 1000;
 
 async function withPeer(
   behavior: 'silent' | 'close' | 'echo',
-  use: (url: string, closed: Promise<void>) => Promise<void>,
+  use: (
+    url: string,
+    closed: Promise<void>,
+    received: Promise<void>,
+  ) => Promise<void>,
   handshakeDelayMs = 0,
 ): Promise<void> {
   const closed = Promise.withResolvers<void>();
+  const received = Promise.withResolvers<void>();
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -44,6 +49,7 @@ async function withPeer(
     },
     websocket: {
       message(socket, raw) {
+        received.resolve();
         if (behavior === 'close') {
           socket.close();
         } else if (behavior === 'echo') {
@@ -56,7 +62,11 @@ async function withPeer(
     },
   });
   try {
-    await use(`ws://127.0.0.1:${server.port}/`, closed.promise);
+    await use(
+      `ws://127.0.0.1:${server.port}/`,
+      closed.promise,
+      received.promise,
+    );
   } finally {
     await server.stop(true);
   }
@@ -69,32 +79,37 @@ function listenerCounts(socket: WebSocket): number[] {
 }
 
 describe('two-process reply waits', () => {
-  // call() spends one deadline on the handshake and the reply, so only the
-  // silent case uses a budget meant to expire; the close case leaves room.
   test.each([
-    ['silent', 20, /^reply to fresh within \d+ms$/],
+    ['silent', 20, /^reply to fresh within 20ms$/],
     ['close', 1000, /^socket closed before a reply arrived$/],
   ] as const)(
     'a fresh-socket call bounds %s replies and closes its owned socket',
     async (behavior, timeoutMs, expected) => {
-      await withPeer(behavior, async (url, closed) => {
-        const error = await withDeadline(
-          rejectionOf(
-            call(
-              url,
-              {
-                id: 'fresh',
-                method: 'echo',
-              },
-              timeoutMs,
-            ),
-          ),
-          250,
-          'fresh call rejected',
-        );
-        expect(error.message).toMatch(expected);
-        await withDeadline(closed, 250, 'owned socket closed');
-      });
+      jest.useFakeTimers();
+      try {
+        await withPeer(behavior, async (url, closed, received) => {
+          let rejected = false;
+          const rejecting = rejectionOf(
+            call(url, { id: 'fresh', method: 'echo' }, timeoutMs),
+          ).then((error) => {
+            rejected = true;
+            return error;
+          });
+          // The real handshake must finish before the reply clock can expire.
+          await received;
+          if (behavior === 'silent') {
+            jest.advanceTimersByTime(timeoutMs - 1);
+            await Promise.resolve();
+            expect(rejected).toBe(false);
+            jest.advanceTimersByTime(1);
+          }
+          const error = await rejecting;
+          expect(error.message).toMatch(expected);
+          await closed;
+        });
+      } finally {
+        jest.useRealTimers();
+      }
     },
   );
 

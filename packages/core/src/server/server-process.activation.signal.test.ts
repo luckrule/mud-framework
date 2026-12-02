@@ -1,9 +1,10 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, spyOn, test } from 'bun:test';
 
 import { withDeadline } from 'mud-framework-test-support';
 
 import type { StorageBackend } from '../storage/types.ts';
 import { rejectionOf, tick } from '../testing/common.ts';
+import { flushMicrotasks } from '../testing/ipc-executor.ts';
 import { MemoryStorageBackend } from '../testing/memory-backend.ts';
 import { startupFailure } from '../testing/server-process.ts';
 import type { StartupContext } from './extension.ts';
@@ -111,16 +112,18 @@ function creationUntilAborted(signal: AbortSignal): Promise<StorageBackend> {
 /** Counts close calls on an in-memory backend. */
 function countedBackend() {
   const inner = new MemoryStorageBackend();
+  const closed = Promise.withResolvers<void>();
   let closes = 0;
   const backend: StorageBackend = {
     capabilities: () => inner.capabilities(),
     transaction: (fn) => inner.transaction(fn),
-    close: () => {
+    close: async () => {
       closes += 1;
-      return inner.close();
+      await inner.close();
+      closed.resolve();
     },
   };
-  return { backend, closes: () => closes };
+  return { backend, closes: () => closes, closed: closed.promise };
 }
 
 function codes(h: Harness, code: string): Record<string, unknown>[] {
@@ -329,36 +332,61 @@ describe('the startup signal during the start', () => {
   test.each(TRIGGERS)(
     'a createBackend that ignores the abort still lets a %s end within its budget',
     async (trigger) => {
-      const stop = stopper(trigger);
-      let context: StartupContext | undefined;
-      const creating = Promise.withResolvers<StorageBackend>();
-      const storage = countedBackend();
-      const h = harness({
-        ...stop.options,
-        createBackend: (given) => {
-          context = given;
-          return creating.promise;
-        },
-      });
-      hello(h);
-      activate(h);
-      await tick();
-
-      await stop.stop(h, () => undefined);
-      await withDeadline(
-        stop.settled(h),
-        SETTLE_WITHIN_MS,
-        'runServerProcess did not settle within the stop budget',
+      jest.useFakeTimers();
+      const clock = spyOn(performance, 'now').mockImplementation(() =>
+        Date.now(),
       );
+      try {
+        const stop = stopper(trigger);
+        let context: StartupContext | undefined;
+        const entered = Promise.withResolvers<void>();
+        const creating = Promise.withResolvers<StorageBackend>();
+        const storage = countedBackend();
+        const h = harness({
+          ...stop.options,
+          createBackend: (given) => {
+            context = given;
+            entered.resolve();
+            return creating.promise;
+          },
+        });
+        hello(h);
+        activate(h);
+        await entered.promise;
+        let settled = false;
+        const done = stop.settled(h).then((result) => {
+          settled = true;
+          return result;
+        });
 
-      expect(context?.signal.aborted).toBe(true);
-      expect(codes(h, 'STORAGE_CREATE_TIMEOUT')).toEqual([
-        expect.objectContaining({ timeoutMs: BUDGET_MS }),
-      ]);
-      // The backend it returns after all is still closed.
-      creating.resolve(storage.backend);
-      await tick();
-      expect(storage.closes()).toBe(1);
+        const stopping = stop.stop(h, () => context?.signal.aborted);
+        if (trigger === 'parent-gone') {
+          jest.advanceTimersByTime(5);
+        }
+        expect(await stopping).toBe(true);
+        await flushMicrotasks();
+        jest.advanceTimersByTime(BUDGET_MS - 1);
+        await flushMicrotasks();
+        expect(settled).toBe(false);
+        expect(codes(h, 'STORAGE_CREATE_TIMEOUT')).toEqual([]);
+
+        jest.advanceTimersByTime(1);
+        await flushMicrotasks();
+        expect(settled).toBe(true);
+        await done;
+        expect(context?.signal.aborted).toBe(true);
+        expect(codes(h, 'STORAGE_CREATE_TIMEOUT')).toEqual([
+          expect.objectContaining({ timeoutMs: BUDGET_MS }),
+        ]);
+        expect(storage.closes()).toBe(0);
+        creating.resolve(storage.backend);
+        await storage.closed;
+        expect(storage.closes()).toBe(1);
+      } finally {
+        clock.mockRestore();
+        jest.clearAllTimers();
+        jest.useRealTimers();
+      }
     },
   );
 });
