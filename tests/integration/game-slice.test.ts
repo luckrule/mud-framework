@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { SqliteBackend } from 'mud-framework-storage-sqlite';
 import {
   isRecord,
-  sleep,
   tick,
   tempDatabase,
   withDeadline,
@@ -462,10 +461,11 @@ describe('game slice demo cleanup', () => {
       });
       try {
         await withDemo(`ws://127.0.0.1:${server.port}/`, async (demo) => {
-          const confirmedCloses = await Promise.race([
+          const confirmedCloses = await withDeadline(
             closed.promise,
-            sleep(CLOSE_CONFIRM_WINDOW_MS).then(() => undefined),
-          ]);
+            CLOSE_CONFIRM_WINDOW_MS,
+            'demo client close callbacks',
+          );
 
           expect(confirmedCloses).toEqual(
             Array.from({ length: acquiredClients }, () => ({

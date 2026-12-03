@@ -9,11 +9,12 @@ import {
   LineReader,
   openClient,
   parseJsonLine,
-  sleep,
   tempDatabase,
   withDeadline,
 } from 'mud-framework-test-support';
 import type { TempDatabase } from 'mud-framework-test-support';
+
+import { waitForProcessExits } from './process-exit.ts';
 
 /** Shared mechanics: spawn/kill, signals, pid waits, log reads and cleanup. */
 const FIXTURE_DIR = join(import.meta.dir, '..', 'fixtures');
@@ -30,6 +31,30 @@ export const STORE_TIMEOUT_MS = 5000;
 export const SERVER_READY_LOG_TIMEOUT_MS = 5000;
 export const POLL_INTERVAL_MS = 50;
 const STDERR_TAIL_LINES = 20;
+
+interface ObservationSignal {
+  version: number;
+  waiter: PromiseWithResolvers<void>;
+}
+
+const observationSignals = new WeakMap<readonly string[], ObservationSignal>();
+
+function observationSignal(observed: readonly string[]): ObservationSignal {
+  const existing = observationSignals.get(observed);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const created = { version: 0, waiter: Promise.withResolvers<void>() };
+  observationSignals.set(observed, created);
+  return created;
+}
+
+function observedLine(observed: readonly string[]): void {
+  const signal = observationSignal(observed);
+  signal.version += 1;
+  signal.waiter.resolve();
+  signal.waiter = Promise.withResolvers<void>();
+}
 
 type PortalMode = 'graceful' | 'default';
 
@@ -74,26 +99,18 @@ export function parentPidOf(pid: number): number | undefined {
   return Number.isNaN(ppid) ? undefined : ppid;
 }
 
-/**
- * Bounded polling at the required 50ms interval. Returns how long the process
- * took to disappear, or undefined at the deadline, so the caller keeps a single
- * time assertion.
- */
+/** Returns exit latency only after the kernel confirms the process was reaped. */
 export async function waitForGone(
   pid: number,
   timeoutMs: number,
-  intervalMs: number,
 ): Promise<number | undefined> {
   const startedAt = performance.now();
-  for (;;) {
-    if (!isProcessAlive(pid)) {
-      return performance.now() - startedAt;
-    }
-    if (performance.now() - startedAt > timeoutMs) {
-      return undefined;
-    }
-    await sleep(intervalMs);
+  try {
+    await waitForProcessExits([pid], timeoutMs, `process ${pid} exit`);
+  } catch {
+    return undefined;
   }
+  return isProcessAlive(pid) ? undefined : performance.now() - startedAt;
 }
 
 function requireReady(value: Record<string, unknown>): PortalReady {
@@ -189,33 +206,41 @@ function serverPidFromAnnouncements(
   return pid;
 }
 
-/**
- * The handshake is the primary source. The fixture's stdout announcement, the
- * Server's own log line and the fixture's stderr announcement cover the case
- * where it never arrived.
- */
+/** The handshake wins; otherwise wait for a stdout/stderr PID announcement. */
 async function findServerPid(
   knownPid: number | undefined,
   observed: readonly string[],
   stderrLines: readonly string[],
   timeoutMs: number,
 ): Promise<number | undefined> {
-  if (knownPid !== undefined) {
-    return knownPid;
-  }
+  const stdoutSignal = observationSignal(observed);
+  const stderrSignal = observationSignal(stderrLines);
   const deadlineAt = performance.now() + timeoutMs;
   for (;;) {
     const pid =
+      knownPid ??
       serverPidFromAnnouncements(observed) ??
       serverReadyPids(observed).at(-1) ??
       serverPidFromStderr(stderrLines);
     if (pid !== undefined) {
       return pid;
     }
-    if (performance.now() > deadlineAt) {
+    const remainingMs = deadlineAt - performance.now();
+    if (remainingMs <= 0) {
       return undefined;
     }
-    await sleep(POLL_INTERVAL_MS);
+    try {
+      await withDeadline(
+        Promise.race([
+          stdoutSignal.waiter.promise,
+          stderrSignal.waiter.promise,
+        ]),
+        remainingMs,
+        'Server PID announcement',
+      );
+    } catch {
+      return undefined;
+    }
   }
 }
 
@@ -227,18 +252,25 @@ export async function waitForServerReadyPids(
   observed: readonly string[],
   timeoutMs: number,
 ): Promise<number[]> {
+  const signal = observationSignal(observed);
   const deadlineAt = performance.now() + timeoutMs;
   for (;;) {
     const pids = serverReadyPids(observed);
     if (pids.length > 0) {
       return pids;
     }
-    if (performance.now() > deadlineAt) {
+    const remainingMs = deadlineAt - performance.now();
+    if (remainingMs <= 0) {
       throw new Error(
         `no "server process ready" log line within ${timeoutMs}ms`,
       );
     }
-    await sleep(POLL_INTERVAL_MS);
+    const waiter = signal.waiter.promise;
+    const version = signal.version;
+    await withDeadline(waiter, remainingMs, 'server process ready log event');
+    if (signal.version === version) {
+      continue;
+    }
   }
 }
 
@@ -257,6 +289,7 @@ export function captureStderr(
     let line = await reader.nextLine();
     while (line !== undefined) {
       lines.push(line);
+      observedLine(lines);
       line = await reader.nextLine();
     }
   })().catch(() => undefined);
@@ -270,6 +303,7 @@ export async function readReadyLine(
   let line = await reader.nextLine();
   while (line !== undefined) {
     observed.push(line);
+    observedLine(observed);
     const parsed = parseJsonLine(line, 'portal stdout line');
     if (parsed.event === 'portal-ready') {
       return requireReady(parsed);
@@ -286,6 +320,7 @@ export async function drainLines(
   let line = await reader.nextLine();
   while (line !== undefined) {
     observed.push(line);
+    observedLine(observed);
     line = await reader.nextLine();
   }
 }
@@ -507,11 +542,7 @@ export async function cleanupPortal(
     } catch {
       // Already gone.
     }
-    const goneMs = await waitForGone(
-      serverPid,
-      CLEANUP_EXIT_TIMEOUT_MS,
-      POLL_INTERVAL_MS,
-    );
+    const goneMs = await waitForGone(serverPid, CLEANUP_EXIT_TIMEOUT_MS);
     if (goneMs === undefined) {
       retainedReasons.push(
         `server process ${String(serverPid)} did not exit within ${String(CLEANUP_EXIT_TIMEOUT_MS)}ms of SIGKILL`,

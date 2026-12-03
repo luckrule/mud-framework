@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { sleep, withDeadline } from 'mud-framework-test-support';
+import { withDeadline } from 'mud-framework-test-support';
 
 import {
   CLOSE_WAIT_MS,
@@ -21,12 +21,10 @@ import {
   portalAddresses,
   readProcessOutput,
   SETTLE_TIMEOUT_MS,
-  STDOUT_DROP_GRACE_MS,
   TAG_NAME,
   taggedProcesses,
   tempDirs,
   TEMP_PREFIX,
-  waitFor,
 } from './game-slice-hot-switch.lifecycle.support.ts';
 import type { PortalAddresses } from './game-slice-hot-switch.lifecycle.support.ts';
 import { realProcessTestTimeout } from './support/two-process-harness.ts';
@@ -105,11 +103,7 @@ describe('hot-switch drill lifecycle', () => {
             'ready stderr',
           ),
         ).toContain('interrupted by SIGINT');
-        await waitFor(
-          () => taggedProcesses(tag).length === 0,
-          Math.max(1, deadline - Date.now()),
-          'ready SIGINT children',
-        );
+        expect(taggedProcesses(tag)).toEqual([]);
         await expectNoLifecycleLeftovers(stdout, dirsBefore, tag, sandbox);
       } catch (error) {
         failure = error;
@@ -179,11 +173,7 @@ describe('hot-switch drill lifecycle', () => {
         );
         expect(code).not.toBe(0);
         expect(stderr).toContain('stdout closed');
-        await waitFor(
-          () => taggedProcesses(tag).length === 0,
-          Math.max(1, deadline - Date.now()),
-          'tagged processes after a closed stdout',
-        );
+        expect(taggedProcesses(tag)).toEqual([]);
         await expectNoLifecycleLeftovers('', dirsBefore, tag, sandbox);
       } catch (error) {
         failure = error;
@@ -211,9 +201,14 @@ describe('hot-switch drill lifecycle', () => {
       const output = new AbortController();
       const dropStdout = new AbortController();
       const published = Promise.withResolvers<PortalAddresses>();
+      const releaseStdout = join(dataDirectory, 'release-stdout');
+      const releaseStartup = join(dataDirectory, 'unused-startup-release');
+      const lateServerLine = 'server: late startup stdout';
+      const lateServerOutput = Promise.withResolvers<void>();
       let stdout = '';
       let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
       let failure: unknown;
+      writeFileSync(releaseStartup, 'release');
       const child = Bun.spawn({
         cmd: [process.execPath, 'run', PORTAL],
         stdin: 'ignore',
@@ -225,6 +220,14 @@ describe('hot-switch drill lifecycle', () => {
           PORTAL_PORT: '0',
           GAME_SLICE_DATA_DIR: dataDirectory,
           GAME_SLICE_CONTROL: '1',
+          GAME_SLICE_SERVER_ENTRY: join(
+            import.meta.dir,
+            'fixtures',
+            'game-slice-startup-gate.ts',
+          ),
+          HOT_SWITCH_STARTUP_GATE: join(dataDirectory, 'unused-startup-gate'),
+          HOT_SWITCH_STARTUP_GATE_RELEASE: releaseStartup,
+          HOT_SWITCH_SERVER_STDOUT_RELEASE: releaseStdout,
         },
       });
       try {
@@ -235,6 +238,9 @@ describe('hot-switch drill lifecycle', () => {
             signal: AbortSignal.any([output.signal, dropStdout.signal]),
             onText: (text) => {
               stdout += text;
+              if (text.includes(lateServerLine)) {
+                lateServerOutput.resolve();
+              }
               const addresses = portalAddresses(stdout);
               if (addresses !== undefined) {
                 published.resolve(addresses);
@@ -258,18 +264,21 @@ describe('hot-switch drill lifecycle', () => {
           Math.max(1, deadline - Date.now()),
           'Portal addresses',
         );
-        // Startup is over, so only a later log line can find the pipe closed.
+        writeFileSync(releaseStdout, 'release');
+        await withDeadline(
+          lateServerOutput.promise,
+          Math.max(1, deadline - Date.now()),
+          'late Server stdout read by Portal parent',
+        );
+        expect(stdout).toContain(lateServerLine);
         dropStdout.abort();
         await withDeadline(
           stdoutPump,
           Math.max(1, deadline - Date.now()),
           'Portal stdout release',
         );
-        // Only the trigger may meet the closed pipe. A line the Portal writes
-        // on its own would stop it first, and the switch trigger would swallow
-        // the refused request, so the Portal must still be running and
-        // listening after a grace period.
-        await sleep(STDOUT_DROP_GRACE_MS);
+        // The real Server line was read from the shared pipe before its reader
+        // was cancelled; only the explicit trigger below may hit broken stdout.
         expect(child.exitCode).toBeNull();
         expect(child.signalCode).toBeNull();
         for (const address of [addresses.url, addresses.controlUrl]) {
@@ -292,11 +301,7 @@ describe('hot-switch drill lifecycle', () => {
         );
         expect(code).not.toBe(0);
         expect(stderr).toContain('stdout closed');
-        await waitFor(
-          () => taggedProcesses(tag).length === 0,
-          Math.max(1, deadline - Date.now()),
-          'tagged processes after a late closed stdout',
-        );
+        expect(taggedProcesses(tag)).toEqual([]);
         for (const address of [addresses.url, addresses.controlUrl]) {
           expect(await portOpen(Number(new URL(address).port))).toBe(false);
         }

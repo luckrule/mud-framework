@@ -4,9 +4,10 @@ import {
   isProcessAlive,
   isRecord,
   LineReader,
-  sleep,
   withDeadline,
 } from 'mud-framework-test-support';
+
+import { waitForProcessExits } from './process-exit.ts';
 
 /**
  * End-to-end slice over the real two-process path: `startPortal` spawns
@@ -30,7 +31,6 @@ export const FORCE_EXIT_TIMEOUT_MS = 5000;
 const SERVER_EXIT_TIMEOUT_MS = 5000;
 const SERVER_PID_TIMEOUT_MS = 5000;
 const PUMP_DRAIN_TIMEOUT_MS = 2000;
-const POLL_INTERVAL_MS = 50;
 const STDERR_TAIL_LINES = 20;
 
 /** The exit waits `exitTimeoutMs` replaces, shared by the harness and its budgets. */
@@ -128,17 +128,6 @@ async function waitForExit(
   }
 }
 
-async function waitGone(pid: number, timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!isProcessAlive(pid)) {
-      return true;
-    }
-    await sleep(POLL_INTERVAL_MS);
-  }
-  return !isProcessAlive(pid);
-}
-
 export async function cleanupPortal(
   child: Pick<Bun.Subprocess, 'exited' | 'kill'>,
   serverPids: readonly number[],
@@ -182,14 +171,14 @@ export async function cleanupPortal(
       }
     }
   }
-  const gone = await Promise.all(
-    serverPids.map((pid) => waitGone(pid, waits.server)),
-  );
-  const survivors = serverPids.filter((_pid, index) => !gone[index]);
-  if (survivors.length > 0) {
-    problems.push(
-      new Error(`Server exits unconfirmed: ${survivors.join(', ')}`),
+  try {
+    await waitForProcessExits(
+      serverPids,
+      waits.server,
+      'Server exit during cleanup',
     );
+  } catch (error) {
+    problems.push(error);
   }
   try {
     await withDeadline(
@@ -199,6 +188,12 @@ export async function cleanupPortal(
     );
   } catch (error) {
     problems.push(error);
+  }
+  const survivors = serverPids.filter(isProcessAlive);
+  if (survivors.length > 0) {
+    problems.push(
+      new Error(`Server exits unconfirmed: ${survivors.join(', ')}`),
+    );
   }
   if (problems.length === 0) {
     try {
@@ -242,6 +237,7 @@ export async function startPortal(
 
   const lines: string[] = [];
   const serverPids: number[] = [];
+  const serverReady = Promise.withResolvers<void>();
   const stderrLines: string[] = [];
   const stdoutReader = new LineReader(child.stdout);
   const stderrReader = new LineReader(child.stderr);
@@ -277,6 +273,7 @@ export async function startPortal(
       const pid = serverPidFromLine(line);
       if (pid !== undefined) {
         serverPids.push(pid);
+        serverReady.resolve();
       }
       url = listeningUrl(line);
     }
@@ -288,23 +285,21 @@ export async function startPortal(
         const pid = serverPidFromLine(line);
         if (pid !== undefined) {
           serverPids.push(pid);
+          serverReady.resolve();
         }
         line = await stdoutReader.nextLine();
       }
     })().catch(() => undefined);
 
     // The Server logs its pid just after sending `ready`; the listening line
-    // can win the race by a scheduling hop. Waiting here means cleanup always
-    // knows which pid to verify, even if the test body fails immediately.
-    const deadline = Date.now() + SERVER_PID_TIMEOUT_MS;
-    while (serverPids.length === 0) {
-      if (Date.now() >= deadline) {
-        throw new Error(
-          `no "server process ready" line within ${SERVER_PID_TIMEOUT_MS}ms`,
-        );
-      }
-      await sleep(POLL_INTERVAL_MS);
-    }
+    // can win the race by a scheduling hop. Waiting for that stdout event means
+    // cleanup always knows which pid to verify, even if the test body fails
+    // immediately.
+    await withDeadline(
+      serverReady.promise,
+      SERVER_PID_TIMEOUT_MS,
+      'server process ready line',
+    );
   } catch (error) {
     await cleanupPortal(child, serverPids, dataDirectory, {
       exitTimeoutMs: options.exitTimeoutMs,
@@ -324,19 +319,33 @@ export async function startPortal(
       if (code === undefined) {
         throw new Error('Portal exit unconfirmed before fallback cleanup');
       }
-      const gone = await Promise.all(
-        serverPids.map((pid) => waitGone(pid, waits.server)),
+      try {
+        await waitForProcessExits(
+          serverPids,
+          waits.server,
+          'Server exit after Portal stop',
+        );
+      } catch (cause) {
+        const survivors = serverPids.filter(isProcessAlive);
+        if (survivors.length > 0) {
+          throw new Error(
+            `Server exits unconfirmed before fallback cleanup: ${survivors.join(', ')}`,
+            { cause },
+          );
+        }
+        throw cause;
+      }
+      await withDeadline(
+        Promise.allSettled([stdoutPump, stderrPump]),
+        PUMP_DRAIN_TIMEOUT_MS,
+        'Portal output pumps after stop',
       );
-      const survivors = serverPids.filter((_pid, index) => !gone[index]);
+      const survivors = serverPids.filter(isProcessAlive);
       if (survivors.length > 0) {
         throw new Error(
           `Server exits unconfirmed before fallback cleanup: ${survivors.join(', ')}`,
         );
       }
-      await Promise.race([
-        Promise.allSettled([stdoutPump, stderrPump]),
-        sleep(PUMP_DRAIN_TIMEOUT_MS),
-      ]);
       return code;
     })();
     return stopped;

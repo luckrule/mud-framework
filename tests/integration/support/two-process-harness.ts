@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync, watch } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 
 import {
   isProcessAlive,
@@ -8,7 +8,6 @@ import {
   openClient,
   parseFrame,
   parseJsonLine,
-  sleep,
   withDeadline,
 } from 'mud-framework-test-support';
 
@@ -34,6 +33,8 @@ import {
   EXIT_WAIT_TIMEOUT_MS,
 } from '../../../packages/core/src/shared/budget.ts';
 
+import { waitForProcessExits } from './process-exit.ts';
+
 /**
  * Exercises spawn, handshake, exit and restart using a real Server child rather
  * than an in-memory channel pair. The Server entry is `fixtures/server-entry.ts`;
@@ -52,6 +53,7 @@ export type Behavior =
 export interface LogCapture {
   readonly logger: Logger;
   readonly lines: Record<string, unknown>[];
+  readonly nextLine: () => Promise<void>;
 }
 
 export interface Portal {
@@ -67,16 +69,20 @@ export interface Portal {
 
 function capturingLogger(): LogCapture {
   const lines: Record<string, unknown>[] = [];
+  let changed = Promise.withResolvers<void>();
   const logger = createJsonLogger({
     level: 'debug',
     sink: (line) => {
       const parsed: unknown = JSON.parse(line);
       if (isRecord(parsed)) {
         lines.push(parsed);
+        const previous = changed;
+        changed = Promise.withResolvers<void>();
+        previous.resolve();
       }
     },
   });
-  return { logger, lines };
+  return { logger, lines, nextLine: () => changed.promise };
 }
 
 export function createPortal(options: {
@@ -363,16 +369,59 @@ export const STARTUP_FAILURE_WAIT_MS = 2000;
  * its own deadline, which can fire while the last child is still exiting, so
  * poll briefly instead of assuming the file is already there.
  */
+export async function waitForFile(
+  path: string,
+  timeoutMs: number,
+  description: string,
+  matches: (contents: string) => boolean = () => true,
+): Promise<string> {
+  const current = (): string | undefined => {
+    if (!existsSync(path)) {
+      return undefined;
+    }
+    const contents = readFileSync(path, 'utf8');
+    return matches(contents) ? contents : undefined;
+  };
+  const found = current();
+  if (found !== undefined) {
+    return found;
+  }
+  const written = Promise.withResolvers<void>();
+  const watcher = watch(
+    dirname(path),
+    { persistent: false },
+    (_event, name) => {
+      if (
+        (name === null || name === basename(path)) &&
+        current() !== undefined
+      ) {
+        written.resolve();
+      }
+    },
+  );
+  watcher.on('error', written.reject);
+  try {
+    const raced = current();
+    if (raced === undefined) {
+      await withDeadline(written.promise, timeoutMs, description);
+    }
+  } finally {
+    watcher.close();
+  }
+  const contents = current();
+  if (contents === undefined) {
+    throw new Error(`${description} but the file did not match`);
+  }
+  return contents;
+}
+
 export async function startupFailure(databasePath: string): Promise<string> {
   const path = `${databasePath}.startup-error`;
-  const deadline = Date.now() + STARTUP_FAILURE_WAIT_MS;
-  while (!existsSync(path)) {
-    if (Date.now() >= deadline) {
-      throw new Error(`no startup failure reason was written to ${path}`);
-    }
-    await sleep(10);
-  }
-  return readFileSync(path, 'utf8');
+  return waitForFile(
+    path,
+    STARTUP_FAILURE_WAIT_MS,
+    `no startup failure reason was written to ${path}`,
+  );
 }
 
 export function urlOf(portal: Portal): string {
@@ -400,6 +449,25 @@ export function serverPids(logs: LogCapture): number[] {
     }
   }
   return pids;
+}
+
+export async function waitForLog(
+  logs: LogCapture,
+  predicate: () => boolean,
+  timeoutMs: number,
+  description: string,
+): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    if (predicate()) {
+      return;
+    }
+    const remainingMs = deadline - performance.now();
+    if (remainingMs <= 0) {
+      throw new Error(`${description} within ${timeoutMs}ms`);
+    }
+    await withDeadline(logs.nextLine(), remainingMs, description);
+  }
 }
 
 export function replayCounts(logs: LogCapture): number[] {
@@ -497,8 +565,15 @@ async function confirmStopped(
       }
     }),
   );
-  while (pids.some(isProcessAlive) && Date.now() < deadline) {
-    await sleep(10);
+  const remainingPids = pids.filter(isProcessAlive);
+  try {
+    await waitForProcessExits(
+      remainingPids,
+      Math.max(1, deadline - Date.now()),
+      'Server exit confirmation',
+    );
+  } catch (error) {
+    problems.push(error);
   }
   const survivors = pids.filter(isProcessAlive);
   if (survivors.length > 0) {
