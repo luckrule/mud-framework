@@ -163,10 +163,31 @@ describe('two-process reply waits', () => {
     }
   });
 
+  test('the default reply deadline leaves time for real-process cleanup before the runner timeout', () => {
+    expect(REPLY_TIMEOUT_MS).toBe(5000);
+    const cleanupMs = stopQuietlyBudgetMs();
+    expect(
+      realProcessTestTimeout({
+        waitsMs: [START_TIMEOUT_MS, OPEN_TIMEOUT_MS, REPLY_TIMEOUT_MS],
+        cleanupMs,
+      }),
+    ).toBeGreaterThan(
+      START_TIMEOUT_MS + OPEN_TIMEOUT_MS + REPLY_TIMEOUT_MS + cleanupMs,
+    );
+  });
+
+  const replyTimeoutMs = 50;
+  const replyCleanupWatchdogMs = replyTimeoutMs + 1000;
+  const replyTestTimeoutMs = realProcessTestTimeout({
+    waitsMs: [START_TIMEOUT_MS, OPEN_TIMEOUT_MS, replyTimeoutMs],
+    cleanupMs: stopQuietlyBudgetMs(),
+  });
+
   test(
-    'a missing reply has a default deadline that reaches real-process cleanup before the runner timeout',
+    'a missing reply reaches real-process cleanup before the runner timeout with an injected deadline',
     async () => {
-      await withPeer('silent', async (url) => {
+      expect(replyCleanupWatchdogMs).toBeLessThan(replyTestTimeoutMs);
+      await withPeer('silent', async (url, closed) => {
         const database = tempDatabase({ prefix: 'mud-reply-timeout-' });
         const portal = createPortal({
           databasePath: database.path,
@@ -182,13 +203,20 @@ describe('two-process reply waits', () => {
           expect(pids.length).toBeGreaterThan(0);
           const client = await openClient(url, { timeoutMs: OPEN_TIMEOUT_MS });
           socket = client;
+          const clientClosed = new Promise<void>((resolve) => {
+            client.addEventListener('close', () => resolve(), { once: true });
+          });
           running = (async () => {
             let failure: unknown;
             try {
-              return await callOnSocket(client, {
-                id: 'silent-default',
-                method: 'echo',
-              });
+              return await callOnSocket(
+                client,
+                {
+                  id: 'silent-injected',
+                  method: 'echo',
+                },
+                replyTimeoutMs,
+              );
             } catch (error) {
               failure = error;
               throw error;
@@ -198,16 +226,26 @@ describe('two-process reply waits', () => {
                 failure,
                 remove: () => database.remove(),
               });
+              await Promise.all([closed, clientClosed]);
               cleaned = true;
             }
           })();
           const error = await withDeadline(
             rejectionOf(running),
-            6000,
+            replyCleanupWatchdogMs,
             'reply and cleanup watchdog',
           );
-          expect(error.message).toBe('reply to silent-default within 5000ms');
+          expect(error.message).toBe(
+            `reply to silent-injected within ${replyTimeoutMs}ms`,
+          );
           expect(cleaned).toBe(true);
+          expect(client.readyState).toBe(WebSocket.CLOSED);
+          expect(portal.transport.port).toBeUndefined();
+          expect(
+            portal.servers.every(
+              (server) => server.lastExit()?.observed === true,
+            ),
+          ).toBe(true);
           expect(pids.every((pid) => !isProcessAlive(pid))).toBe(true);
           expect(existsSync(database.directory)).toBe(false);
         } finally {
@@ -217,12 +255,8 @@ describe('two-process reply waits', () => {
         }
       });
     },
-    // The finally awaits `running` in full past the 6s watchdog, then repeats
-    // its stop, which costs nothing more.
-    realProcessTestTimeout({
-      waitsMs: [START_TIMEOUT_MS, OPEN_TIMEOUT_MS, REPLY_TIMEOUT_MS],
-      cleanupMs: stopQuietlyBudgetMs(),
-    }),
+    // The finally awaits `running` past the watchdog and reuses its stop.
+    replyTestTimeoutMs,
   );
 
   test('an explicit reply deadline cancels the underlying wait without closing a shared socket', async () => {
