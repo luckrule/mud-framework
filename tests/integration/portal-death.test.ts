@@ -155,7 +155,6 @@ async function runSignalScenario(scenario: SignalScenario): Promise<void> {
     const serverGoneMs = await waitForGone(
       ready.serverPid,
       SERVER_EXIT_TIMEOUT_MS,
-      POLL_INTERVAL_MS,
     );
     if (serverGoneMs === undefined) {
       throw new Error(
@@ -172,7 +171,7 @@ async function runSignalScenario(scenario: SignalScenario): Promise<void> {
       runningDrain,
       STREAM_CLOSE_TIMEOUT_MS,
       'portal stdout to close',
-    ).catch(() => undefined);
+    );
     const stopLine = serverStopLine(observed, graceful);
     expect(stopLine).toBeDefined();
     // Exactly one generation was observed: a second `server process ready`

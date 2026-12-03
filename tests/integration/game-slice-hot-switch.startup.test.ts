@@ -22,7 +22,6 @@ import {
   taggedProcesses,
   tempDirs,
   TEMP_PREFIX,
-  waitFor,
   withOwnedStartupPid,
   WORKSPACE,
 } from './game-slice-hot-switch.lifecycle.support.ts';
@@ -126,41 +125,53 @@ describe('hot-switch drill lifecycle', () => {
     async (outcome) => {
       const sandbox = mkdtempSync(join(tmpdir(), 'drill-unannounced-'));
       const dataDirectory = mkdtempSync(join(sandbox, TEMP_PREFIX));
+      const releaseGate = join(sandbox, 'release-startup');
       const tag = `unannounced-${process.pid}-${Date.now()}`;
       const output = new AbortController();
       let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
       let failure: unknown;
       const code = `
       const fs = await import('node:fs');
+      const nodePath = await import('node:path');
       const { readdirSync, readFileSync } = fs;
+      const waitForFile = async (filename) => {
+        if (fs.existsSync(filename)) return;
+        const ready = Promise.withResolvers<void>();
+        const watcher = fs.watch(nodePath.dirname(filename), (_event, name) => {
+          if (String(name) === nodePath.basename(filename) && fs.existsSync(filename)) {
+            ready.resolve();
+          }
+        });
+        watcher.on('error', (error) => ready.reject(error));
+        if (fs.existsSync(filename)) ready.resolve();
+        try {
+          await withDeadline(ready.promise, 5000, 'startup gate file');
+        } finally {
+          watcher.close();
+        }
+      };
       const TAG_NAME = ${JSON.stringify(TAG_NAME)};
       const taggedProcesses = ${taggedProcesses.toString()};
       const withOwnedStartupPid = ${withOwnedStartupPid.toString()};
       const tag = process.env[TAG_NAME];
       if (!tag) throw new Error('startup probe test tag is required');
       const ownedPids = () => taggedProcesses(tag).map(({ pid }) => pid);
-      const signalServer = (pid, signal) => {
-        if (!withOwnedStartupPid(String(pid), ownedPids(), current => process.kill(current, signal))) {
-          throw new Error('invalid or unowned startup Server PID');
-        }
-      };
       const { withDeadline } = await import('mud-framework-test-support');
       const { cleanUp } = await import(process.argv[1]);
       const { spawnPortal } = await import(process.argv[2]);
+      const { waitForProcessExits } = await import(process.argv[6]);
+      const fsPromises = await import('node:fs/promises');
       const sandbox = process.argv[3];
       const dataDirectory = process.argv[4];
       const gate = process.env.HOT_SWITCH_STARTUP_GATE;
+      const releaseGate = process.env.HOT_SWITCH_STARTUP_GATE_RELEASE;
       const handle = spawnPortal(dataDirectory);
       void handle.ready.catch(() => undefined);
-      let serverPid;
       try {
         await withDeadline((async () => {
-          while (!fs.existsSync(gate)) await Bun.sleep(5);
-          if (!withOwnedStartupPid(fs.readFileSync(gate, 'utf8'), ownedPids(), pid => { serverPid = pid; })) {
+          await waitForFile(gate);
+          if (!withOwnedStartupPid(fs.readFileSync(gate, 'utf8'), ownedPids(), () => {})) {
             throw new Error('invalid or unowned startup gate PID');
-          }
-          while (!/^State:\\s+T/m.test(fs.readFileSync('/proc/' + serverPid + '/status', 'utf8'))) {
-            await Bun.sleep(5);
           }
         })(), 5000, 'Server before mkdir');
         if (process.argv[5] === 'fail while stopped') {
@@ -180,7 +191,7 @@ describe('hot-switch drill lifecycle', () => {
           dataDirectory,
         });
         const removedBeforeServerExit = !fs.existsSync(dataDirectory);
-        signalServer(serverPid, 'SIGCONT');
+        await fsPromises.writeFile(releaseGate, 'release');
         const completedWithinBudget = await allExited;
         await withDeadline(handle.pump, 5000, 'unannounced Server stdout');
         const recreated = removedBeforeServerExit
@@ -206,10 +217,16 @@ describe('hot-switch drill lifecycle', () => {
         console.log('startup-audit ' + JSON.stringify({ failedWhileStopped: true }));
       } finally {
         handle.killNow();
-        for (const { pid } of taggedProcesses(tag)) {
-          try { signalServer(pid, 'SIGKILL'); } catch {}
+        await fsPromises.writeFile(releaseGate, 'release');
+        const finalPids = ownedPids();
+        for (const pid of finalPids) {
+          try {
+            withOwnedStartupPid(String(pid), ownedPids(), current => process.kill(current, 'SIGKILL'));
+          } catch {}
         }
         await withDeadline(handle.child.exited, 5000, 'probe Portal exit');
+        await waitForProcessExits(finalPids, 5000, 'probe Server exits');
+        await withDeadline(handle.pump, 5000, 'probe Portal output');
       }
     `;
       const child = Bun.spawn({
@@ -222,6 +239,7 @@ describe('hot-switch drill lifecycle', () => {
           sandbox,
           dataDirectory,
           outcome,
+          join(import.meta.dir, 'support/process-exit.ts'),
         ],
         stdout: 'pipe',
         stderr: 'pipe',
@@ -230,6 +248,7 @@ describe('hot-switch drill lifecycle', () => {
           TMPDIR: sandbox,
           [TAG_NAME]: tag,
           HOT_SWITCH_STARTUP_GATE: join(sandbox, 'before-mkdir'),
+          HOT_SWITCH_STARTUP_GATE_RELEASE: releaseGate,
           GAME_SLICE_SERVER_ENTRY: join(
             import.meta.dir,
             'fixtures/game-slice-startup-gate.ts',
@@ -272,11 +291,7 @@ describe('hot-switch drill lifecycle', () => {
               }
             : { failedWhileStopped: true },
         );
-        await waitFor(
-          () => taggedProcesses(tag).length === 0,
-          SETTLE_TIMEOUT_MS,
-          'startup probe finalizer Server exits',
-        );
+        expect(taggedProcesses(tag)).toEqual([]);
       } catch (error) {
         failure = error;
         throw error;
@@ -422,11 +437,7 @@ describe('hot-switch drill lifecycle', () => {
           ),
         ).toContain('injected mkdir signal');
         expect(exitCode).toBe(130);
-        await waitFor(
-          () => taggedProcesses(tag).length === 0,
-          Math.max(1, deadline - Date.now()),
-          'mkdir SIGINT children',
-        );
+        expect(taggedProcesses(tag)).toEqual([]);
         expect(readdirSync(sandbox)).toEqual([]);
       } catch (error) {
         failure = error;
@@ -498,11 +509,7 @@ describe('hot-switch drill lifecycle', () => {
           if (stderr.includes('aborting the drill')) {
             expect(stderr).toContain('interrupted by SIGINT');
           }
-          await waitFor(
-            () => taggedProcesses(tag).length === 0,
-            Math.max(1, deadline - Date.now()),
-            `tagged processes after SIGINT at ${delayMs}ms`,
-          );
+          expect(taggedProcesses(tag)).toEqual([]);
           await expectNoLifecycleLeftovers(stdout, dirsBefore, tag, sandbox);
         } catch (error) {
           failure = error;

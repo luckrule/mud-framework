@@ -3,7 +3,9 @@ import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 
-import { sleep, withDeadline } from 'mud-framework-test-support';
+import { withDeadline } from 'mud-framework-test-support';
+
+import { waitForProcessExits } from './support/process-exit.ts';
 
 import {
   CLOSE_WAIT_MS,
@@ -27,8 +29,6 @@ export const EXIT_TIMEOUT_MS = 20_000;
 export const SETTLE_TIMEOUT_MS = 10_000;
 export const PROCESS_DEADLINE_MS = EXIT_TIMEOUT_MS + SETTLE_TIMEOUT_MS;
 export const PORT_PROBE_TIMEOUT_MS = 500;
-export const POLL_INTERVAL_MS = 25;
-export const STDOUT_DROP_GRACE_MS = 250;
 export const STARTUP_SIGNAL_DELAYS_MS = [25, 40, 55, 70] as const;
 export const LOG_TRIGGER_TIMEOUT_MS = 5000;
 export const TAG_PREFIX_FIXTURE_TIMEOUT_MS = 5000;
@@ -136,23 +136,6 @@ export function portOpen(port: number): Promise<boolean> {
   });
 }
 
-export async function waitFor(
-  predicate: () => boolean,
-  timeoutMs: number,
-  label: string,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) {
-      return;
-    }
-    await sleep(POLL_INTERVAL_MS);
-  }
-  if (!predicate()) {
-    throw new Error(`${label} did not settle within ${timeoutMs}ms`);
-  }
-}
-
 export async function finishChild(
   child: Bun.Subprocess,
   output: AbortController,
@@ -171,10 +154,10 @@ export async function finishChild(
       'lifecycle child exit',
     );
     if (options.tag !== undefined) {
-      const { tag } = options;
-      killPids(taggedProcesses(tag).map(({ pid }) => pid));
-      await waitFor(
-        () => taggedProcesses(tag).length === 0,
+      const taggedPids = taggedProcesses(options.tag).map(({ pid }) => pid);
+      killPids(taggedPids);
+      await waitForProcessExits(
+        taggedPids,
         Math.max(1, deadline - Date.now()),
         'lifecycle Server exits',
       );
@@ -182,13 +165,24 @@ export async function finishChild(
   } catch (error) {
     problems.push(error);
   } finally {
-    output.abort();
     try {
       const results = await withDeadline(
         pumps,
         Math.max(1, deadline - Date.now()),
         'lifecycle output pumps',
       );
+      if (
+        options.tag !== undefined &&
+        taggedProcesses(options.tag).length > 0
+      ) {
+        problems.push(
+          new Error(
+            `lifecycle Server exits unconfirmed: ${taggedProcesses(options.tag)
+              .map(({ pid }) => String(pid))
+              .join(', ')}`,
+          ),
+        );
+      }
       for (const result of results) {
         if (result.status === 'rejected' && result.reason !== options.failure) {
           problems.push(result.reason);
@@ -196,6 +190,8 @@ export async function finishChild(
       }
     } catch (error) {
       problems.push(error);
+    } finally {
+      output.abort();
     }
   }
   if (problems.length === 0) {

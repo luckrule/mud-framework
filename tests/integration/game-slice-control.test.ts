@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import {
   isProcessAlive,
   rejectionOf,
-  sleep,
   withDeadline,
 } from 'mud-framework-test-support';
 
@@ -17,6 +16,7 @@ import {
   SERVER_EXIT_TIMEOUT_MS,
 } from '../../examples/game-slice/hot-switch/config.ts';
 import { parsePortalLine } from '../../examples/game-slice/src/portal-log.ts';
+import { waitForProcessExits } from './support/process-exit.ts';
 import {
   killPids,
   readProcessOutput,
@@ -30,7 +30,6 @@ import {
 const WORKSPACE = join(import.meta.dir, '..', '..');
 const PORTAL = join(WORKSPACE, 'examples', 'game-slice', 'src', 'portal.ts');
 const READY_TIMEOUT_MS = 20_000;
-const POLL_INTERVAL_MS = 25;
 /** The one deadline every wait in `stop()` shares, so also its worst case. */
 const STOP_BUDGET_MS =
   PORTAL_STOP_BUDGET_MS + FORCE_EXIT_TIMEOUT_MS + SERVER_EXIT_TIMEOUT_MS;
@@ -105,15 +104,16 @@ async function startPortal(
       }
       try {
         killPids(pids.filter(isProcessAlive));
-        const exitDeadline = Math.min(
-          deadline,
-          Date.now() + SERVER_EXIT_TIMEOUT_MS,
+        await waitForProcessExits(
+          pids,
+          Math.max(1, Math.min(SERVER_EXIT_TIMEOUT_MS, deadline - Date.now())),
+          'Server exits during Portal cleanup',
         );
-        while (pids.some(isProcessAlive) && Date.now() < exitDeadline) {
-          await sleep(
-            Math.min(POLL_INTERVAL_MS, Math.max(1, exitDeadline - Date.now())),
-          );
-        }
+        await withDeadline(
+          pump ?? Promise.resolve(''),
+          Math.max(1, deadline - Date.now()),
+          'Server output close',
+        );
         if (pids.some(isProcessAlive)) {
           problems.push(
             new Error(

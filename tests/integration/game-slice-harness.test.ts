@@ -8,6 +8,8 @@ import {
   withDeadline,
 } from 'mud-framework-test-support';
 
+import { waitForProcessExits } from './support/process-exit.ts';
+
 import {
   cleanupPortal,
   cleanupPortalBudgetMs,
@@ -40,6 +42,31 @@ describe('game slice Portal budgets', () => {
 });
 
 describe('game slice Portal lifecycle checks', () => {
+  test('process exit waits for the kernel reaping event', async () => {
+    const child = Bun.spawn({
+      cmd: [process.execPath, '-e', 'setInterval(() => {}, 1000)'],
+      stdin: 'ignore',
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    try {
+      child.kill('SIGKILL');
+      await waitForProcessExits(
+        [child.pid],
+        FIXTURE_EXIT_TIMEOUT_MS,
+        'child exit',
+      );
+      expect(isProcessAlive(child.pid)).toBe(false);
+    } finally {
+      child.kill('SIGKILL');
+      await withDeadline(
+        child.exited,
+        FIXTURE_EXIT_TIMEOUT_MS,
+        'child exit cleanup',
+      );
+    }
+  });
+
   test(
     'startup failure removes data only after cleanup confirms exit',
     async () => {

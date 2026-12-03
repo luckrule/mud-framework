@@ -1,11 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 
 import {
   isProcessAlive,
   openClient,
   rejectionOf,
-  sleep,
   tempDatabase,
   withDeadline,
 } from 'mud-framework-test-support';
@@ -15,6 +14,7 @@ import type {
   ServerSwitchError,
   SpawnedServer,
 } from '../../packages/core/src/index.ts';
+import { waitForProcessExits } from './support/process-exit.ts';
 import {
   call,
   callOnSocket,
@@ -28,10 +28,11 @@ import {
   spawnFor,
   spawnInline,
   spawnWithCommand,
-  startupFailure,
   stopQuietly,
   stopQuietlyBudgetMs,
   urlOf,
+  waitForFile,
+  waitForLog,
 } from './support/two-process-harness.ts';
 import type { LogCapture, Portal } from './support/two-process-harness.ts';
 
@@ -47,12 +48,9 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const SWITCH_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 20_000;
 const WAIT_MS = 5_000;
-const POLL_MS = 20;
 const START_TIMEOUT_MS = 10_000;
 const OPEN_TIMEOUT_MS = 5_000;
 const SHUTDOWN_TIMEOUT_MS = 1_000;
-const LATE_TAIL_WINDOW_MS = 200;
-const RESPAWN_WINDOW_MS = 250;
 const CLEANUP_BUDGET_MS = stopQuietlyBudgetMs({
   shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS,
 });
@@ -98,36 +96,9 @@ const PREPARE_THEN_MARK = [
   'setInterval(() => {}, 1000);',
 ].join('\n');
 
-/**
- * Polls until `check` passes. Every wait in this file is a condition rather
- * than a fixed delay: the readiness and exit orderings are what the production
- * code promises, so a sleep long enough to pass on this machine would not test
- * them.
- */
-async function until(
-  check: () => boolean | Promise<boolean>,
-  timeoutMs: number,
-  what: string,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    if (await check()) {
-      return;
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(`${what} did not happen within ${timeoutMs}ms`);
-    }
-    await sleep(POLL_MS);
-  }
-}
-
-/** Waits for a process the Portal never reported as ready. */
+/** Waits for the operating system's process-reaping notification. */
 async function gone(pid: number): Promise<void> {
-  await until(
-    () => !isProcessAlive(pid),
-    WAIT_MS,
-    `pid ${String(pid)} to exit`,
-  );
+  await waitForProcessExits([pid], WAIT_MS, `pid ${String(pid)} to exit`);
 }
 
 function pidsOf(logs: LogCapture, msg: string): number[] {
@@ -323,7 +294,7 @@ describe('version switch failure paths with real processes', () => {
   );
 
   test(
-    'a replacement that dies before prepared carries its real stderr tail into the rejection',
+    'the switch waits for captured stderr to drain before rejecting',
     async () => {
       const database = tempDatabase({ prefix: 'mud-switch-failure-' });
       const portal = portalFor(database.path);
@@ -337,21 +308,79 @@ describe('version switch failure paths with real processes', () => {
         const oldPid = lastPid(portal.logs, 'server ready');
 
         const startedAt = performance.now();
-        const replacementSpawn = spawnFor(database.path, 'boot-fail', 0, {
-          stderrTailLines: 5,
-        });
         let replacement: SpawnedServer | undefined;
-        const error = await switchFailureOf(
-          portal.executor.switchTo({
-            // A real child that fails before the handshake: its stderr line is
-            // the only description of the cause, so the rejection must carry it
-            // rather than leaving it on the Portal's console.
-            spawn: () => {
-              replacement = replacementSpawn();
-              return replacement;
-            },
-          }),
+        let exitObservation:
+          | {
+              observed: boolean | undefined;
+              tail: readonly string[] | undefined;
+              mirrorState: string | undefined;
+              switchSettled: boolean;
+            }
+          | undefined;
+        let settled = false;
+        const switching = portal.executor.switchTo({
+          spawn: () => {
+            const spawned = spawnFor(database.path, 'boot-fail', 0, {
+              stderrTailLines: 5,
+            })();
+            replacement = spawned;
+            void spawned.exited.then(
+              () => {
+                const observation = {
+                  observed: spawned.lastExit()?.observed,
+                  tail: spawned.stderrTail?.(),
+                  mirrorState: spawned.stderrMirrorStatus?.()?.state,
+                  switchSettled: settled,
+                };
+                exitObservation = observation;
+                return observation;
+              },
+              () => undefined,
+            );
+            return spawned;
+          },
+        });
+        const checkedFailure = switching.then(
+          () => {
+            settled = true;
+            throw new Error('the switch unexpectedly resolved');
+          },
+          (error: unknown) => {
+            settled = true;
+            if (!isServerSwitchError(error)) {
+              throw new Error(
+                `expected a ServerSwitchError, got: ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+            return error;
+          },
         );
+        void checkedFailure.catch(() => undefined);
+        const error = await withDeadline(
+          checkedFailure,
+          SWITCH_TIMEOUT_MS,
+          'switch rejection after stderr collectors settle',
+        );
+        if (exitObservation === undefined) {
+          throw new Error(
+            'the switch rejected before the replacement exit was observed',
+          );
+        }
+        expect(exitObservation.observed).toBe(true);
+        const collectedTail = exitObservation.tail;
+        if (collectedTail === undefined) {
+          throw new Error('the replacement carried no stderr tail');
+        }
+        expect(collectedTail.join('\n')).toContain(
+          'server process failed: boot failed',
+        );
+        const mirrorState = exitObservation.mirrorState;
+        if (mirrorState !== 'closing' && mirrorState !== 'closed') {
+          throw new Error(
+            `stderr mirror was not terminal: ${String(mirrorState)}`,
+          );
+        }
+        expect(exitObservation.switchSettled).toBe(false);
         const elapsedMs = performance.now() - startedAt;
         const details = error.details;
         expect(details.stage).toBe('preparing');
@@ -372,7 +401,7 @@ describe('version switch failure paths with real processes', () => {
         // operational story from a slow start.
         expect(error.message).not.toContain('within');
 
-        // The rejection outlives the switch, so nothing may rewrite its tail.
+        // The rejection observer already proved the collector was terminal.
         expect(Object.isFrozen(tail)).toBe(true);
         if (replacement === undefined) {
           throw new Error('the switch never spawned a replacement');
@@ -380,9 +409,6 @@ describe('version switch failure paths with real processes', () => {
         const capturedTail = replacement.stderrTail?.();
         expect(capturedTail).toBeDefined();
         expect(tail).not.toBe(capturedTail);
-        const settledLength = tail.length;
-        await sleep(LATE_TAIL_WINDOW_MS);
-        expect(tail.length).toBe(settledLength);
 
         expect(isProcessAlive(oldPid)).toBe(true);
         expect(
@@ -411,7 +437,6 @@ describe('version switch failure paths with real processes', () => {
         OPEN_TIMEOUT_MS,
         SWITCH_TIMEOUT_MS,
         WAIT_MS,
-        LATE_TAIL_WINDOW_MS,
         REQUEST_TIMEOUT_MS,
       ],
       cleanupMs: CLEANUP_BUDGET_MS,
@@ -649,15 +674,14 @@ describe('version switch failure paths with real processes', () => {
         // killed replacement can still be unconfirmed, so the count is 0 or 1.
         expect(details.pendingExits).toBeLessThanOrEqual(1);
 
-        await until(
-          async () =>
-            (await startupFailure(database.path)).includes(
-              'required extension "pooled-only"',
-            ),
+        await waitForFile(
+          `${database.path}.startup-error`,
           WAIT_MS,
           'the replacement startup failure reason',
+          (contents) => contents.includes('required extension "pooled-only"'),
         );
-        await until(
+        await waitForLog(
+          portal.logs,
           () => serverPids(portal.logs).length >= 2,
           WAIT_MS,
           'the rollback Server to report ready',
@@ -675,7 +699,8 @@ describe('version switch failure paths with real processes', () => {
 
         await gone(oldPid);
         expect(isProcessAlive(rollbackPid)).toBe(true);
-        await until(
+        await waitForLog(
+          portal.logs,
           () => portal.executor.health().ready,
           WAIT_MS,
           'the rollback Server to become healthy',
@@ -709,13 +734,21 @@ describe('version switch failure paths with real processes', () => {
         const spawnsBeforeStop = portal.spawns();
         const auditedPids = pidsInLogs(portal.logs);
         await withDeadline(portal.layer.stop(), STOP_TIMEOUT_MS, 'layer stop');
-        await until(
-          () => auditedPids.every((pid) => !isProcessAlive(pid)),
+        // Settle both kernel exits and their executor callbacks before auditing
+        // spawns; a closed executor has no remaining Server event producer.
+        await withDeadline(
+          Promise.all([
+            waitForProcessExits(
+              auditedPids,
+              WAIT_MS,
+              'every logged pid to exit',
+            ),
+            ...portal.servers.map((server) => server.exited),
+          ]),
           WAIT_MS,
-          'every logged pid to exit',
+          'every Server exit and callback',
         );
         expect(portal.executor.health().state).toBe('closed');
-        await sleep(RESPAWN_WINDOW_MS);
         expect(portal.spawns()).toBe(spawnsBeforeStop);
       } catch (error) {
         failure = error;
@@ -742,7 +775,6 @@ describe('version switch failure paths with real processes', () => {
         REQUEST_TIMEOUT_MS,
         STOP_TIMEOUT_MS,
         WAIT_MS,
-        RESPAWN_WINDOW_MS,
       ],
       cleanupMs: CLEANUP_BUDGET_MS,
     }),
@@ -798,7 +830,8 @@ describe('version switch failure paths with real processes', () => {
         // rollback may only start once its exit is confirmed.
         await gone(stagedPid);
 
-        await until(
+        await waitForLog(
+          portal.logs,
           () => serverPids(portal.logs).length >= 2,
           WAIT_MS,
           'the rollback Server to report ready',
@@ -809,7 +842,8 @@ describe('version switch failure paths with real processes', () => {
         }
         expect(rollbackPid).not.toBe(oldPid);
         expect(isProcessAlive(rollbackPid)).toBe(true);
-        await until(
+        await waitForLog(
+          portal.logs,
           () => portal.executor.health().ready,
           WAIT_MS,
           'the rollback Server to become healthy',
@@ -880,12 +914,11 @@ describe('version switch failure paths with real processes', () => {
         // The evidence file is written by the stub when `activate` arrives, so
         // waiting for it proves the switch is past the old process's
         // retirement and parked on `ready`.
-        await until(
-          () =>
-            existsSync(evidencePath) &&
-            readFileSync(evidencePath, 'utf8').includes('activated'),
+        await waitForFile(
+          evidencePath,
           WAIT_MS,
           'the stub to receive activate',
+          (contents) => contents.includes('activated'),
         );
         const activated = /activated (\d+)/.exec(
           readFileSync(evidencePath, 'utf8'),
