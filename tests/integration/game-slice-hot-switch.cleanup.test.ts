@@ -1,10 +1,17 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { withDeadline } from 'mud-framework-test-support';
 
+import { SERVER_EXIT_TIMEOUT_MS } from '../../examples/game-slice/hot-switch/config.ts';
 import { cleanUp } from '../../examples/game-slice/hot-switch/lifecycle.ts';
 import type {
   PortalProcessHandle,
@@ -110,11 +117,26 @@ describe('hot-switch drill lifecycle', () => {
     }),
   );
 
+  test('the default Server-exit deadline is five seconds', () => {
+    expect(SERVER_EXIT_TIMEOUT_MS).toBe(5000);
+  });
+
+  const ABORT_SERVER_EXIT_TIMEOUT_MS = 50;
+  const ABORT_WATCHDOG_MS = ABORT_SERVER_EXIT_TIMEOUT_MS + 1000;
+
   test.each(['unconfirmed', 'survivor', 'throw'] as const)(
     'abort preserves data when exit is %s',
     async (outcome) => {
       const dataDirectory = mkdtempSync(join(tmpdir(), 'drill-abort-'));
+      const dataPath = join(dataDirectory, 'preserved.txt');
+      writeFileSync(dataPath, 'preserve this data');
       const code = `
+        const config = await import(process.argv[4]);
+        const { mock } = await import('bun:test');
+        mock.module(process.argv[4], () => ({
+          ...config,
+          SERVER_EXIT_TIMEOUT_MS: Number(process.argv[5]),
+        }));
         const { abortNow } = await import(process.argv[1]);
         const outcome = process.argv[3];
         await abortNow({
@@ -129,7 +151,7 @@ describe('hot-switch drill lifecycle', () => {
           }),
         }, 'test abort', 7);
       `;
-      const deadline = Date.now() + SETTLE_TIMEOUT_MS;
+      const deadline = Date.now() + ABORT_WATCHDOG_MS;
       const output = new AbortController();
       let pumps: Promise<PromiseSettledResult<string>[]> = Promise.resolve([]);
       let failure: unknown;
@@ -141,6 +163,8 @@ describe('hot-switch drill lifecycle', () => {
           join(WORKSPACE, 'examples/game-slice/hot-switch/lifecycle.ts'),
           dataDirectory,
           outcome,
+          join(WORKSPACE, 'examples/game-slice/hot-switch/config.ts'),
+          String(ABORT_SERVER_EXIT_TIMEOUT_MS),
         ],
         stdout: 'ignore',
         stderr: 'pipe',
@@ -158,13 +182,23 @@ describe('hot-switch drill lifecycle', () => {
           ),
         ).toBe(7);
         expect(existsSync(dataDirectory)).toBe(true);
-        expect(
-          await withDeadline(
-            stderr,
-            Math.max(1, deadline - Date.now()),
-            'abort stderr',
-          ),
-        ).toContain(`preserved ${dataDirectory}`);
+        expect(readFileSync(dataPath, 'utf8')).toBe('preserve this data');
+        const diagnostic = await withDeadline(
+          stderr,
+          Math.max(1, deadline - Date.now()),
+          'abort stderr',
+        );
+        expect(diagnostic).toContain(`preserved ${dataDirectory}`);
+        expect(diagnostic).toContain(
+          `abort: exits unconfirmed; preserved ${dataDirectory}`,
+        );
+        expect(diagnostic).toContain(
+          {
+            unconfirmed: 'abort: the Portal did not exit within its bound',
+            survivor: `abort: Server pid(s) still alive: ${child.pid}`,
+            throw: 'abort: cleanup failed: exit observation failed',
+          }[outcome],
+        );
       } catch (error) {
         failure = error;
         throw error;
@@ -176,7 +210,7 @@ describe('hot-switch drill lifecycle', () => {
       }
     },
     realProcessTestTimeout({
-      waitsMs: [SETTLE_TIMEOUT_MS],
+      waitsMs: [ABORT_WATCHDOG_MS],
       cleanupMs: SETTLE_TIMEOUT_MS,
     }),
   );
